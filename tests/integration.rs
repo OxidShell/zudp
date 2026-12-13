@@ -513,3 +513,86 @@ async fn bulk_request_response_does_not_stall() {
         assert_eq!(ack.msg, vec![0xAC]);
     }
 }
+
+/// A tunnel-shaped peer: one task sends through a `ZudpSender` while another drains
+/// `recv_many`, in both directions at once, over a secure session.
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn full_duplex_split_tasks_over_a_secure_session() {
+    use zudp::{Keypair, RawBytes};
+
+    const N: u32 = 2_000;
+    let mut server: zudp::ZudpSocket<RawBytes> = lo()
+        .port(0)
+        .security(Keypair::generate())
+        .listen()
+        .await
+        .unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let mut client = lo()
+        .port(0)
+        .security(Keypair::generate())
+        .connect::<RawBytes>(server_addr)
+        .await
+        .unwrap();
+    let client_addr = client.peer();
+
+    let to_server = client.sender();
+    let pump_up = tokio::spawn(async move {
+        for i in 0..N {
+            let msg = RawBytes(bytes::Bytes::from(i.to_be_bytes().to_vec()));
+            to_server.send_unreliable(msg, server_addr).await.unwrap();
+            if i % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    // The server learns the client's address from the first datagram, then answers.
+    let mut batch = Vec::new();
+    timeout(RECV_TIMEOUT, server.recv_many(&mut batch, 64))
+        .await
+        .unwrap()
+        .unwrap();
+    let back = batch[0].from;
+    let to_client = server.sender();
+    let pump_down = tokio::spawn(async move {
+        for i in 0..N {
+            let msg = RawBytes(bytes::Bytes::from(i.to_be_bytes().to_vec()));
+            to_client.send_unreliable(msg, back).await.unwrap();
+            if i % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let drain_server = tokio::spawn(async move {
+        let mut got = batch.len();
+        while got < N as usize / 2 {
+            batch.clear();
+            match timeout(Duration::from_secs(2), server.recv_many(&mut batch, 64)).await {
+                Ok(Ok(n)) => got += n,
+                _ => break,
+            }
+        }
+        got
+    });
+    let mut got = 0;
+    let mut batch = Vec::new();
+    while got < N as usize / 2 {
+        batch.clear();
+        match timeout(Duration::from_secs(2), client.recv_many(&mut batch, 64)).await {
+            Ok(Ok(n)) => got += n,
+            _ => break,
+        }
+        assert!(
+            batch
+                .iter()
+                .all(|p| p.msg.0.len() == 4 && p.from == client_addr)
+        );
+    }
+    pump_up.await.unwrap();
+    pump_down.await.unwrap();
+    // Loopback with a 4 MiB socket buffer should lose nothing, but only half is required
+    // so a loaded CI host does not flake.
+    assert!(got >= N as usize / 2, "client got {got}");
+    assert!(drain_server.await.unwrap() >= N as usize / 2);
+}

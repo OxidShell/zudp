@@ -80,6 +80,38 @@ let pkt = conn.recv().await?;                            // pkt.stream tells whi
 
 `DEFAULT_STREAM = 0`. `send()` / `recv()` target stream 0 — existing code continues to work unchanged.
 
+## Tunnels and other packet pipes
+
+For a data plane (a VPN, a game's state stream) send unreliable datagrams of `RawBytes` and
+move each direction in its own task. `RawBytes` is copied once on send, into the buffer the
+frame is sealed in, and handed over on receive without a copy; `recv_many` takes every ready
+message in one wake-up.
+
+```rust
+use zudp::{RawBytes, Zudp};
+
+let mut conn = Zudp::default().security(keypair).connect::<RawBytes>(server).await?;
+let peer = conn.peer();
+let sender = conn.sender();                      // clonable, Send + Sync
+tokio::spawn(async move {
+    while let Some(packet) = device_reads.recv().await {
+        sender.send_unreliable(RawBytes(packet), peer).await?;
+    }
+    anyhow::Ok(())
+});
+let mut batch = Vec::with_capacity(64);
+loop {
+    batch.clear();
+    conn.recv_many(&mut batch, 64).await?;
+    for pkt in &batch {
+        device_write(&pkt.msg.0)?;
+    }
+}
+```
+
+Reliable streams are meant for control traffic next to it: TCP inside a reliable stream
+stalls under loss.
+
 ## Congestion control
 
 Built-in BBR-lite per peer — RTT-based, not loss-based, so it detects queue build-up before drops occur.

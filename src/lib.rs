@@ -150,6 +150,33 @@ impl ZudpSender {
         self.inner.engine.remove_peer(peer.into())
     }
 
+    /// Send a reliable, ordered message to `peer` on stream 0; see [`ZudpSocket::send`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send`].
+    pub async fn send<M: Encode>(&self, msg: M, peer: impl Into<PeerAddr>) -> Result<(), Error> {
+        self.inner
+            .send_msg(&msg, peer.into(), true, DEFAULT_STREAM)
+            .await
+    }
+
+    /// Send an unreliable datagram to `peer`; see [`ZudpSocket::send_unreliable`].
+    ///
+    /// With this a tunnel moves each direction in its own task: one task reads the device
+    /// and sends through a `ZudpSender`, another drives `recv` and writes the device.
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send_unreliable`].
+    pub async fn send_unreliable<M: Encode>(
+        &self,
+        msg: M,
+        peer: impl Into<PeerAddr>,
+    ) -> Result<(), Error> {
+        self.inner
+            .send_msg(&msg, peer.into(), false, DEFAULT_STREAM)
+            .await
+    }
+
     /// Send `msg` to `peer` on `stream_id`.
     ///
     /// # Errors
@@ -1577,6 +1604,49 @@ impl<M> ZudpConn<M> {
         M: Encode,
     {
         self.socket.send_unreliable(msg, self.peer()).await
+    }
+
+    /// Receive every ready message from the bound peer, at least one, up to `limit`,
+    /// appending them to `out`; see [`ZudpSocket::recv_many`].  Messages from other peers
+    /// are discarded.
+    ///
+    /// # Errors
+    /// As [`recv`](Self::recv).
+    pub async fn recv_many(
+        &mut self,
+        out: &mut Vec<Packet<M>>,
+        limit: usize,
+    ) -> Result<usize, Error>
+    where
+        M: Decode,
+    {
+        let before = out.len();
+        loop {
+            tokio::select! {
+                biased;
+                taken = self.socket.recv_many(out, limit) => { taken?; }
+                event = self.events.recv() => {
+                    if let Ok(PeerEvent::Disconnected { addr, reason: DisconnectReason::TimedOut }) = event
+                        && addr == *self.peer.read()
+                    {
+                        return Err(Error::PeerTimeout { peer: addr });
+                    }
+                    continue;
+                }
+            }
+            let current = *self.peer.read();
+            let mut kept = before;
+            for i in before..out.len() {
+                if out[i].from == current {
+                    out.swap(kept, i);
+                    kept += 1;
+                }
+            }
+            out.truncate(kept);
+            if kept > before {
+                return Ok(kept - before);
+            }
+        }
     }
 
     /// Receive the next message from the bound peer on any stream.
