@@ -91,3 +91,29 @@ meaningful part.
 Unreliable tunnels add no latency over the path; the reliable modes run TCP
 over a reliable stream and stall under loss, as expected: reliable streams are
 for control traffic, not for carrying a tunnel.
+
+### Parallel decryption and the AWS-LC backend
+
+Same host and harness, `zudp-secure` only, medians of 5 × 10 s, AES-256-GCM, 4 TUN
+queues, desktop session running (TCP1 is bimodal on this host, about 8 or 11 Gb/s per
+run, whatever the build):
+
+```sh
+REPS=5 MODES=zudp-secure SKIP_WG=1 ./run.sh                          # parallel, ring
+REPS=5 MODES=zudp-secure SKIP_WG=1 ZTUN_DECRYPT_THREADS=1 ./run.sh   # inline
+REPS=5 MODES=zudp-secure SKIP_WG=1 ZTUN_FEATURES=aws-lc-rs ./run.sh  # parallel, AWS-LC
+```
+
+| build | ping idle ms | ping load ms | TCP1 Gb/s | TCP4 Gb/s |
+|---|---|---|---|---|
+| before (inline decryption, ring) | 0.086 | 0.44 | 8.51 | 11.21 |
+| inline (`decrypt_threads` 1), ring | 0.090 | 0.47 | 8.56 | 11.70 |
+| parallel (4 threads), ring | 0.085 | 0.44 | 8.24 | 12.41 |
+| inline, AWS-LC | 0.083 | 0.72 | 8.90 | 11.35 |
+| parallel (4 threads), AWS-LC | 0.081 | 0.54 | 7.92 | 12.80 |
+
+Parallel decryption lifts the four-flow case by about 10 %; one flow is not bound by
+decryption (no ztun thread is saturated during TCP1), so it does not move. AWS-LC seals
+and opens AES-256-GCM about 15–20 % faster than ring (`cargo bench --features
+bench-internals[,aws-lc-rs] --bench datapath`: 1380 B open 205 → 173 ns, seal 233 →
+193 ns) and ChaCha20-Poly1305 at the same speed.

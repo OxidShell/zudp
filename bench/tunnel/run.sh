@@ -7,6 +7,8 @@
 #   REPS=1 DUR=3 MODES=zudp-secure SKIP_WG=1 ./run.sh
 #   NETEM="delay 10ms loss 0.5%" ./run.sh
 #   ZTUN_QUEUES=1 ./run.sh           # single-queue TUN for the ztun modes
+#   ZTUN_FEATURES=aws-lc-rs ./run.sh # zudp on AWS-LC instead of ring
+#   ZTUN_DECRYPT_THREADS=1 ./run.sh  # decrypt every receive batch inline
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPS=${REPS:-3}
@@ -14,7 +16,7 @@ REPS=${REPS:-3}
 export ZTUN_QUEUES=${ZTUN_QUEUES:-4}
 OUT_ROOT=${OUT_ROOT:-$HERE/results/$(date +%Y%m%d-%H%M%S)}
 
-cargo build --release --manifest-path "$HERE/Cargo.toml"
+cargo build --release --manifest-path "$HERE/Cargo.toml" ${ZTUN_FEATURES:+--features "$ZTUN_FEATURES"}
 
 TOOLS="iperf3 iproute2 iputils util-linux procps coreutils boringtun wireguard-tools wireguard-go"
 run() {
