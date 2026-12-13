@@ -237,7 +237,7 @@ The Noise handshake and one authenticated round trip complete inside `connect()`
 
 The transport AEAD runs on [ring](https://crates.io/crates/ring) by default. The `aws-lc-rs` feature switches it, the cookie MAC and the random numbers to [AWS-LC](https://crates.io/crates/aws-lc-rs) instead; it is additive (with both compiled, AWS-LC is used) and the wire format is the same, so either end can use either. Building AWS-LC needs a C compiler (clang or gcc), and CMake on targets without prebuilt support.
 
-Under load, large receive batches are decrypted on several threads (`decrypt_threads`, default one per core up to 4) before the frames are handled one by one in arrival order: nothing is reordered and the replay window sees every frame exactly once. Small batches are decrypted inline.
+Under load, receive batches whose decryption is worth sharing out (about 10 µs of work per thread, estimated from size and cipher) are decrypted on several threads (`decrypt_threads`, default one per core up to 4) before the frames are handled one by one in arrival order: nothing is reordered and the replay window sees every frame exactly once. Cheaper batches are decrypted inline; with 1380-byte frames that means fewer than about 35 frames with ChaCha20-Poly1305 or about 95 with AES-256-GCM.
 
 `pin_remote_key` may be called several times; any pinned key is accepted. Pins apply to every handshake on the socket, direct and relayed alike — a relay client pins the relay node and the peers it reaches through it.
 

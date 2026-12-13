@@ -166,3 +166,27 @@ does not come from the queue choice, from decryption, or from crossing CCDs alon
 Pinning does matter for several flows: with the whole benchmark pinned to one CCD
 (`taskset -c 0-7,16-23 ./run.sh`) TCP4 rises to 19–20 Gb/s (V-cache CCD) and 16–18 Gb/s
 (other CCD), from 12–13 Gb/s unpinned.
+
+### Sharing out decryption only when it pays
+
+Parallel decryption now hands a batch to other threads only when each gets at least
+about 10 µs of AEAD work, estimated from the batch's bytes and cipher (1380 B frames:
+from about 95 frames with AES-256-GCM, about 35 with ChaCha20-Poly1305).  Medians of
+5 × 10 s; CPU is the mean user + system seconds of each ztun per run (whole run: pings,
+TCP1 and TCP4), taken by a `ZTUN_WRAP` script that runs ztun under bash's `time`:
+
+```sh
+REPS=5 MODES=zudp-secure SKIP_WG=1 ZTUN_WRAP=$PWD/timewrap.sh ./run.sh             # AES-256-GCM
+REPS=5 MODES=zudp-secure SKIP_WG=1 ZTUN_WRAP=$PWD/timewrap.sh ZTUN_AES=0 ./run.sh  # ChaCha20
+```
+
+| build | cipher | ping idle ms | ping load ms | TCP1 Gb/s | TCP4 Gb/s | rx CPU s | tx CPU s |
+|---|---|---|---|---|---|---|---|
+| every batch of 16+ shared | AES-256-GCM | 0.097 | 0.50 | 8.21 | 12.66 | 83.6 | 63.4 |
+| work-based | AES-256-GCM | 0.082 | 0.65 | 8.58 | 12.69 | 75.2 | 60.9 |
+| every batch of 16+ shared | ChaCha20-Poly1305 | 0.085 | 0.43 | 8.09 | 12.22 | 86.5 | 69.2 |
+| work-based | ChaCha20-Poly1305 | 0.094 | 0.36 | 8.04 | 12.69 | 88.7 | 69.9 |
+
+With AES-256-GCM the receiving end uses 10 % less CPU for the same throughput; with
+ChaCha20-Poly1305 nothing changes.  Ping under load varies between 0.2 and 1.5 ms run
+to run on this host in every build.

@@ -733,13 +733,15 @@ impl Zudp {
     /// Threads that decrypt received frames when traffic is heavy (default: one per core,
     /// at most 4).
     ///
-    /// The receive loop takes datagrams in batches.  A batch of 16 or more is decrypted on
-    /// up to this many threads at once, the receive task's own and a pool of `threads - 1`
-    /// per socket (`zudp-open-N`), before the loop handles its frames one by one in
-    /// arrival order, so nothing is reordered and every frame still passes the replay
-    /// window exactly once.  Smaller batches, which is all of them at light load, are
-    /// decrypted inline with no hand-off.  `1` always decrypts inline and starts no
-    /// threads.
+    /// The receive loop takes datagrams in batches.  A batch whose decryption is worth
+    /// sharing out (at least about 10 µs per thread, estimated from its size and cipher)
+    /// is decrypted on up to this many threads at once, the receive task's own and a pool
+    /// of `threads - 1` per socket (`zudp-open-N`), before the loop handles its frames one
+    /// by one in arrival order, so nothing is reordered and every frame still passes the
+    /// replay window exactly once.  Anything cheaper is decrypted inline with no hand-off,
+    /// which is every batch at light load: with 1380-byte frames a batch is shared out
+    /// from about 35 frames with ChaCha20-Poly1305 and about 95 with AES-256-GCM, which
+    /// opens them three times faster.  `1` always decrypts inline and starts no threads.
     #[cfg(feature = "security")]
     #[must_use]
     pub fn decrypt_threads(mut self, threads: std::num::NonZeroUsize) -> Self {

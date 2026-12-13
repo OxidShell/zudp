@@ -13,17 +13,32 @@ use std::{net::SocketAddr, num::NonZeroUsize, sync::atomic::Ordering};
 use bytes::BytesMut;
 
 use crate::{
+    Cipher,
     engine::{EngineInner, Received, Session},
     frame::{SECURE_TRAILER, secure_trailer},
 };
 
-/// Smallest batch opened in parallel.  Below it the receive loop opens each frame inline
-/// as it handles it, so light traffic never waits for a hand-off to another thread.
+/// Smallest batch considered for parallel opening.  Below it the receive loop opens each
+/// frame inline as it handles it, so light traffic never waits for a hand-off.
 const PARALLEL_MIN: usize = 16;
 
-/// Fewest frames worth handing to one thread: waking a thread costs about as much as
-/// opening a few full-size frames.
-const MIN_PER_THREAD: usize = 8;
+/// Least AEAD work, in nanoseconds, worth handing to one more thread.  Waking a pool
+/// thread costs a few microseconds and it spins a while before sleeping again, so a
+/// share below this costs more CPU than it saves.  A batch of 64 full-size AES-256-GCM
+/// frames (about 13 µs) stays inline; the same in ChaCha20-Poly1305 (about 37 µs) is
+/// shared by three threads.
+const MIN_NS_PER_THREAD: u64 = 10_000;
+
+/// Rough time to open a frame of `len` bytes with `cipher` on one current x86 core, from
+/// the `datapath` benchmark (1380 B: AES-256-GCM 175–205 ns, ChaCha20-Poly1305 580 ns;
+/// 64 B: 110 and 205 ns).
+fn open_cost_ns(cipher: Cipher, len: usize) -> u64 {
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    match cipher {
+        Cipher::Aes256Gcm => 100 + len / 12,
+        Cipher::ChaCha20Poly1305 => 170 + len * 3 / 10,
+    }
+}
 
 /// A `Secure` frame that authenticated under `session`'s key, opened ahead of the receive
 /// loop.  Its nonce is not yet checked against the replay window.
@@ -71,16 +86,43 @@ impl BatchOpener {
     }
 
     /// Open every `Secure` frame of a known session in `batch`, in place, when the batch is
-    /// large enough to share out; otherwise leave it for the receive loop to open inline.
+    /// worth sharing out; otherwise leave it for the receive loop to open inline.
     ///
-    /// Blocks the calling thread until every chunk is open: a batch takes tens of
-    /// microseconds, and the receive loop could not go on without it anyway.
+    /// The work is estimated from the batch's size and the cipher of its first `Secure`
+    /// frame's session (a batch nearly always comes from one session), and each thread
+    /// gets at least [`MIN_NS_PER_THREAD`] of it.  Blocks the calling thread until every
+    /// chunk is open: a batch takes tens of microseconds, and the receive loop could not
+    /// go on without it anyway.
     pub(crate) fn open(&self, inner: &EngineInner, batch: &mut [(Received, SocketAddr)]) {
         let Some(pool) = &self.pool else { return };
         if batch.len() < PARALLEL_MIN {
             return;
         }
-        let threads = self.threads.min(batch.len() / MIN_PER_THREAD);
+        let Some(cipher) = batch.iter().find_map(|(received, _)| match received {
+            Received::Raw(data) => {
+                let (index, _) = secure_trailer(data)?;
+                inner
+                    .by_index
+                    .get(&index)
+                    .map(|r| r.value().channel.cipher())
+            }
+            Received::Opened(_) | Received::Forged => None,
+        }) else {
+            return;
+        };
+        let work: u64 = batch
+            .iter()
+            .map(|(received, _)| match received {
+                Received::Raw(data) => open_cost_ns(cipher, data.len()),
+                Received::Opened(_) | Received::Forged => 0,
+            })
+            .sum();
+        let threads = usize::try_from(work / MIN_NS_PER_THREAD)
+            .unwrap_or(usize::MAX)
+            .min(self.threads);
+        if threads < 2 {
+            return;
+        }
         let mut chunks = batch.chunks_mut(batch.len().div_ceil(threads));
         let Some(own) = chunks.next() else { return };
         pool.in_place_scope(|scope| {
