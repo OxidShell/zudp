@@ -311,14 +311,14 @@ impl PeerState {
     /// Our session index for this peer, if a session is installed.
     #[cfg(feature = "security")]
     #[must_use]
-    pub fn local_index(&self) -> Option<u64> {
+    pub fn local_index(&self) -> Option<u32> {
         self.channel.read().as_ref().map(SecureChannel::local_index)
     }
 
     /// The remote's session index, if a session is installed.
     #[cfg(feature = "security")]
     #[must_use]
-    pub fn remote_index(&self) -> Option<u64> {
+    pub fn remote_index(&self) -> Option<u32> {
         self.channel
             .read()
             .as_ref()

@@ -78,7 +78,7 @@ pub use relay::node::RelayTap;
 #[cfg(feature = "relay")]
 pub use relay::node::{RelayLimits, RelayPolicy};
 #[cfg(feature = "security")]
-pub use security::{Keypair, ReplayWindow};
+pub use security::{Cipher, Keypair, ReplayWindow};
 
 /// Raw byte passthrough codec: zudp treats the payload as opaque bytes.
 ///
@@ -394,6 +394,9 @@ pub struct Config {
     /// Punch relayed sessions through to a direct path when NAT allows it.
     #[cfg(feature = "security")]
     pub(crate) punching: bool,
+    /// Offer AES-256-GCM in handshakes when the CPU runs it in hardware.
+    #[cfg(feature = "security")]
+    pub(crate) aes_gcm: bool,
     /// Relays allowed to deliver new inbound relayed sessions.
     #[cfg(feature = "security")]
     pub(crate) accept_relays: Vec<SocketAddr>,
@@ -442,6 +445,8 @@ impl Default for Config {
             pinned_keys: Vec::new(),
             #[cfg(feature = "security")]
             punching: true,
+            #[cfg(feature = "security")]
+            aes_gcm: true,
             #[cfg(feature = "security")]
             accept_relays: Vec::new(),
             #[cfg(feature = "relay")]
@@ -581,6 +586,20 @@ impl Zudp {
     #[must_use]
     pub fn punching(mut self, enabled: bool) -> Self {
         self.config.punching = enabled;
+        self
+    }
+
+    /// Offer AES-256-GCM as the transport cipher (default: `true`).
+    ///
+    /// A session uses AES-256-GCM when both ends offer it, which they only do on CPUs with
+    /// AES and carry-less multiply instructions (x86 AES-NI + PCLMULQDQ, ARMv8 AES + PMULL);
+    /// there it is several times faster than ChaCha20-Poly1305.  Otherwise, or with this
+    /// off, sessions use ChaCha20-Poly1305.  Both are 256-bit AEADs keyed by the same Noise
+    /// handshake.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn aes_gcm(mut self, enabled: bool) -> Self {
+        self.config.aes_gcm = enabled;
         self
     }
 
@@ -1435,6 +1454,15 @@ impl<M> ZudpSocket<M> {
             .set_blocked(addr, dropped, true);
     }
 
+    /// The transport cipher of the session with `peer`; `None` without a session.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn peer_cipher(&self, peer: impl Into<PeerAddr>) -> Option<Cipher> {
+        let peer = self.inner.engine.peers.get(&peer.into())?.value().clone();
+        let channel = peer.channel.read();
+        channel.as_ref().map(security::SecureChannel::cipher)
+    }
+
     /// The remote peer's X25519 static public key as negotiated by the Noise
     /// handshake.  Returns `None` if the peer is unknown or the handshake has
     /// not yet completed.
@@ -1671,6 +1699,14 @@ impl<M> ZudpConn<M> {
     #[must_use]
     pub fn congestion_factor(&self) -> Option<f64> {
         self.socket.peer_congestion_factor(self.peer())
+    }
+
+    /// The transport cipher of the session with the bound peer; see
+    /// [`ZudpSocket::peer_cipher`].
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn peer_cipher(&self) -> Option<Cipher> {
+        self.socket.peer_cipher(self.peer())
     }
 
     /// Full statistics snapshot for the bound peer.

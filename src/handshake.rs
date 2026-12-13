@@ -3,9 +3,14 @@
 //! Message flow (`step` byte on the wire):
 //!
 //! ```text
-//! 1  initiator → responder   e                 payload: initiator session index
-//! 2  responder → initiator   e, ee, s, es      payload: responder session index
+//! 1  initiator → responder   e                 payload: initiator session index, capabilities
+//! 2  responder → initiator   e, ee, s, es      payload: responder session index, capabilities
 //! 3  initiator → responder   s, se             (no payload)
+//!
+//! A session index is a 32-bit big-endian number, never 0; capabilities are one byte (bit 0:
+//! AES-256-GCM in hardware).  The transport cipher is AES-256-GCM when both ends set bit 0,
+//! ChaCha20-Poly1305 otherwise.  msg1's payload is not encrypted but is part of the
+//! handshake transcript, so tampering with it makes msg2 fail.
 //! ```
 //!
 //! Recovery rules, because any of these datagrams can be lost or the remote can restart:
@@ -32,7 +37,7 @@ use crate::{
     engine::EngineInner,
     frame::{Frame, WIRE_VERSION},
     peer::random_u64,
-    security::{SecureChannel, build_initiator, build_responder},
+    security::{Capabilities, SecureChannel, build_initiator, build_responder},
 };
 
 const STEP_INIT: u8 = 1;
@@ -46,8 +51,29 @@ const RETRY_MAX: Duration = Duration::from_secs(1);
 /// Largest Noise XX message (msg2: 32 e + 48 s + 16 tag + 8 payload + 16 tag), with headroom.
 const MSG_BUF: usize = 256;
 
-/// Session index length carried in msg1 / msg2 payloads.
-const INDEX_LEN: usize = 8;
+/// What msg1 and msg2 carry: the sender's session index and capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hello {
+    index: u32,
+    caps: Capabilities,
+}
+
+impl Hello {
+    const LEN: usize = 5;
+
+    fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[..4].copy_from_slice(&self.index.to_be_bytes());
+        out[4] = self.caps.bits();
+        out
+    }
+
+    fn parse(payload: &[u8]) -> Option<Self> {
+        let index = u32::from_be_bytes(payload.get(..4)?.try_into().ok()?);
+        let caps = Capabilities::from_bits(*payload.get(4)?);
+        (index != 0).then_some(Self { index, caps })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
@@ -72,9 +98,11 @@ pub(crate) struct Pending {
     hs: snow::HandshakeState,
     role: Role,
     /// Session index we told the remote to put on Secure frames addressed to us.
-    pub(crate) local_index: u64,
+    pub(crate) local_index: u32,
     /// Remote's session index, learned from msg1 (responder) or msg2 (initiator).
-    remote_index: u64,
+    remote_index: u32,
+    /// What the remote advertised, learned with its index.
+    remote_caps: Capabilities,
     started: Instant,
     /// Wire bytes of the last message we sent, resent on retransmit.
     last_sent: Bytes,
@@ -111,9 +139,27 @@ fn wire(step: u8, payload: Vec<u8>) -> Bytes {
     .encode()
 }
 
-fn read_index(payload: &[u8]) -> Option<u64> {
-    let bytes: [u8; INDEX_LEN] = payload.get(..INDEX_LEN)?.try_into().ok()?;
-    Some(u64::from_be_bytes(bytes))
+/// A session index nobody uses: not 0, not an installed session's, not a pending one's.
+fn fresh_index(inner: &EngineInner, pending: &PendingMap) -> u32 {
+    loop {
+        // Truncation keeps 32 of 64 random bits.
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "any 32 random bits will do"
+        )]
+        let index = random_u64() as u32;
+        if index != 0
+            && !inner.by_index.contains_key(&index)
+            && !pending.values().any(|p| p.local_index == index)
+        {
+            return index;
+        }
+    }
+}
+
+/// What this socket advertises in its handshakes.
+fn local_caps(inner: &EngineInner) -> Capabilities {
+    Capabilities::local(inner.config.aes_gcm)
 }
 
 fn remote_static(hs: &snow::HandshakeState) -> Option<[u8; 32]> {
@@ -134,10 +180,19 @@ fn claimed_key_ok(from: PeerAddr, hs: &snow::HandshakeState) -> bool {
     }
 }
 
-fn into_established(mut pending: Pending, finish_wire: Option<Bytes>) -> Result<Done, snow::Error> {
+fn into_established(
+    inner: &EngineInner,
+    mut pending: Pending,
+    finish_wire: Option<Bytes>,
+) -> Result<Done, snow::Error> {
     let remote_static = remote_static(&pending.hs);
-    let channel =
-        SecureChannel::from_handshake(&mut pending.hs, pending.local_index, pending.remote_index)?;
+    let cipher = local_caps(inner).cipher_with(pending.remote_caps);
+    let channel = SecureChannel::from_handshake(
+        &mut pending.hs,
+        pending.local_index,
+        pending.remote_index,
+        cipher,
+    )?;
     Ok((
         Established {
             channel,
@@ -214,17 +269,20 @@ fn respond(
         }
     };
     let mut buf = [0u8; MSG_BUF];
-    let Some(remote_index) = hs
+    let Some(theirs) = hs
         .read_message(payload, &mut buf)
         .ok()
-        .and_then(|n| read_index(&buf[..n]))
+        .and_then(|n| Hello::parse(&buf[..n]))
     else {
         tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg1");
         return (None, None);
     };
-    let local_index = random_u64();
+    let ours = Hello {
+        index: fresh_index(inner, pending),
+        caps: local_caps(inner),
+    };
     let mut out = vec![0u8; MSG_BUF];
-    let n = match hs.write_message(&local_index.to_be_bytes(), &mut out) {
+    let n = match hs.write_message(&ours.to_bytes(), &mut out) {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!(target: "zudp::handshake", peer = %from, "write msg2: {e}");
@@ -238,8 +296,9 @@ fn respond(
         Pending {
             hs,
             role: Role::Responder,
-            local_index,
-            remote_index,
+            local_index: ours.index,
+            remote_index: theirs.index,
+            remote_caps: theirs.caps,
             started: Instant::now(),
             last_sent: reply.clone(),
             last_received: Some(payload.clone()),
@@ -275,11 +334,11 @@ fn finish_as_initiator(
         return (None, None);
     };
     let mut buf = [0u8; MSG_BUF];
-    let Some(remote_index) = state
+    let Some(theirs) = state
         .hs
         .read_message(payload, &mut buf)
         .ok()
-        .and_then(|n| read_index(&buf[..n]))
+        .and_then(|n| Hello::parse(&buf[..n]))
     else {
         // A forged or corrupted msg2 leaves our state unusable; start over on retransmit.
         tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg2");
@@ -297,7 +356,8 @@ fn finish_as_initiator(
         }
         return (None, None);
     }
-    state.remote_index = remote_index;
+    state.remote_index = theirs.index;
+    state.remote_caps = theirs.caps;
     let mut out = vec![0u8; MSG_BUF];
     let n = match state.hs.write_message(&[], &mut out) {
         Ok(n) => n,
@@ -311,7 +371,7 @@ fn finish_as_initiator(
     let Some(state) = pending.remove(&from) else {
         return (None, None);
     };
-    match into_established(state, Some(finish.clone())) {
+    match into_established(inner, state, Some(finish.clone())) {
         Ok(done) => (Some(finish), Some(done)),
         Err(e) => {
             tracing::error!(target: "zudp::handshake", peer = %from, "into_transport_mode: {e}");
@@ -330,7 +390,7 @@ fn restart_initiator(
     let Some(kp) = inner.keypair.as_ref() else {
         return;
     };
-    if let Ok(mut fresh) = new_initiator(kp) {
+    if let Ok(mut fresh) = new_initiator(inner, kp, pending) {
         fresh.waiter = stale.waiter;
         fresh.started = stale.started;
         pending.insert(from, fresh);
@@ -367,7 +427,7 @@ fn finish_as_responder(
     let Some(state) = pending.remove(&from) else {
         return (None, None);
     };
-    match into_established(state, None) {
+    match into_established(inner, state, None) {
         Ok(done) => (None, Some(done)),
         Err(e) => {
             tracing::error!(target: "zudp::handshake", peer = %from, "into_transport_mode: {e}");
@@ -376,18 +436,26 @@ fn finish_as_responder(
     }
 }
 
-fn new_initiator(kp: &crate::security::Keypair) -> Result<Pending, Error> {
+fn new_initiator(
+    inner: &EngineInner,
+    kp: &crate::security::Keypair,
+    pending: &PendingMap,
+) -> Result<Pending, Error> {
     let mut hs = build_initiator(kp)?;
-    let local_index = random_u64();
+    let ours = Hello {
+        index: fresh_index(inner, pending),
+        caps: local_caps(inner),
+    };
     let mut out = vec![0u8; MSG_BUF];
-    let n = hs.write_message(&local_index.to_be_bytes(), &mut out)?;
+    let n = hs.write_message(&ours.to_bytes(), &mut out)?;
     out.truncate(n);
     let our_ephemeral = out.get(..32).and_then(|e| e.try_into().ok());
     Ok(Pending {
         hs,
         role: Role::Initiator,
-        local_index,
+        local_index: ours.index,
         remote_index: 0,
+        remote_caps: Capabilities::default(),
         started: Instant::now(),
         last_sent: wire(STEP_INIT, out),
         last_received: None,
@@ -422,7 +490,7 @@ pub(crate) fn fail_unreachable(inner: &EngineInner, peer: PeerAddr) -> bool {
 }
 
 /// `true` when `index` belongs to a handshake that has not finished on our side yet.
-pub(crate) fn is_pending_index(inner: &EngineInner, index: u64) -> bool {
+pub(crate) fn is_pending_index(inner: &EngineInner, index: u32) -> bool {
     inner
         .pending
         .lock()
@@ -440,11 +508,13 @@ pub(crate) async fn initiate(engine: &Weak<EngineInner>, peer: PeerAddr) -> Resu
         let Some(kp) = inner.keypair.as_ref() else {
             return Ok(());
         };
-        let mut state = new_initiator(kp)?;
+        let mut pending = inner.pending.lock();
+        let mut state = new_initiator(&inner, kp, &pending)?;
         let (tx, rx) = oneshot::channel();
         state.waiter = Some(tx);
         // Registered before the first send so a fast msg2 always finds the initiator state.
-        inner.pending.lock().insert(peer, state);
+        pending.insert(peer, state);
+        drop(pending);
         (Instant::now() + inner.config.handshake_timeout, rx)
     };
 
@@ -565,8 +635,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn index_payload_roundtrip() {
-        assert_eq!(read_index(&42u64.to_be_bytes()), Some(42));
-        assert_eq!(read_index(&[1, 2, 3]), None);
+    fn hello_payload_roundtrip() {
+        let hello = Hello {
+            index: 42,
+            caps: Capabilities::from_bits(1),
+        };
+        assert_eq!(Hello::parse(&hello.to_bytes()), Some(hello));
+        assert_eq!(Hello::parse(&[1, 2, 3]), None);
+        assert_eq!(
+            Hello::parse(&[0, 0, 0, 0, 1]),
+            None,
+            "index 0 is never used"
+        );
     }
 }

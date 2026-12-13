@@ -182,7 +182,7 @@ Fragment bombs are also capped: `frag_total > 1 024` and more than 64 concurrent
 
 ## End-to-end encryption
 
-Requires `features = ["security"]`. Uses Noise XX with X25519 DH, ChaCha20-Poly1305 AEAD, and BLAKE2s — the same cryptography as WireGuard. Mutual authentication: both sides verify each other's public key.
+Requires `features = ["security"]`. Uses Noise XX with X25519 DH and BLAKE2s, and ChaCha20-Poly1305 — the same cryptography as WireGuard — or AES-256-GCM when both ends run it in hardware. Mutual authentication: both sides verify each other's public key.
 
 ```rust
 use zudp::{Keypair, Zudp};
@@ -313,7 +313,7 @@ The policy (`RelayPolicy`, or any `Fn(&[u8; 32], &[u8; 32]) -> bool`) is consult
 
 The relay **sees**: the static keys of its own clients and their public addresses; who talks to whom, when, how often and how much (frame sizes and timing); who asked to be introduced to whom.
 
-The relay **cannot**: read anything (end-to-end ChaCha20-Poly1305 under keys it never holds); forge a frame or a sender (the end-to-end handshake authenticates the peer, the claimed sender is checked against it); replay frames (anti-replay window); impersonate a peer (Noise XX, plus pins); redirect a session to another address (a new direct path has to answer an encrypted challenge at that address); open sessions toward clients that did not accept it; learn a client's address for a client that did not approve punching to that peer.
+The relay **cannot**: read anything (end-to-end AEAD under keys it never holds); forge a frame or a sender (the end-to-end handshake authenticates the peer, the claimed sender is checked against it); replay frames (anti-replay window); impersonate a peer (Noise XX, plus pins); redirect a session to another address (a new direct path has to answer an encrypted challenge at that address); open sessions toward clients that did not accept it; learn a client's address for a client that did not approve punching to that peer.
 
 The relay **can**: drop, delay or reorder traffic (a denial of service any on-path router has), and end a relayed session early — an `Unreachable` ends a session that has no direct path, and a forged `SessionUnknown` triggers a re-handshake — which is no more than dropping its traffic would do; lie in an introduction, which makes the clients send a few authenticated probes and one challenge to a plausible wrong address and then stay on the relay. A relayed session is bound to the relay it was opened through (and to that relay's address as the client sees it).
 
@@ -344,15 +344,14 @@ while let Ok(event) = events.recv().await {
 
 Direct connections work for client→server topologies where the server has a public IP. Peers that are both behind NAT connect through a relay node (see [Relay and NAT traversal](#relay-and-nat-traversal)).
 
-## Wire version 3
+## Wire version 4
 
-`WIRE_VERSION` is 3; peers on another version ignore each other's handshakes. Changes from 2:
+`WIRE_VERSION` is 4; peers on another version ignore each other's handshakes. Changes from 3:
 
-- The plaintext, socket-wide `Relay` frame (and `relay()`, `relay_allowlist`, `max_relay_entries`, `set_relay_policy(allowlist, cap)`) is gone.
-- Relayed sessions use `Via` (`0x06`), `ViaFrom` (`0x0E`) and `Unreachable` (`0x0F`); hole punching uses `IntroRequest` (`0x10`) and `Intro` (`0x11`), and direct paths are validated with `PathChallenge` (`0x12`) / `PathResponse` (`0x13`). All of them only ever travel inside a `Secure` frame; a plaintext one is dropped.
-- Secure frames are checked against an anti-replay window.
+- Session indexes are 32 bits: a `Secure` frame carries 13 bytes of trailer plus the 16-byte tag, so a sealed datagram is 30 bytes larger than its payload (WireGuard: 32).
+- Handshake hellos carry a capability byte; sessions run AES-256-GCM when both ends have AES instructions and ChaCha20-Poly1305 otherwise (`Zudp::aes_gcm(false)` opts out, `peer_cipher` tells which one a session uses).
 
-API changes that come with it: peers are addressed by `PeerAddr` (see [Addressing peers](#addressing-peers)); `Packet::from`, `PeerEvent` fields and the peer in `Error::{NoSession, PeerTimeout, HandshakeTimeout}` are `PeerAddr`; `ZudpConn::peer()` returns `PeerAddr`. Code that kept peers in a `HashMap<SocketAddr, _>` switches the key type to `PeerAddr`.
+Changes from 2 to 3: the plaintext, socket-wide `Relay` frame is gone; relayed sessions use `Via` (`0x06`), `ViaFrom` (`0x0E`) and `Unreachable` (`0x0F`), hole punching uses `IntroRequest` (`0x10`) and `Intro` (`0x11`), direct paths are validated with `PathChallenge` (`0x12`) / `PathResponse` (`0x13`), all only inside a `Secure` frame; Secure frames are checked against an anti-replay window; peers are addressed by `PeerAddr` (see [Addressing peers](#addressing-peers)).
 
 ## License
 

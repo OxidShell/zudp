@@ -97,7 +97,7 @@ pub(crate) struct EngineInner {
     pub pending: Mutex<crate::handshake::PendingMap>,
     /// Our session index → peer, so Secure frames find their session from any address.
     #[cfg(feature = "security")]
-    pub by_index: DashMap<u64, Arc<PeerState>>,
+    pub by_index: DashMap<u32, Arc<PeerState>>,
     /// Budget for `SessionUnknown` replies per source IP.
     #[cfg(feature = "security")]
     pub hint_limiter: Mutex<crate::rate::RateLimiter<PeerAddr>>,
@@ -1598,7 +1598,7 @@ fn announce_plain_peer(inner: &EngineInner, from: PeerAddr) {
 async fn open_secure(
     inner: &Arc<EngineInner>,
     from: SocketAddr,
-    index: u64,
+    index: u32,
     nonce: u64,
     ciphertext: BytesMut,
     recv_states: &mut RecvStates,
@@ -1672,7 +1672,7 @@ fn is_punched(inner: &EngineInner, addr: SocketAddr) -> bool {
 }
 
 #[cfg(feature = "security")]
-pub(crate) async fn send_session_unknown(inner: &Arc<EngineInner>, to: PeerAddr, index: u64) {
+pub(crate) async fn send_session_unknown(inner: &Arc<EngineInner>, to: PeerAddr, index: u32) {
     // Per source network (an IPv6 /64) for direct peers.  Relayed peers get their own budget each, so peers
     // behind one relay do not starve each other, under an aggregate per relay, because the
     // relay chooses the keys.  Port 0 / 1 keep the direct and the aggregate keys apart.
@@ -1700,7 +1700,7 @@ pub(crate) async fn send_session_unknown(inner: &Arc<EngineInner>, to: PeerAddr,
 /// background.  The hint is unauthenticated, so it only ever starts a handshake — the old
 /// session stays until a new one replaces it.
 #[cfg(feature = "security")]
-pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index: u64) {
+pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index: u32) {
     // The session at `from` itself, or a relayed peer we punched through that answers from
     // the same address — both can exist at once; the index tells which one was lost.
     let direct = inner.peers.get(&from).map(|r| r.value().clone());

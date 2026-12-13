@@ -71,8 +71,8 @@ Fragment  (0x05): [payload] [msg_id:u32] [frag_total:u16] [frag_idx:u16] [seq:u6
 Via       (0x06): [inner] [to:32B]                                                          + [0x06]  ← inside Secure only
 Probe     (0x07): [app_id:u64] [proto_ver:u16]                                               + [0x07]
 Beacon    (0x08): [meta]   [data_port:u16] [proto_ver:u16] [app_id:u64]                      + [0x08]
-Handshake (0x09): [noise_msg]                                                                + [0x09]  ← security feature
-Secure    (0x0A): [ciphertext] [nonce:u64]                                                   + [0x0A]  ← security feature
+Handshake (0x09): [noise_msg] [step:u8] [version:u8]                                       + [0x09]  ← security feature
+Secure    (0x0A): [ciphertext+tag] [nonce:u64] [index:u32]                                   + [0x0A]  ← security feature (wire v4)
 MtuProbe  (0x0B): [zeros:padding_bytes] [probe_id:u16]                                       + [0x0B]  total = padding + 3 B
 MtuAck    (0x0C): [probe_id:u16]                                                             + [0x0C]  always 3 B
 ViaFrom   (0x0E): [inner] [from:32B]                                                        + [0x0E]  ← inside Secure only
@@ -80,6 +80,7 @@ Unreach.  (0x0F): [to:32B]                                                      
 IntroReq  (0x10): [peer:32B]                                                                + [0x10]  ← inside Secure only
 PathChal. (0x12): [token:u64]                                                              + [0x12]  ← inside Secure only
 PathResp. (0x13): [token:u64]                                                              + [0x13]  ← inside Secure only
+SessUnkn. (0x0D): [index:u32]                                                               + [0x0D]  ← security feature (wire v4)
 Intro     (0x11): [port:u16] [ip:4B|16B] [0x00 v4|0x01 v6] [peer:32B]                       + [0x11]  ← inside Secure only
 ```
 

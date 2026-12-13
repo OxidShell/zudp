@@ -660,3 +660,40 @@ async fn send_unreliable_many_plain() {
 async fn send_unreliable_many_secure() {
     batch_roundtrip(true).await;
 }
+
+/// Both ends with AES in hardware run AES-256-GCM; one end without it, or with it turned
+/// off, makes the session ChaCha20-Poly1305.  Traffic flows either way.
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn cipher_is_negotiated() {
+    use zudp::{Cipher, Keypair};
+
+    for (server_aes, client_aes) in [(true, true), (true, false), (false, true)] {
+        let mut server: zudp::ZudpSocket<Vec<u8>> = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .aes_gcm(server_aes)
+            .listen()
+            .await
+            .unwrap();
+        let mut client = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .aes_gcm(client_aes)
+            .connect::<Vec<u8>>(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        client.send(b"hi".to_vec()).await.unwrap();
+        let pkt = recv!(server);
+        server.send(b"back".to_vec(), pkt.from).await.unwrap();
+        assert_eq!(recv!(client).msg, b"back");
+        let cipher = server.peer_cipher(pkt.from);
+        if server_aes && client_aes {
+            // AES-256-GCM on a CPU with AES instructions, ChaCha20-Poly1305 otherwise.
+            assert!(cipher.is_some());
+        } else {
+            assert_eq!(cipher, Some(Cipher::ChaCha20Poly1305));
+        }
+        assert_eq!(client.peer_cipher(), cipher);
+    }
+}

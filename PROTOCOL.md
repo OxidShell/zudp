@@ -1,6 +1,6 @@
 # ZUDP Protocol Specification
 
-Wire version 3 — the wire format is not yet stable.
+Wire version 4 — the wire format is not yet stable.
 
 ---
 
@@ -38,10 +38,10 @@ All multi-byte integers are **big-endian**.
 | `0x07` | Probe | 11 B |
 | `0x08` | Beacon | 21 B + meta |
 | `0x09` | Handshake | 3 B + Noise message (40–104 B) |
-| `0x0A` | Secure | 17 B + AEAD tag (16 B) |
+| `0x0A` | Secure | 13 B + AEAD tag (16 B) |
 | `0x0B` | MtuProbe | 3 B + padding |
 | `0x0C` | MtuAck | 3 B |
-| `0x0D` | SessionUnknown | 9 B |
+| `0x0D` | SessionUnknown | 5 B |
 | `0x0E` | ViaFrom *(inside Secure only)* | 33 B |
 | `0x0F` | Unreachable *(inside Secure only)* | 33 B |
 | `0x10` | IntroRequest *(inside Secure only)* | 33 B |
@@ -51,7 +51,7 @@ All multi-byte integers are **big-endian**.
 
 ### Wire version
 
-The session protocol is versioned by `WIRE_VERSION` (currently **3**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Discovery has its own `proto_ver` (see *Discovery*).
+The session protocol is versioned by `WIRE_VERSION` (currently **4**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Version 4 shortened session indexes to 32 bits and made the handshake negotiate the transport cipher (AES-256-GCM or ChaCha20-Poly1305). Discovery has its own `proto_ver` (see *Discovery*).
 
 ---
 
@@ -152,7 +152,7 @@ Intro        : [port: u16] [ip: 4|16 bytes] [addr tag: 0x00 v4 | 0x01 v6] [peer:
 - `ViaFrom { from }`: `inner` came from the client with key `from`. The receiver treats this as a claim: a handshake must authenticate exactly `from`, and a Secure frame's session index must name the session with `from` through this relay; otherwise the frame is dropped (`EngineStats::dropped_forged`).
 - `IntroRequest { peer }` / `Intro { peer, addr }`: hole punching (see *Relayed sessions*).
 
-A relayed frame carries 66 bytes more than a direct one (`Via`/`ViaFrom` header 33 B, relay session Secure header 17 B and AEAD tag 16 B); relayed peers fragment at `min(relay path MTU, mtu) - 66`, and never above 1 448 B, so the inner frame (chunk + 19 B Fragment header + 33 B Secure overhead) stays within 1 500 B, the default `max_inner` of a relay node. A relay configured with a smaller `max_inner` drops larger fragments (`relay_dropped_oversize`). The relayed size applies even after punching, because the path can fall back to the relay at any time.
+A relayed frame carries 62 bytes more than a direct one (`Via`/`ViaFrom` header 33 B, relay session Secure trailer 13 B and AEAD tag 16 B); relayed peers fragment at `min(relay path MTU, mtu) - 62`, and never above 1 452 B, so the inner frame (chunk + 19 B Fragment header + 29 B Secure overhead) stays within 1 500 B, the default `max_inner` of a relay node. A relay configured with a smaller `max_inner` drops larger fragments (`relay_dropped_oversize`). The relayed size applies even after punching, because the path can fall back to the relay at any time.
 
 ### Relayed sessions *(feature: `security`)*
 
@@ -190,23 +190,25 @@ Message sizes for `Noise_XX_25519_ChaChaPoly_BLAKE2s`:
 
 | Message | Direction | Noise size | Noise payload |
 |---|---|---|---|
-| msg1 | initiator → responder | 40 B | initiator session index (u64, plaintext) |
-| msg2 | responder → initiator | 104 B | responder session index (u64, encrypted) |
+| msg1 | initiator → responder | 37 B | initiator hello (plaintext, part of the transcript) |
+| msg2 | responder → initiator | 101 B | responder hello (encrypted) |
 | msg3 | initiator → responder | 64 B | — |
 
-After all three messages the handshake is complete. Both sides call `into_stateless_transport_mode()` and all subsequent data frames are wrapped in `Secure` frames addressed with the other side's session index.
+A hello is `[index: u32 BE][capabilities: u8]`: the session index the sender wants on Secure frames addressed to it (never 0, unique among the sender's sessions and pending handshakes) and what it offers. Capability bit 0 means "AES-256-GCM in hardware" (x86 AES-NI + PCLMULQDQ, ARMv8 AES + PMULL, and not turned off with `aes_gcm(false)`); the other bits are reserved and ignored. Tampering with msg1's plaintext hello changes the handshake hash, so msg2 fails to decrypt.
+
+After all three messages the handshake is complete. Both sides take the two transport keys of the Noise split (`initiator → responder`, `responder → initiator`) and use them with the negotiated cipher: **AES-256-GCM** when both hellos set bit 0, **ChaCha20-Poly1305** otherwise. All subsequent data frames are wrapped in `Secure` frames addressed with the other side's session index.
 
 ### Secure — `0x0A` *(feature: `security`)*
 
-A Noise-encrypted data frame. The `ciphertext` is the output of `ChaCha20-Poly1305` AEAD applied to any plain inner frame — once the channel is established, all frame types except Handshake, SessionUnknown and Probe/Beacon/MtuProbe are wrapped in Secure.
+A Noise-encrypted data frame. The `ciphertext` is the output of the session's AEAD (AES-256-GCM or ChaCha20-Poly1305, see *Handshake*) applied to any plain inner frame — once the channel is established, all frame types except Handshake, SessionUnknown and Probe/Beacon/MtuProbe are wrapped in Secure.
 
 ```
-[ciphertext bytes] [nonce: u64] [index: u64] [0x0A]
+[ciphertext bytes] [nonce: u64] [index: u32] [0x0A]
 ```
 
 - `index`: the session index the **receiver** chose in the handshake. The receiver finds the session by index, not by source address, so a session keeps working after the sender's address changes (see *Network Migration*).
 
-- `nonce`: per-peer send-side counter, strictly increasing per sender. Provided explicitly because UDP packets may arrive out of order. The 96-bit AEAD nonce is the Noise `ChaChaPoly` one: 32 zero bits, then the counter little endian. Each direction has its own key, the two halves of the Noise split, so a frame is exactly what a Noise transport would produce; the implementation seals and opens frames in place without a lock.
+- `nonce`: per-peer send-side counter, strictly increasing per sender. Provided explicitly because UDP packets may arrive out of order. The 96-bit AEAD nonce is the Noise one for the cipher: 32 zero bits, then the counter (little endian for ChaCha20-Poly1305, big endian for AES-256-GCM). Each direction has its own key, the two halves of the Noise split, so a frame is exactly what a Noise transport would produce; the implementation seals and opens frames in place without a lock.
 - The AEAD tag (16 B) is appended to the ciphertext by the cipher; it is not a separate field.
 - The decrypting side validates the tag before delivering the plaintext.
 - NACK retransmits re-encrypt the original plaintext with a **fresh nonce** to avoid nonce reuse. The old nonce must not be reused even if the ciphertext is identical.
@@ -215,7 +217,7 @@ A Noise-encrypted data frame. The `ciphertext` is the output of `ChaCha20-Poly13
 ### SessionUnknown — `0x0D` *(feature: `security`)*
 
 ```
-[index: u64] [0x0D]
+[index: u32] [0x0D]
 ```
 
 Sent in plaintext in reply to a Secure frame whose `index` the receiver does not know (it restarted and lost the session), rate-limited to 5 per second per source network (IPv4 address or IPv6 /64; for sessions through a relay: per relayed peer, under an aggregate budget per relay since the relay chooses the keys). At most 4 096 budgets are tracked; a new one replaces the least recently used, which only ever starts that source over with a full budget. The initiator of the session named by `index` starts a new handshake in the background (at most once per handshake timeout); the old session stays in place until the new one replaces it, so a forged SessionUnknown can cost a handshake but cannot tear a session down. Responders ignore it.
@@ -397,7 +399,7 @@ Each `Discovery::advertise`, `scan_stream`, and `scan_once` call binds its own s
 
 ### Noise pattern
 
-`Noise_XX_25519_ChaChaPoly_BLAKE2s` — mutual authentication, X25519 DH, ChaCha20-Poly1305 AEAD, BLAKE2s hash. The same pattern used by WireGuard.
+`Noise_XX_25519_ChaChaPoly_BLAKE2s` — mutual authentication, X25519 DH, ChaCha20-Poly1305 AEAD, BLAKE2s hash (WireGuard uses the same primitives with the IK pattern). The transport keys of the split are then used with the negotiated cipher, AES-256-GCM or ChaCha20-Poly1305 (see *Handshake*).
 
 - XX means both endpoints exchange their static public keys and authenticate each other.
 - No pre-shared knowledge required — no certificate authorities, no PSK.

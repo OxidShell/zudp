@@ -216,7 +216,7 @@ async fn open_via_from(
 async fn open_relayed_secure(
     engine: &Arc<EngineInner>,
     handle: PeerAddr,
-    index: u64,
+    index: u32,
     nonce: u64,
     ciphertext: BytesMut,
 ) -> Option<(Arc<PeerState>, Frame)> {

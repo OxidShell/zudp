@@ -163,22 +163,100 @@ impl NonceWindow {
     }
 }
 
-/// One direction's half of a session: a ChaCha20-Poly1305 key from the Noise split.
-///
-/// The 96-bit AEAD nonce is the Noise `ChaChaPoly` one, 32 zero bits then the 64-bit
-/// counter little endian, so the frames are what a Noise transport would produce.
-struct DirectionKey(LessSafeKey);
+/// The AEAD a session's transport keys are used with, negotiated in the handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cipher {
+    /// ChaCha20-Poly1305: fast everywhere, constant time without special instructions.
+    ChaCha20Poly1305,
+    /// AES-256-GCM: several times faster where the CPU has AES and carry-less multiply
+    /// instructions (x86 AES-NI + PCLMULQDQ, ARMv8 AES + PMULL).
+    Aes256Gcm,
+}
 
-impl DirectionKey {
-    fn new(key: &[u8; 32]) -> Self {
-        let unbound = UnboundKey::new(&aead::CHACHA20_POLY1305, key)
-            .expect("invariant: a 32-byte key is valid for ChaCha20-Poly1305");
-        Self(LessSafeKey::new(unbound))
+/// What a handshake message advertises about its sender, one bit per feature.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Capabilities(u8);
+
+impl Capabilities {
+    /// The sender runs AES-256-GCM in hardware and wants it.
+    const AES_256_GCM: u8 = 0x01;
+
+    /// What this host offers; AES only when `aes` allows it and the CPU accelerates it.
+    pub(crate) fn local(aes: bool) -> Self {
+        Self(if aes && hardware_aes() {
+            Self::AES_256_GCM
+        } else {
+            0
+        })
     }
 
-    fn nonce(counter: u64) -> Nonce {
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub(crate) fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The cipher two ends with these capabilities use: AES-256-GCM only when both run it
+    /// in hardware, so neither ever falls back to a slow software AES.
+    pub(crate) fn cipher_with(self, other: Self) -> Cipher {
+        if self.0 & other.0 & Self::AES_256_GCM != 0 {
+            Cipher::Aes256Gcm
+        } else {
+            Cipher::ChaCha20Poly1305
+        }
+    }
+}
+
+/// `true` when the CPU runs AES-GCM in hardware.
+fn hardware_aes() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// One direction's half of a session: a key from the Noise split and its cipher.
+///
+/// The 96-bit AEAD nonce is the Noise one for the cipher, 32 zero bits then the 64-bit
+/// counter (little endian for `ChaChaPoly`, big endian for `AESGCM`), so the frames are
+/// what a Noise transport with that cipher would produce.
+struct DirectionKey {
+    key: LessSafeKey,
+    cipher: Cipher,
+}
+
+impl DirectionKey {
+    fn new(key: &[u8; 32], cipher: Cipher) -> Self {
+        let algorithm = match cipher {
+            Cipher::ChaCha20Poly1305 => &aead::CHACHA20_POLY1305,
+            Cipher::Aes256Gcm => &aead::AES_256_GCM,
+        };
+        let unbound = UnboundKey::new(algorithm, key)
+            .expect("invariant: a 32-byte key is valid for both ciphers");
+        Self {
+            key: LessSafeKey::new(unbound),
+            cipher,
+        }
+    }
+
+    fn nonce(&self, counter: u64) -> Nonce {
         let mut bytes = [0u8; aead::NONCE_LEN];
-        bytes[4..].copy_from_slice(&counter.to_le_bytes());
+        bytes[4..].copy_from_slice(&match self.cipher {
+            Cipher::ChaCha20Poly1305 => counter.to_le_bytes(),
+            Cipher::Aes256Gcm => counter.to_be_bytes(),
+        });
         Nonce::assume_unique_for_key(bytes)
     }
 }
@@ -199,9 +277,9 @@ pub struct SecureChannel {
     send_nonce: AtomicU64,
     replay: Mutex<NonceWindow>,
     /// Session index we chose; the remote stamps it on Secure frames it sends us.
-    local_index: u64,
+    local_index: u32,
     /// Session index the remote chose; stamped on every Secure frame we send it.
-    remote_index: u64,
+    remote_index: u32,
 }
 
 impl SecureChannel {
@@ -211,8 +289,9 @@ impl SecureChannel {
     /// [`snow::Error::State`] when the handshake is not finished.
     pub fn from_handshake(
         hs: &mut snow::HandshakeState,
-        local_index: u64,
-        remote_index: u64,
+        local_index: u32,
+        remote_index: u32,
+        cipher: Cipher,
     ) -> Result<Self, snow::Error> {
         if !hs.is_handshake_finished() {
             return Err(snow::Error::State(
@@ -227,8 +306,8 @@ impl SecureChannel {
             (&split.1, &split.0)
         };
         let channel = Self {
-            send: DirectionKey::new(send),
-            recv: DirectionKey::new(recv),
+            send: DirectionKey::new(send, cipher),
+            recv: DirectionKey::new(recv, cipher),
             send_nonce: AtomicU64::new(0),
             replay: Mutex::new(NonceWindow::default()),
             local_index,
@@ -240,13 +319,18 @@ impl SecureChannel {
     }
 
     #[must_use]
-    pub fn local_index(&self) -> u64 {
+    pub fn local_index(&self) -> u32 {
         self.local_index
     }
 
     #[must_use]
-    pub fn remote_index(&self) -> u64 {
+    pub fn remote_index(&self) -> u32 {
         self.remote_index
+    }
+
+    #[must_use]
+    pub fn cipher(&self) -> Cipher {
+        self.send.cipher
     }
 
     /// Encrypt `plaintext` in place under a fresh counter.  Returns the counter and the
@@ -261,8 +345,8 @@ impl SecureChannel {
         }
         let tag = self
             .send
-            .0
-            .seal_in_place_separate_tag(DirectionKey::nonce(nonce), Aad::empty(), plaintext)
+            .key
+            .seal_in_place_separate_tag(self.send.nonce(nonce), Aad::empty(), plaintext)
             .ok()?;
         let mut out = [0u8; TAG_LEN];
         out.copy_from_slice(tag.as_ref());
@@ -278,8 +362,8 @@ impl SecureChannel {
     pub fn open_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
         let len = self
             .recv
-            .0
-            .open_in_place(DirectionKey::nonce(nonce), Aad::empty(), sealed)
+            .key
+            .open_in_place(self.recv.nonce(nonce), Aad::empty(), sealed)
             .ok()?
             .len();
         self.replay.lock().accept(nonce).then_some(len)
@@ -387,8 +471,10 @@ mod tests {
         let mut tmp3 = vec![0u8; 256];
         resp.read_message(&msg3, &mut tmp3).unwrap();
 
-        let ch_i = SecureChannel::from_handshake(&mut init, 1, 2).unwrap();
-        let ch_r = SecureChannel::from_handshake(&mut resp, 2, 1).unwrap();
+        let ch_i =
+            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305).unwrap();
+        let ch_r =
+            SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305).unwrap();
 
         for (from, to) in [(&ch_i, &ch_r), (&ch_r, &ch_i)] {
             let plaintext = b"hello zudp security";
@@ -421,7 +507,8 @@ mod tests {
     #[test]
     fn interoperates_with_noise_transport() {
         let (mut init, resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
-        let ours = SecureChannel::from_handshake(&mut init, 1, 2).unwrap();
+        let ours =
+            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305).unwrap();
         let noise = resp.into_stateless_transport_mode().unwrap();
         let (nonce, sealed) = seal(&ours, b"from ring");
         let mut out = [0u8; 64];
@@ -454,8 +541,10 @@ mod tests {
         let kp_a = Keypair::generate();
         let (mut ti, _) = handshake_states(&kp_a, &Keypair::generate());
         let (_, mut tr_wrong) = handshake_states(&kp_a, &Keypair::generate());
-        let ch_send = SecureChannel::from_handshake(&mut ti, 1, 2).unwrap();
-        let ch_recv_wrong = SecureChannel::from_handshake(&mut tr_wrong, 2, 1).unwrap();
+        let ch_send =
+            SecureChannel::from_handshake(&mut ti, 1, 2, Cipher::ChaCha20Poly1305).unwrap();
+        let ch_recv_wrong =
+            SecureChannel::from_handshake(&mut tr_wrong, 2, 1, Cipher::ChaCha20Poly1305).unwrap();
         let (nonce, mut sealed) = seal(&ch_send, b"secret");
         assert_eq!(open(&ch_recv_wrong, nonce, &mut sealed), None);
     }
@@ -463,6 +552,33 @@ mod tests {
     #[test]
     fn unfinished_handshake_has_no_keys() {
         let mut init = build_initiator(&Keypair::generate()).unwrap();
-        assert!(SecureChannel::from_handshake(&mut init, 1, 2).is_err());
+        assert!(SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305).is_err());
+    }
+
+    #[test]
+    fn aes_gcm_roundtrip_and_cipher_mismatch() {
+        let (mut init, mut resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
+        let ch_i = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::Aes256Gcm).unwrap();
+        let ch_r = SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::Aes256Gcm).unwrap();
+        let (nonce, sealed) = seal(&ch_i, b"over aes");
+        let mut buf = sealed.clone();
+        assert_eq!(open(&ch_r, nonce, &mut buf), Some(&b"over aes"[..]));
+        // Same keys, other cipher: nothing authenticates.
+        let (mut init, mut resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
+        let aes = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::Aes256Gcm).unwrap();
+        let chacha =
+            SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305).unwrap();
+        let (nonce, mut sealed) = seal(&aes, b"x");
+        assert_eq!(open(&chacha, nonce, &mut sealed), None);
+    }
+
+    #[test]
+    fn aes_is_chosen_only_when_both_ends_offer_it() {
+        let aes = Capabilities(Capabilities::AES_256_GCM);
+        let none = Capabilities::default();
+        assert_eq!(aes.cipher_with(aes), Cipher::Aes256Gcm);
+        assert_eq!(aes.cipher_with(none), Cipher::ChaCha20Poly1305);
+        assert_eq!(none.cipher_with(aes), Cipher::ChaCha20Poly1305);
+        assert_eq!(Capabilities::local(false), none);
     }
 }

@@ -107,7 +107,8 @@ async fn aborted_handshake_does_not_wedge_the_address() {
             .build_initiator()
             .unwrap();
         let mut buf = vec![0u8; 1024];
-        let n = hs.write_message(&7u64.to_be_bytes(), &mut buf).unwrap();
+        // msg1 payload: session index 7, no capabilities.
+        let n = hs.write_message(&[0, 0, 0, 7, 0], &mut buf).unwrap();
         let mut wire = buf[..n].to_vec();
         wire.extend_from_slice(&[1, zudp::WIRE_VERSION, 0x09]);
         raw.send_to(&wire, addr).await.unwrap();

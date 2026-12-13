@@ -10,7 +10,9 @@ use crate::Error;
 /// 2: handshake frames carry step + version; Secure frames carry the receiver's session index.
 /// 3: the plaintext `Relay` frame is gone; relayed sessions travel as `Via` / `ViaFrom`
 ///    inside Secure frames, with `Unreachable`, `IntroRequest` and `Intro` for hole punching.
-pub const WIRE_VERSION: u8 = 3;
+/// 4: 32-bit session indexes; handshakes negotiate the transport cipher (AES-256-GCM when
+///    both ends have AES instructions, ChaCha20-Poly1305 otherwise).
+pub const WIRE_VERSION: u8 = 4;
 
 /// Maximum number of sequence numbers encoded in a single Nack frame.
 pub const MAX_NACK_SEQS: usize = 128;
@@ -31,8 +33,8 @@ pub const MAX_NACK_SEQS: usize = 128;
 /// MtuProbe  : [zeros: padding bytes][probe_id: u16 BE][0x0B]                     (3 + padding bytes)
 /// MtuAck    : [probe_id: u16 BE][0x0C]                                            (3 bytes)
 /// Handshake : [noise msg][step: u8][version: u8][0x09]                            (3 bytes)
-/// Secure    : [ciphertext][nonce: u64 BE][index: u64 BE][0x0A]                   (17 bytes)
-/// SessionUnknown : [index: u64 BE][0x0D]                                          (9 bytes)
+/// Secure    : [ciphertext][nonce: u64 BE][index: u32 BE][0x0A]                   (13 bytes)
+/// SessionUnknown : [index: u32 BE][0x0D]                                          (5 bytes)
 /// ```
 ///
 /// Relay frames, only ever sent inside a `Secure` frame (a plaintext one is dropped):
@@ -91,24 +93,24 @@ const ADDR_V4: u8 = 0x00;
 const ADDR_V6: u8 = 0x01;
 
 /// Bytes a relayed frame carries on top of a direct one: the `Via` / `ViaFrom` header
-/// (key + type) plus the relay session's `Secure` header and AEAD tag.
+/// (key + type) plus the relay session's `Secure` trailer and AEAD tag.
 #[cfg(feature = "security")]
-pub(crate) const VIA_OVERHEAD: usize = 33 + 17 + 16;
+pub(crate) const VIA_OVERHEAD: usize = 33 + SEAL_OVERHEAD;
 
 /// Bytes a sealed frame carries on top of its plaintext inner frame: the AEAD tag and the
 /// `Secure` trailer (nonce, index, type).
 #[cfg(feature = "security")]
 pub(crate) const SEAL_OVERHEAD: usize = 16 + SECURE_TRAILER;
 
-/// `[nonce: u64][index: u64][type]` after a `Secure` frame's ciphertext.
+/// `[nonce: u64][index: u32][type]` after a `Secure` frame's ciphertext.
 #[cfg(feature = "security")]
-const SECURE_TRAILER: usize = 17;
+const SECURE_TRAILER: usize = 13;
 
 /// Append the `Secure` trailer to `buf`, which holds the ciphertext and its tag.
 #[cfg(feature = "security")]
-pub(crate) fn put_secure_trailer(buf: &mut BytesMut, nonce: u64, index: u64) {
+pub(crate) fn put_secure_trailer(buf: &mut BytesMut, nonce: u64, index: u32) {
     buf.put_u64(nonce);
-    buf.put_u64(index);
+    buf.put_u32(index);
     buf.put_u8(TYPE_SECURE);
 }
 
@@ -126,9 +128,9 @@ pub(crate) const DATAGRAM_OVERHEAD: usize = 1;
 pub(crate) const RELAYED_INNER_MAX: usize = 1_500;
 
 /// What a fragment of a secure session adds to its chunk: the Fragment header (19 bytes)
-/// and the Secure header and AEAD tag (17 + 16).
+/// and the Secure trailer and AEAD tag.
 #[cfg(feature = "security")]
-pub(crate) const SECURE_FRAGMENT_OVERHEAD: usize = 19 + 17 + 16;
+pub(crate) const SECURE_FRAGMENT_OVERHEAD: usize = 19 + SEAL_OVERHEAD;
 
 #[derive(Debug, Clone)]
 pub enum Frame {
@@ -181,7 +183,7 @@ pub enum Frame {
     Secure {
         /// Session index the receiver chose during the handshake; finds the session even
         /// when the sender's address changed.
-        index: u64,
+        index: u32,
         nonce: u64,
         /// Ciphertext and tag, mutable so it is decrypted where it was received.
         ciphertext: BytesMut,
@@ -189,7 +191,7 @@ pub enum Frame {
     /// "I have no session with this index": the sender lost our session (it restarted).
     /// Unauthenticated, so it only ever prompts a re-handshake.
     #[cfg(feature = "security")]
-    SessionUnknown { index: u64 },
+    SessionUnknown { index: u32 },
     /// Relay request: deliver `inner` to the relay client whose static key is `to`.
     #[cfg(feature = "security")]
     Via { to: [u8; 32], inner: Bytes },
@@ -334,8 +336,8 @@ impl Frame {
             }
             #[cfg(feature = "security")]
             Frame::SessionUnknown { index } => {
-                let mut buf = BytesMut::with_capacity(9);
-                buf.put_u64(index);
+                let mut buf = BytesMut::with_capacity(5);
+                buf.put_u32(index);
                 buf.put_u8(TYPE_SESSION_UNKNOWN);
                 buf.freeze()
             }
@@ -538,7 +540,7 @@ impl Frame {
 
             #[cfg(feature = "security")]
             TYPE_SECURE => {
-                let index = pop_u64(&mut data).ok_or(Error::FrameTruncated {
+                let index = pop_u32(&mut data).ok_or(Error::FrameTruncated {
                     frame: "secure",
                     field: "index",
                 })?;
@@ -555,7 +557,7 @@ impl Frame {
 
             #[cfg(feature = "security")]
             TYPE_SESSION_UNKNOWN => {
-                let index = pop_u64(&mut data).ok_or(Error::FrameTruncated {
+                let index = pop_u32(&mut data).ok_or(Error::FrameTruncated {
                     frame: "session_unknown",
                     field: "index",
                 })?;
@@ -906,14 +908,14 @@ mod tests {
             nonce,
             ciphertext: out,
         } = roundtrip(Frame::Secure {
-            index: 0x0102_0304_0506_0708,
+            index: 0x0102_0304,
             nonce: 0xdead_beef_0000_0001,
             ciphertext: ciphertext.clone(),
         })
         else {
             panic!("wrong variant");
         };
-        assert_eq!(index, 0x0102_0304_0506_0708);
+        assert_eq!(index, 0x0102_0304);
         assert_eq!(nonce, 0xdead_beef_0000_0001);
         assert_eq!(out, ciphertext);
     }
