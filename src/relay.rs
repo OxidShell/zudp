@@ -178,6 +178,7 @@ async fn open_via_from(
             step,
             version,
             payload,
+            cookie_mac: _,
         }) => {
             // Each relayed msg1 costs us key exchanges; bound them per relay.
             let PeerAddr::Relayed { relay, .. } = handle else {

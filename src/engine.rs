@@ -106,6 +106,12 @@ pub(crate) struct EngineInner {
     /// Newest IK initiation per initiator key, to refuse replays.
     #[cfg(feature = "security")]
     pub initiations: Mutex<crate::handshake::InitiationMap>,
+    /// Secrets for the cookies handed out while handshakes arrive faster than allowed.
+    #[cfg(feature = "security")]
+    pub cookies: Mutex<crate::cookie::CookieJar>,
+    /// Initiations answered without a cookie, across all sources.
+    #[cfg(feature = "security")]
+    pub initiation_budget: Mutex<crate::rate::RateLimiter<()>>,
     /// Our session index → peer and key, so Secure frames find their session from any
     /// address, and the key that opens them without touching the peer's locks.
     #[cfg(feature = "security")]
@@ -572,8 +578,23 @@ async fn handle_incoming(
                 step,
                 version,
                 payload,
+                cookie_mac,
             } => {
+                if crate::handshake::is_initiation(step)
+                    && !initiation_admitted(inner, from, &payload, cookie_mac)
+                {
+                    send_cookie_reply(inner, from, &payload).await;
+                    return;
+                }
                 handle_handshake(step, version, &payload, PeerAddr::Direct(from), inner).await;
+            }
+            Frame::CookieReply { echo, cookie } => {
+                let resend = crate::handshake::on_cookie_reply(inner, from, &echo, &cookie);
+                if let Some(wire) = resend {
+                    inner
+                        .send_handshake(PeerAddr::Direct(from), wire, "initiation with cookie")
+                        .await;
+                }
             }
             Frame::Secure {
                 index,
@@ -842,7 +863,10 @@ async fn dispatch_frame(
 
         // Handshake and Secure are handled before dispatch_frame is called.
         #[cfg(feature = "security")]
-        Frame::Handshake { .. } | Frame::Secure { .. } | Frame::SessionUnknown { .. } => {}
+        Frame::Handshake { .. }
+        | Frame::Secure { .. }
+        | Frame::SessionUnknown { .. }
+        | Frame::CookieReply { .. } => {}
     }
 }
 
@@ -1261,6 +1285,41 @@ fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0u64, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// May a handshake initiation from `from` cost us a key exchange?  Yes with a valid
+/// cookie MAC, or while initiations stay within the load limit.
+#[cfg(feature = "security")]
+fn initiation_admitted(
+    inner: &EngineInner,
+    from: SocketAddr,
+    payload: &[u8],
+    cookie_mac: Option<[u8; crate::cookie::COOKIE_LEN]>,
+) -> bool {
+    if let Some(mac) = cookie_mac
+        && inner.cookies.lock().verify(from, payload, &mac)
+    {
+        return true;
+    }
+    inner.initiation_budget.lock().allow(())
+}
+
+/// Ask the sender of an initiation we did not process to prove its address.  The reply is
+/// smaller than the initiation, so it cannot amplify a spoofed flood.
+#[cfg(feature = "security")]
+async fn send_cookie_reply(inner: &EngineInner, to: SocketAddr, initiation: &[u8]) {
+    let Some(echo) = initiation
+        .get(..crate::cookie::COOKIE_LEN)
+        .and_then(|e| <[u8; 16]>::try_from(e).ok())
+    else {
+        return;
+    };
+    let cookie = inner.cookies.lock().cookie_for(to);
+    tracing::debug!(target: "zudp::engine", peer = %to, "handshake load limit reached — asking for a cookie");
+    let wire = Frame::CookieReply { echo, cookie }.encode();
+    if let Err(e) = inner.get_socket().send_to(&wire, to).await {
+        tracing::debug!(target: "zudp::engine", peer = %to, "cookie reply failed: {e}");
+    }
 }
 
 /// Feed one handshake message to the driver, answer it, and install a finished session.
@@ -1685,6 +1744,7 @@ fn plaintext_allowed(frame: &Frame) -> bool {
         Frame::Handshake { .. }
             | Frame::Secure { .. }
             | Frame::SessionUnknown { .. }
+            | Frame::CookieReply { .. }
             | Frame::Probe { .. }
             | Frame::Beacon { .. }
             | Frame::MtuProbe { .. }
@@ -1773,7 +1833,12 @@ pub(crate) fn inner_frame(
     plain: BytesMut,
 ) -> Option<(Arc<PeerState>, Frame)> {
     match Frame::decode(plain) {
-        Ok(Frame::Handshake { .. } | Frame::Secure { .. } | Frame::SessionUnknown { .. }) => None,
+        Ok(
+            Frame::Handshake { .. }
+            | Frame::Secure { .. }
+            | Frame::SessionUnknown { .. }
+            | Frame::CookieReply { .. },
+        ) => None,
         Ok(frame) => Some((peer, frame)),
         Err(e) => {
             tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "inner frame decode failed: {e}");

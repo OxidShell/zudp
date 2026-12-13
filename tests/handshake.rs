@@ -156,3 +156,63 @@ async fn connecting_to_the_unspecified_address_reaches_loopback() {
     .expect("connect hung");
     assert!(conn.is_ok());
 }
+
+/// A server past its handshake load limit asks every initiator for a cookie; real peers
+/// still connect, over XX and IK alike, and an initiator that never echoes the cookie
+/// costs the server no key exchange.
+#[tokio::test]
+async fn under_load_initiators_must_echo_a_cookie() {
+    let server_kp = Keypair::generate();
+    let server_key = *server_kp.public_key();
+    let mut server: zudp::ZudpSocket<Vec<u8>> = lo()
+        .port(0)
+        .security(server_kp)
+        .handshake_load_limit(0.0)
+        .listen()
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+
+    // An initiation from a socket that never answers the cookie gets only the cookie.
+    let raw = UdpSocket::bind((LO, 0)).await.unwrap();
+    let kp = Keypair::generate();
+    let mut hs = snow::Builder::new(NOISE.parse().unwrap())
+        .local_private_key(&kp.private)
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = hs.write_message(&[0, 0, 0, 9, 0], &mut buf).unwrap();
+    let mut wire = buf[..n].to_vec();
+    wire.extend_from_slice(&[1, zudp::WIRE_VERSION, 0x09]);
+    raw.send_to(&wire, addr).await.unwrap();
+    let mut reply = vec![0u8; 2048];
+    let (n, _) = timeout(Duration::from_secs(2), raw.recv_from(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply[n - 1], 0x14, "a cookie reply, not msg2");
+    assert_eq!(n, 33);
+    assert_eq!(&reply[..16], &wire[..16], "it echoes the ephemeral key");
+
+    let xx = lo()
+        .port(0)
+        .security(Keypair::generate())
+        .connect::<Vec<u8>>(addr)
+        .await
+        .unwrap();
+    xx.send(b"xx".to_vec()).await.unwrap();
+    let ik = lo()
+        .port(0)
+        .security(Keypair::generate())
+        .connect_with_key::<Vec<u8>>(addr, server_key)
+        .await
+        .unwrap();
+    ik.send(b"ik".to_vec()).await.unwrap();
+    let mut got: Vec<Vec<u8>> = drain(&mut server, Duration::from_millis(300))
+        .await
+        .into_iter()
+        .map(|p| p.msg)
+        .collect();
+    got.sort();
+    assert_eq!(got, [b"ik".to_vec(), b"xx".to_vec()]);
+}

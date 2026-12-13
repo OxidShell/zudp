@@ -41,6 +41,8 @@ mod addr;
 pub mod bench_support;
 mod cc;
 mod codec;
+#[cfg(feature = "security")]
+mod cookie;
 #[cfg(feature = "discovery")]
 mod discovery;
 mod engine;
@@ -439,6 +441,10 @@ pub struct Config {
     /// Age at which the side that negotiated a session key replaces it.
     #[cfg(feature = "security")]
     pub(crate) rekey_after: Duration,
+    /// Handshake initiations per second accepted without a cookie; above it the
+    /// initiator must prove its address first.
+    #[cfg(feature = "security")]
+    pub(crate) handshake_load_limit: f64,
     /// Silence after which a peer is dropped; `None` = 3 × keepalive interval.
     pub(crate) peer_timeout: Option<Duration>,
 }
@@ -486,6 +492,8 @@ impl Default for Config {
             handshake_timeout: Duration::from_secs(5),
             #[cfg(feature = "security")]
             rekey_after: Duration::from_secs(120),
+            #[cfg(feature = "security")]
+            handshake_load_limit: 1_000.0,
             peer_timeout: None,
         }
     }
@@ -629,6 +637,23 @@ impl Zudp {
     #[must_use]
     pub fn rekey_after(mut self, interval: Duration) -> Self {
         self.config.rekey_after = interval;
+        self
+    }
+
+    /// Handshake initiations per second this socket answers without proof of the sender's
+    /// address (default: 1 000, burst the same).
+    ///
+    /// Above it the socket is under load: an initiation without a valid cookie MAC gets a
+    /// small `CookieReply` instead of any key exchange, and the initiator resends it with
+    /// a MAC keyed by that cookie (one extra round trip, automatic).  A cookie is a MAC of
+    /// the sender's address under a rotating secret, so a flood from spoofed addresses
+    /// never reaches the key exchange, while real peers still connect.  `0.0` asks every
+    /// initiator for a cookie.  Separately, each source network is limited to 20
+    /// handshake frames per second.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn handshake_load_limit(mut self, per_second: f64) -> Self {
+        self.config.handshake_load_limit = per_second;
         self
     }
 
@@ -859,6 +884,13 @@ impl Inner {
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
             initiations: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(feature = "security")]
+            cookies: parking_lot::Mutex::new(cookie::CookieJar::default()),
+            #[cfg(feature = "security")]
+            initiation_budget: parking_lot::Mutex::new(rate::RateLimiter::new(
+                config.handshake_load_limit,
+                config.handshake_load_limit,
+            )),
             #[cfg(feature = "security")]
             by_index: DashMap::new(),
             #[cfg(feature = "security")]

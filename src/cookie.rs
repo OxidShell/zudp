@@ -1,0 +1,149 @@
+//! Proof of return routability for handshakes under load, after WireGuard's cookies.
+//!
+//! While initiations arrive faster than [`crate::Zudp::handshake_load_limit`] allows, a
+//! responder answers one that carries no valid cookie MAC with a `CookieReply` instead of
+//! doing any key exchange.  The cookie is a MAC of the initiator's address under a secret
+//! that rotates every two minutes, so it costs the responder no state and is only useful
+//! from that address: a flood from spoofed sources never gets past it.  The initiator
+//! resends the same initiation with a MAC of it keyed by the cookie.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
+
+use ring::{hmac, rand::SystemRandom};
+
+/// Bytes of a cookie and of a cookie MAC.
+pub(crate) const COOKIE_LEN: usize = 16;
+
+/// How long a secret mints cookies; cookies of the previous one are still accepted.
+const SECRET_LIFETIME: Duration = Duration::from_secs(120);
+
+/// The rotating secrets cookies are minted from.
+pub(crate) struct CookieJar {
+    current: hmac::Key,
+    previous: Option<hmac::Key>,
+    rotated: Instant,
+    rng: SystemRandom,
+}
+
+impl Default for CookieJar {
+    fn default() -> Self {
+        let rng = SystemRandom::new();
+        Self {
+            current: fresh_key(&rng),
+            previous: None,
+            rotated: Instant::now(),
+            rng,
+        }
+    }
+}
+
+fn fresh_key(rng: &SystemRandom) -> hmac::Key {
+    hmac::Key::generate(hmac::HMAC_SHA256, rng)
+        .expect("invariant: the OS random generator is available")
+}
+
+/// `addr` as the bytes a cookie covers: the IP address, then the port.
+fn addr_bytes(addr: SocketAddr) -> ([u8; 18], usize) {
+    let mut out = [0u8; 18];
+    let len = match addr.ip() {
+        IpAddr::V4(ip) => {
+            out[..4].copy_from_slice(&ip.octets());
+            4
+        }
+        IpAddr::V6(ip) => {
+            out[..16].copy_from_slice(&ip.octets());
+            16
+        }
+    };
+    out[len..len + 2].copy_from_slice(&addr.port().to_be_bytes());
+    (out, len + 2)
+}
+
+fn truncated(tag: &hmac::Tag) -> [u8; COOKIE_LEN] {
+    let mut out = [0u8; COOKIE_LEN];
+    out.copy_from_slice(&tag.as_ref()[..COOKIE_LEN]);
+    out
+}
+
+/// MAC of a first handshake message under `cookie`.
+pub(crate) fn mac(cookie: &[u8; COOKIE_LEN], message: &[u8]) -> [u8; COOKIE_LEN] {
+    truncated(&hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, cookie),
+        message,
+    ))
+}
+
+/// Compare two MACs in constant time.
+fn equal(a: &[u8; COOKIE_LEN], b: &[u8; COOKIE_LEN]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+impl CookieJar {
+    fn rotate_if_due(&mut self) {
+        if self.rotated.elapsed() >= SECRET_LIFETIME {
+            let next = fresh_key(&self.rng);
+            self.previous = Some(std::mem::replace(&mut self.current, next));
+            self.rotated = Instant::now();
+        }
+    }
+
+    fn cookie_with(key: &hmac::Key, addr: SocketAddr) -> [u8; COOKIE_LEN] {
+        let (bytes, len) = addr_bytes(addr);
+        truncated(&hmac::sign(key, &bytes[..len]))
+    }
+
+    /// The cookie for `addr` under the current secret.
+    pub(crate) fn cookie_for(&mut self, addr: SocketAddr) -> [u8; COOKIE_LEN] {
+        self.rotate_if_due();
+        Self::cookie_with(&self.current, addr)
+    }
+
+    /// `true` when `message_mac` is the MAC of `message` under a cookie we minted for
+    /// `addr` with the current or the previous secret.
+    pub(crate) fn verify(
+        &mut self,
+        addr: SocketAddr,
+        message: &[u8],
+        message_mac: &[u8; COOKIE_LEN],
+    ) -> bool {
+        self.rotate_if_due();
+        [Some(&self.current), self.previous.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|key| equal(&mac(&Self::cookie_with(key, addr), message), message_mac))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cookie_only_vouches_for_its_address_and_message() {
+        let mut jar = CookieJar::default();
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let b: SocketAddr = "192.0.2.1:4001".parse().unwrap();
+        let cookie = jar.cookie_for(a);
+        let tag = mac(&cookie, b"initiation");
+        assert!(jar.verify(a, b"initiation", &tag));
+        assert!(!jar.verify(b, b"initiation", &tag), "another port");
+        assert!(!jar.verify(a, b"another initiation", &tag));
+        let v6: SocketAddr = "[2001:db8::1]:4000".parse().unwrap();
+        assert!(!jar.verify(v6, b"initiation", &tag));
+    }
+
+    #[test]
+    fn cookies_of_the_previous_secret_still_count() {
+        let mut jar = CookieJar::default();
+        let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let tag = mac(&jar.cookie_for(a), b"m");
+        jar.rotated -= SECRET_LIFETIME;
+        assert!(jar.verify(a, b"m", &tag), "one rotation back");
+        jar.rotated -= SECRET_LIFETIME;
+        assert!(!jar.verify(a, b"m", &tag), "two rotations back");
+    }
+}

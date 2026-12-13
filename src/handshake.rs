@@ -49,6 +49,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     Error, PeerAddr,
+    cookie::{COOKIE_LEN, mac},
     engine::EngineInner,
     frame::{Frame, WIRE_VERSION},
     peer::{PeerState, random_u64},
@@ -192,6 +193,9 @@ pub(crate) struct Pending {
     started: Instant,
     /// Wire bytes of the last message we sent, resent on retransmit.
     last_sent: Bytes,
+    /// Initiator: the Noise bytes and step of our first message, to resend it with a
+    /// cookie MAC when the responder asks for one.
+    first: Option<(u8, Bytes)>,
     /// The remote message that produced `last_sent`; a byte-identical copy is a retransmit.
     last_received: Option<Bytes>,
     /// Our first message's ephemeral key, used to break the tie when both sides initiate
@@ -238,11 +242,16 @@ pub(crate) struct Established {
     pub finish_wire: Option<Bytes>,
 }
 
-fn wire(step: u8, payload: Vec<u8>) -> Bytes {
+fn wire(step: u8, payload: impl Into<Bytes>) -> Bytes {
+    framed(step, payload.into(), None)
+}
+
+fn framed(step: u8, payload: Bytes, cookie_mac: Option<[u8; COOKIE_LEN]>) -> Bytes {
     Frame::Handshake {
         step,
         version: WIRE_VERSION,
-        payload: Bytes::from(payload),
+        payload,
+        cookie_mac,
     }
     .encode()
 }
@@ -436,6 +445,7 @@ fn respond(
             rekeys: 0,
             started: Instant::now(),
             last_sent: reply.clone(),
+            first: None,
             last_received: Some(payload.clone()),
             our_ephemeral: None,
             waiter,
@@ -524,6 +534,7 @@ fn respond_ik(
         rekeys: 0,
         started: Instant::now(),
         last_sent: reply.clone(),
+        first: None,
         last_received: Some(payload.clone()),
         our_ephemeral: None,
         waiter,
@@ -743,7 +754,8 @@ fn new_initiator(
         Pattern::Xx,
         ours.index,
         0,
-        wire(STEP_INIT, out),
+        STEP_INIT,
+        out,
     ))
 }
 
@@ -771,7 +783,8 @@ fn new_ik_initiator(
         Pattern::Ik,
         ours.hello.index,
         rekeys,
-        wire(STEP_IK_INIT, out),
+        STEP_IK_INIT,
+        out,
     ))
 }
 
@@ -780,10 +793,12 @@ fn initiator_state(
     pattern: Pattern,
     local_index: u32,
     rekeys: u32,
-    first: Bytes,
+    step: u8,
+    noise: Vec<u8>,
 ) -> Pending {
     // The first 32 bytes of either first message are the initiator's ephemeral key.
-    let our_ephemeral = first.get(..32).and_then(|e| e.try_into().ok());
+    let our_ephemeral = noise.get(..32).and_then(|e| e.try_into().ok());
+    let noise = Bytes::from(noise);
     Pending {
         hs,
         role: Role::Initiator,
@@ -793,11 +808,33 @@ fn initiator_state(
         remote_caps: Capabilities::default(),
         rekeys,
         started: Instant::now(),
-        last_sent: first,
+        last_sent: wire(step, noise.clone()),
+        first: Some((step, noise)),
         last_received: None,
         our_ephemeral,
         waiter: None,
     }
+}
+
+/// The responder at `from` is under load and sent a cookie for our initiation whose
+/// ephemeral key starts with `echo`: from now on that initiation carries a MAC under the
+/// cookie.  Returns it, to be sent at once.
+pub(crate) fn on_cookie_reply(
+    inner: &EngineInner,
+    from: std::net::SocketAddr,
+    echo: &[u8; COOKIE_LEN],
+    cookie: &[u8; COOKIE_LEN],
+) -> Option<Bytes> {
+    let mut pending = inner.pending.lock();
+    let state = pending
+        .get_mut(&PeerAddr::Direct(from))
+        .filter(|p| p.role == Role::Initiator)?;
+    if state.our_ephemeral?.get(..COOKIE_LEN)? != echo.as_slice() {
+        return None;
+    }
+    let (step, noise) = state.first.clone()?;
+    state.last_sent = framed(step, noise.clone(), Some(mac(cookie, &noise)));
+    Some(state.last_sent.clone())
 }
 
 /// Drop half-open handshakes older than the handshake timeout.

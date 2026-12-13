@@ -32,7 +32,9 @@ pub const MAX_NACK_SEQS: usize = 128;
 ///                         [app_id: u64 BE][0x08]                                  (21 + meta bytes)
 /// MtuProbe  : [zeros: padding bytes][probe_id: u16 BE][0x0B]                     (3 + padding bytes)
 /// MtuAck    : [probe_id: u16 BE][0x0C]                                            (3 bytes)
-/// Handshake : [noise msg][step: u8][version: u8][0x09]                            (3 bytes)
+/// Handshake : [noise msg][mac: 16 bytes, when step & 0x80][step: u8][version: u8][0x09]
+///                                                                       (3 or 19 bytes)
+/// CookieReply : [echo: 16 bytes][cookie: 16 bytes][0x14]                          (33 bytes)
 /// Secure    : [ciphertext][nonce: u64 BE][index: u32 BE][0x0A]                   (13 bytes)
 /// SessionUnknown : [index: u32 BE][0x0D]                                          (5 bytes)
 /// ```
@@ -86,6 +88,12 @@ const TYPE_INTRO: u8 = 0x11;
 const TYPE_PATH_CHALLENGE: u8 = 0x12;
 #[cfg(feature = "security")]
 const TYPE_PATH_RESPONSE: u8 = 0x13;
+#[cfg(feature = "security")]
+const TYPE_COOKIE_REPLY: u8 = 0x14;
+
+/// Set on a Handshake frame's step byte when a cookie MAC precedes it.
+#[cfg(feature = "security")]
+const STEP_HAS_MAC: u8 = 0x80;
 
 #[cfg(feature = "security")]
 const ADDR_V4: u8 = 0x00;
@@ -177,7 +185,13 @@ pub enum Frame {
         /// [`WIRE_VERSION`] of the sender; peers on another version are ignored.
         version: u8,
         payload: Bytes,
+        /// MAC of `payload` under the responder's cookie, proving our address.
+        cookie_mac: Option<[u8; 16]>,
     },
+    /// "Prove your address first": the responder is under load and wants this cookie's
+    /// MAC on the initiation whose ephemeral key starts with `echo`.
+    #[cfg(feature = "security")]
+    CookieReply { echo: [u8; 16], cookie: [u8; 16] },
     /// Noise-encrypted data frame; `nonce` is the per-send AEAD counter.
     #[cfg(feature = "security")]
     Secure {
@@ -315,12 +329,26 @@ impl Frame {
                 step,
                 version,
                 payload,
+                cookie_mac,
             } => {
-                let mut buf = BytesMut::with_capacity(payload.len() + 3);
+                let mut buf = BytesMut::with_capacity(payload.len() + 19);
                 buf.extend_from_slice(&payload);
-                buf.put_u8(step);
+                if let Some(mac) = cookie_mac {
+                    buf.extend_from_slice(&mac);
+                    buf.put_u8(step | STEP_HAS_MAC);
+                } else {
+                    buf.put_u8(step);
+                }
                 buf.put_u8(version);
                 buf.put_u8(TYPE_HANDSHAKE);
+                buf.freeze()
+            }
+            #[cfg(feature = "security")]
+            Frame::CookieReply { echo, cookie } => {
+                let mut buf = BytesMut::with_capacity(33);
+                buf.extend_from_slice(&echo);
+                buf.extend_from_slice(&cookie);
+                buf.put_u8(TYPE_COOKIE_REPLY);
                 buf.freeze()
             }
             #[cfg(feature = "security")]
@@ -531,11 +559,33 @@ impl Frame {
                     frame: "handshake",
                     field: "step",
                 })?;
+                let cookie_mac = if step & STEP_HAS_MAC == 0 {
+                    None
+                } else {
+                    Some(pop_bytes::<16>(&mut data).ok_or(Error::FrameTruncated {
+                        frame: "handshake",
+                        field: "cookie_mac",
+                    })?)
+                };
                 Ok(Frame::Handshake {
-                    step,
+                    step: step & !STEP_HAS_MAC,
                     version,
                     payload: data.freeze(),
+                    cookie_mac,
                 })
+            }
+
+            #[cfg(feature = "security")]
+            TYPE_COOKIE_REPLY => {
+                let cookie = pop_bytes::<16>(&mut data).ok_or(Error::FrameTruncated {
+                    frame: "cookie_reply",
+                    field: "cookie",
+                })?;
+                let echo = pop_bytes::<16>(&mut data).ok_or(Error::FrameTruncated {
+                    frame: "cookie_reply",
+                    field: "echo",
+                })?;
+                Ok(Frame::CookieReply { echo, cookie })
             }
 
             #[cfg(feature = "security")]
@@ -884,19 +934,38 @@ mod tests {
     #[test]
     fn handshake_roundtrip() {
         let payload = Bytes::from_static(b"noise handshake msg");
-        let Frame::Handshake {
-            step,
-            version,
-            payload: out,
-        } = roundtrip(Frame::Handshake {
-            step: 2,
-            version: WIRE_VERSION,
-            payload: payload.clone(),
-        })
-        else {
+        for cookie_mac in [None, Some([7u8; 16])] {
+            let Frame::Handshake {
+                step,
+                version,
+                payload: out,
+                cookie_mac: mac,
+            } = roundtrip(Frame::Handshake {
+                step: 4,
+                version: WIRE_VERSION,
+                payload: payload.clone(),
+                cookie_mac,
+            })
+            else {
+                panic!("wrong variant");
+            };
+            assert_eq!(
+                (step, version, &out, mac),
+                (4, WIRE_VERSION, &payload, cookie_mac)
+            );
+        }
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn cookie_reply_roundtrip() {
+        let Frame::CookieReply { echo, cookie } = roundtrip(Frame::CookieReply {
+            echo: [1; 16],
+            cookie: [2; 16],
+        }) else {
             panic!("wrong variant");
         };
-        assert_eq!((step, version, out), (2, WIRE_VERSION, payload));
+        assert_eq!((echo, cookie), ([1; 16], [2; 16]));
     }
 
     #[cfg(feature = "security")]

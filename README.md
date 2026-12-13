@@ -171,6 +171,11 @@ All limits are enforced on the receive path, require no peer cooperation, and ar
 // handshakes have their own budget of 20/s per network.  0.0 disables both.
 Zudp::default().rate_limit(500.0) …
 
+// Above this many handshake initiations per second (all sources), an initiator must
+// first echo a cookie bound to its address (WireGuard-style), so spoofed floods never
+// reach the key exchange; real peers pay one extra round trip.
+Zudp::default().handshake_load_limit(1000.0) …
+
 // Peer table cap — evicts least-recently-seen peer when full.
 Zudp::default().max_peers(512) …
 

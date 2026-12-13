@@ -37,7 +37,7 @@ All multi-byte integers are **big-endian**.
 | `0x06` | Via *(inside Secure only)* | 33 B |
 | `0x07` | Probe | 11 B |
 | `0x08` | Beacon | 21 B + meta |
-| `0x09` | Handshake | 3 B + Noise message (40–104 B) |
+| `0x09` | Handshake | 3 B (19 B with a cookie MAC) + Noise message (37–145 B) |
 | `0x0A` | Secure | 13 B + AEAD tag (16 B) |
 | `0x0B` | MtuProbe | 3 B + padding |
 | `0x0C` | MtuAck | 3 B |
@@ -48,10 +48,11 @@ All multi-byte integers are **big-endian**.
 | `0x11` | Intro *(inside Secure only)* | 40 B (IPv4) / 52 B (IPv6) |
 | `0x12` | PathChallenge *(inside Secure only)* | 9 B |
 | `0x13` | PathResponse *(inside Secure only)* | 9 B |
+| `0x14` | CookieReply | 33 B |
 
 ### Wire version
 
-The session protocol is versioned by `WIRE_VERSION` (currently **4**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Version 4 shortened session indexes to 32 bits and made the handshake negotiate the transport cipher (AES-256-GCM or ChaCha20-Poly1305). Discovery has its own `proto_ver` (see *Discovery*).
+The session protocol is versioned by `WIRE_VERSION` (currently **4**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Version 4 shortened session indexes to 32 bits, made the handshake negotiate the transport cipher (AES-256-GCM or ChaCha20-Poly1305), added Noise IK (steps 4 and 5) with rekeying, and cookies for handshakes under load (`CookieReply`, the cookie MAC flag on the step byte). Discovery has its own `proto_ver` (see *Discovery*).
 
 ---
 
@@ -180,10 +181,10 @@ PathResponse  : [token: u64] [0x13]
 One message in a Noise XX key exchange. Three messages are exchanged before the connection is encrypted.
 
 ```
-[noise_message bytes] [step: u8] [version: u8] [0x09]
+[noise_message bytes] [cookie_mac: 16 B, only when step & 0x80] [step: u8] [version: u8] [0x09]
 ```
 
-- `step`: 1 = XX msg1, 2 = XX msg2, 3 = XX msg3, 4 = IK initiation, 5 = IK response.
+- `step`: 1 = XX msg1, 2 = XX msg2, 3 = XX msg3, 4 = IK initiation, 5 = IK response. Bit 7 set means a cookie MAC precedes it (first messages only, see *CookieReply*).
 - `version`: the sender's `WIRE_VERSION`.
 
 Message sizes for `Noise_XX_25519_ChaChaPoly_BLAKE2s`:
@@ -222,6 +223,16 @@ A Noise-encrypted data frame. The `ciphertext` is the output of the session's AE
 - The decrypting side validates the tag before delivering the plaintext.
 - NACK retransmits re-encrypt the original plaintext with a **fresh nonce** to avoid nonce reuse. The old nonce must not be reused even if the ciphertext is identical.
 - Each session keeps an anti-replay window (an RFC 6479 bitmap of 8 192 bits, one 64-bit word of it slack): an authenticated frame whose nonce was already accepted, or is more than 8 128 behind the newest, is dropped — at 1 Mpps a frame may still arrive 8 ms late. Only authenticated frames advance the window. The window is wide so legitimate reordering at high frame rates is never rejected. The highest authenticated nonce per session is tracked as well, so that only a **newer** frame can move a session to a new address or path; replaying an old datagram from elsewhere cannot redirect it.
+
+### CookieReply — `0x14` *(feature: `security`)*
+
+```
+[echo: 16 B] [cookie: 16 B] [0x14]
+```
+
+Sent in plaintext instead of processing a first handshake message (step 1 or 4) while the responder is under load: more initiations per second arrived than `handshake_load_limit` (default 1 000, burst the same, across all sources) and this one carries no valid cookie MAC. `echo` is the first 16 bytes of the initiation's ephemeral key, so the initiator matches the reply to its handshake; `cookie` is `HMAC-SHA256(secret, source IP ‖ source port)` truncated to 16 bytes, under a random secret that rotates every 120 s (cookies of the previous secret are still accepted). The reply is smaller than any initiation, so it cannot amplify a spoofed flood, and it costs the responder one HMAC and no state.
+
+The initiator then resends the very same Noise message with `cookie_mac = HMAC-SHA256(cookie, noise message)` truncated to 16 bytes and bit 7 set on the step byte, at once and on every retransmit. An initiation with a valid cookie MAC is processed whatever the load (it still counts against the 20/s per source network budget). An attacker spoofing source addresses never sees the cookies, so it never gets past the cookie check; a real peer pays one extra round trip. Relayed initiations carry no cookie: the relayed handshake budget (20/s per relay) bounds them instead.
 
 ### SessionUnknown — `0x0D` *(feature: `security`)*
 
@@ -512,6 +523,7 @@ A token-bucket rate limiter is maintained per source IP address for traffic nobo
 - `Secure` frames are never budgeted: they authenticate themselves, a frame for an unknown index costs one map lookup and earns at most a rate-limited `SessionUnknown`, and throttling them would cap established tunnels.
 - Nothing from an established peer is budgeted either: a source with a Noise session, a punched direct path, or (on a socket without security) a peer whose Ping, and with it its engine instance id, was seen.
 - Handshake frames have their own bucket per source network (IPv4 address or IPv6 /64), 20/s with a burst of 20, so a data flood cannot starve a reconnect and address rotation inside one allocation buys nothing.
+- Above `handshake_load_limit` initiations per second in total, an initiation must carry a cookie MAC proving its source address before any key exchange happens (see *CookieReply*), so floods from spoofed addresses across many networks cost one HMAC each.
 - `max_pps = 0` disables both.
 - Idle buckets (no traffic for 60 s) are pruned to bound memory.
 
