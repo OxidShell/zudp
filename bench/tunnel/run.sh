@@ -6,9 +6,12 @@
 #   ./run.sh                         # all modes + boringtun + wireguard-go, 3 reps
 #   REPS=1 DUR=3 MODES=zudp-secure SKIP_WG=1 ./run.sh
 #   NETEM="delay 10ms loss 0.5%" ./run.sh
+#   ZTUN_QUEUES=1 ./run.sh           # single-queue TUN for the ztun modes
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPS=${REPS:-3}
+# TUN queues per ztun process (see src/main.rs); every ztun mode gets the same.
+export ZTUN_QUEUES=${ZTUN_QUEUES:-4}
 OUT_ROOT=${OUT_ROOT:-$HERE/results/$(date +%Y%m%d-%H%M%S)}
 
 cargo build --release --manifest-path "$HERE/Cargo.toml"
