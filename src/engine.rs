@@ -222,7 +222,7 @@ impl EngineInner {
             .peers
             .iter()
             .filter(|r| pred(r.key()) && *r.key() != new)
-            .min_by_key(|r| *r.value().last_seen.lock())
+            .min_by_key(|r| r.value().seen_at())
             .map(|r| *r.key())
         else {
             return false;
@@ -1421,6 +1421,16 @@ pub(crate) fn on_authenticated(
     peer: &PeerState,
     channel: &Arc<crate::security::SecureChannel>,
 ) {
+    // Nearly always nothing is staged: check under the shared lock, every frame.
+    let staged = peer
+        .keys
+        .read()
+        .next
+        .as_ref()
+        .is_some_and(|next| Arc::ptr_eq(next, channel));
+    if !staged {
+        return;
+    }
     let retired = peer.keys.write().promote_if_next(channel);
     if let Some(old) = retired {
         inner.by_index.remove(&old.local_index());

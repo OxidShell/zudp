@@ -41,8 +41,10 @@ pub struct PeerState {
     next_seqs: Mutex<HashMap<u16, u64>>,
     /// Per-stream send buffers for NACK-triggered retransmission.
     pub sent: Mutex<HashMap<u16, BTreeMap<u64, SentPacket>>>,
-    pub last_sent: Mutex<Instant>,
-    pub last_seen: Mutex<Instant>,
+    /// When we last sent to / heard from the peer; written on every datagram, so a
+    /// [`Stamp`] rather than a lock.
+    last_sent: Stamp,
+    last_seen: Stamp,
     /// RTT-based congestion controller; updated on every Pong.
     pub cc: Mutex<CongestionCtrl>,
     /// Path MTU discovered by PLPMTUD; 0 = discovery not yet complete, use config default.
@@ -109,15 +111,14 @@ impl PeerState {
     /// [`ZudpConn`](crate::ZudpConn) survives its peer being reset.
     #[must_use]
     pub fn with_addr(addr: Arc<RwLock<PeerAddr>>) -> Self {
-        let now = Instant::now();
         Self {
             addr,
             generation: random_u64(),
             their_session_id: Mutex::new(None),
             next_seqs: Mutex::new(HashMap::new()),
             sent: Mutex::new(HashMap::new()),
-            last_sent: Mutex::new(now),
-            last_seen: Mutex::new(now),
+            last_sent: Stamp::now(),
+            last_seen: Stamp::now(),
             cc: Mutex::new(CongestionCtrl::new()),
             effective_mtu: AtomicU32::new(0),
             probe_acks: Mutex::new(HashMap::new()),
@@ -210,7 +211,7 @@ impl PeerState {
             },
         );
         drop(map);
-        *self.last_sent.lock() = Instant::now();
+        self.last_sent.touch();
     }
 
     pub fn frames_for_retransmit(&self, stream_id: u16, seqs: &[u64]) -> Vec<(u64, Bytes)> {
@@ -244,19 +245,25 @@ impl PeerState {
     }
 
     pub fn mark_seen(&self) {
-        *self.last_seen.lock() = Instant::now();
+        self.last_seen.touch();
     }
 
     pub fn mark_sent(&self) {
-        *self.last_sent.lock() = Instant::now();
+        self.last_sent.touch();
     }
 
     pub fn since_sent(&self) -> Duration {
-        self.last_sent.lock().elapsed()
+        self.last_sent.elapsed()
     }
 
     pub fn since_seen(&self) -> Duration {
-        self.last_seen.lock().elapsed()
+        self.last_seen.elapsed()
+    }
+
+    /// Microseconds since the process epoch when the peer was last heard from, for
+    /// ordering peers by recency.
+    pub fn seen_at(&self) -> u64 {
+        self.last_seen.0.load(Ordering::Relaxed)
     }
 
     /// `true` the first time it is called: the caller emits `PeerEvent::Connected`.
@@ -486,7 +493,9 @@ impl PeerState {
     /// Record that the remote proved it holds the current session.
     #[cfg(feature = "security")]
     pub fn mark_confirmed(&self) {
-        if !self.confirmed.swap(true, Ordering::AcqRel) {
+        // A plain load first: on every authenticated frame this is already true, and a
+        // load leaves the cache line shared with the sending threads.
+        if !self.confirmed.load(Ordering::Acquire) && !self.confirmed.swap(true, Ordering::AcqRel) {
             self.confirmed_notify.notify_waiters();
         }
     }
@@ -506,6 +515,32 @@ impl PeerState {
     #[cfg(feature = "security")]
     pub fn clear_finish_wire(&self) {
         self.finish_wire.lock().take();
+    }
+}
+
+/// A moment as microseconds since the process epoch, readable and writable without a lock.
+struct Stamp(AtomicU64);
+
+impl Stamp {
+    fn epoch() -> Instant {
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn micros_now() -> u64 {
+        u64::try_from(Self::epoch().elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn now() -> Self {
+        Self(AtomicU64::new(Self::micros_now()))
+    }
+
+    fn touch(&self) {
+        self.0.store(Self::micros_now(), Ordering::Relaxed);
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::from_micros(Self::micros_now().saturating_sub(self.0.load(Ordering::Relaxed)))
     }
 }
 
