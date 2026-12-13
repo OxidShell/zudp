@@ -130,13 +130,18 @@ Zudp::default()
     .reliable(true)                          // enable NACK retransmission (default: true)
     .mtu(1400)                               // fragmentation threshold in bytes (default: 1400)
     .keepalive_interval(Duration::from_secs(5))  // idle ping interval (default: 5 s)
-    .security(Keypair::generate())           // enable Noise XX encryption (feature = "security")
+    .security(Keypair::generate())           // enable Noise encryption (feature = "security")
+    .rekey_after(Duration::from_secs(120))   // key rotation interval (default: 120 s)
+    .aes_gcm(true)                           // offer AES-256-GCM when the CPU has AES (default)
+    .handshake_load_limit(1000.0)            // initiations/s before cookies are required
     .punching(true)                          // punch relayed sessions to direct (default: true)
     .accept_relayed_from(relay_addr)         // accept inbound relayed sessions from it
     .relay_node(RelayLimits::default(), policy) // act as a relay node (feature = "relay")
     .listen::<Msg>()                         // → ZudpSocket<M>
     // or
     .connect::<Msg>(peer_addr)              // → ZudpConn<M>
+    // or, when the peer's static key is known (Noise IK, one round trip)
+    .connect_with_key::<Msg>(peer_addr, peer_public_key)
 ```
 
 All builder methods take `self` and return `Self`, so they chain freely.
@@ -297,8 +302,10 @@ if let Some(f)   = socket.peer_congestion_factor(peer_addr) { /* … */ }
 
 ## Security (`features = ["security"]`)
 
-End-to-end encryption using the Noise XX protocol pattern (`Noise_XX_25519_ChaChaPoly_BLAKE2s`).
-The same cryptography as WireGuard: X25519 key exchange, ChaCha20-Poly1305 AEAD, BLAKE2s hash.
+End-to-end encryption using Noise: XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) for unknown peers,
+IK (WireGuard's pattern, one round trip) for `connect_with_key`, relayed sessions and rekeys.
+X25519 key exchange, BLAKE2s hash; the transport is ChaCha20-Poly1305, or AES-256-GCM when both
+ends have AES instructions. Keys rotate every 2 minutes without interrupting the session.
 Mutual authentication — both endpoints verify each other.
 
 ```rust
@@ -330,7 +337,8 @@ let reply = conn.recv().await?;
 Key points:
 - Call `Keypair::generate()` once per node, persist the keypair (e.g. to disk), and reuse it.
 - The handshake is driven automatically by the engine; no user code is required.
-- Reliable frames (Stream, Fragment) are encrypted. Keepalives and NACKs are not.
+- Every frame after the handshake is encrypted, unreliable datagrams, keepalives and NACKs included.
+- For a tunnel: `RawBytes` (zero-copy receive), `send_unreliable_many` (one GSO syscall per batch), `recv_many`, and a `ZudpSender` per sending task.
 - NACK retransmits re-encrypt with a fresh nonce — nonce reuse is never possible.
 - The `Error::Security(snow::Error)` variant is added when this feature is enabled.
 

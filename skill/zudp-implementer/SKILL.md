@@ -199,7 +199,7 @@ if tokens < 0: suggest_sleep = min(−tokens / pacing_rate, 10 ms)
 - Cap the number of concurrent retransmit tasks at `MAX_RETRANSMIT_TASKS` (32).  If the pool is full when a NACK arrives, log a warning and drop the NACK batch — the remote will re-NACK.  Without the cap, an adversary flooding NACKs can spawn unlimited tasks.
 
 ### Inbound channel backpressure
-- The engine delivers decoded payloads to the application via a bounded channel (`INBOUND_CAP = 8 192` slots).
+- The engine delivers decoded payloads to the application via a bounded channel (`INBOUND_CAP = 1 024` slots, about 1 ms at 10 Gbit/s; a deeper queue only adds latency under load).
 - Use non-blocking send (`try_send` / `offer`) at every delivery site.  If the channel is full, log a warning and drop the frame — **never block the recv loop waiting for the application to consume**.  A slow consumer should drop frames, not stall the engine.
 
 ### Relayed sessions (wire v3, security required)
@@ -208,7 +208,7 @@ if tokens < 0: suggest_sleep = min(−tokens / pacing_rate, 10 ms)
 - Relay node: forward only to keys that hold a session with it (never to client-supplied addresses); per-client packet + byte token buckets; cap inner size and concurrent pairs; policy hook; answer `Unreachable { to }` for offline, denied and over-cap alike.
 - Receivers accept `ViaFrom` only from relays they accepted or opened the session through; bound relayed handshakes per relay.  Relay policy is mandatory (default-deny); relay budgets and tables are per key, per network and total, evicting LRU instead of refusing.
 - Hole punching only for approved peers (pinned or `punch()`): both ends send `IntroRequest`; the relay answers `Intro { peer, addr }` to both only when both asked; accept an `Intro` only shortly after asking, one campaign per peer, plausible addresses only.  Probe with encrypted Pings; move the path only after a `PathChallenge` sent to the new address is answered from it; fall back to the relay when the direct path is silent.
-- Secure frames carry an anti-replay window (4 096 nonces).
+- Secure frames carry an anti-replay window (RFC 6479 bitmap of 8 192 bits).
 
 ### Network Migration
 - Each peer has a random `my_session_id` included in every outgoing Ping/Pong.
@@ -308,8 +308,12 @@ Do not mark the implementation done until every item passes.
 - [ ] Two advertisers: scanner receives two distinct peers.
 - [ ] Mismatched `app_id`: scanner does not surface the peer.
 
-### Security / Noise XX (if implemented)
-- [ ] Noise XX handshake completes (3 messages exchanged): initiator → msg1, responder → msg2, initiator → msg3.
+### Security / Noise (if implemented, wire v4)
+- [ ] Noise XX handshake completes (3 messages exchanged): initiator → msg1, responder → msg2, initiator → msg3; msg1/msg2 payloads are hellos `[index: u32][caps: u8]`.
+- [ ] Cipher: AES-256-GCM when both hellos set capability bit 0, ChaCha20-Poly1305 otherwise; transport keys are the two halves of the Noise split, nonce = 4 zero bytes + counter (LE for ChaCha, BE for AES).
+- [ ] Noise IK (steps 4 and 5) completes in one round trip when the initiator knows the responder key; the initiation carries `[hello][timestamp: u64][rekeys: u32]`; a replayed initiation opens nothing.
+- [ ] Rekey: after `rekey_after` the key initiator runs IK with `rekeys` = the session's remote index; responder stages the new key and only sends with it after a frame arrives under it; no frame is lost; keys die at 1.5 × `rekey_after`.
+- [ ] Under load (initiations above the limit) the responder answers with `CookieReply` (0x14) and the initiator resends with the cookie MAC (step bit 7).
 - [ ] `connect()` (or equivalent) **blocks until all 3 messages complete** — the caller cannot send before encryption is active.
 - [ ] After handshake, send a reliable message; it arrives decrypted on the other side.
 - [ ] NACK retransmit re-encrypts with a **fresh nonce** (no nonce reuse).
