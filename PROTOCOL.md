@@ -157,7 +157,7 @@ A relayed frame carries 62 bytes more than a direct one (`Via`/`ViaFrom` header 
 
 ### Relayed sessions *(feature: `security`)*
 
-A client with a secure session to relay node R opens a session with key `T` through R (`connect_via(R, T)`): the Noise XX handshake and all subsequent Secure frames of that session travel as `inner` bytes. Each end addresses the other as `PeerAddr::Relayed { relay: R, key }`; the handle stays the same for the whole session. Reliability, fragmentation, congestion control, keepalives, timeouts and peer events work as for direct peers. Pinned keys apply to relayed handshakes exactly as to direct ones. An `Unreachable` answer fails a pending handshake with `Error::Unreachable`, and ends an established session that has no direct path with `PeerEvent::Disconnected { reason: Unreachable }`.
+A client with a secure session to relay node R opens a session with key `T` through R (`connect_via(R, T)`): the Noise IK handshake (the initiator knows `T`) and all subsequent Secure frames of that session travel as `inner` bytes. Each end addresses the other as `PeerAddr::Relayed { relay: R, key }`; the handle stays the same for the whole session. Reliability, fragmentation, congestion control, keepalives, timeouts and peer events work as for direct peers. Pinned keys apply to relayed handshakes exactly as to direct ones. An `Unreachable` answer fails a pending handshake with `Error::Unreachable`, and ends an established session that has no direct path with `PeerEvent::Disconnected { reason: Unreachable }`.
 
 **Accepted relays.** A client processes `ViaFrom` only from relays it accepted for inbound sessions (`accept_relayed_from`), or for sessions it opened through that relay itself (a pending or established handshake with that handle); everything else is dropped (`dropped_relay_unaccepted`). Relayed handshake initiations (msg1) are limited to 20/s per relay, each relay has its own budget of half-open handshakes (`max_peers / 4`, at least 8) separate from direct ones, and established sessions through one relay may take at most `max_peers / 2` slots (the least recently seen of them is evicted). Installing any session respects `max_peers` (LRU eviction).
 
@@ -178,7 +178,7 @@ PathResponse  : [token: u64] [0x13]
 
 ### Handshake — `0x09` *(feature: `security`)*
 
-One message in a Noise XX key exchange. Three messages are exchanged before the connection is encrypted.
+One message of a Noise key exchange: three for XX, two for IK.
 
 ```
 [noise_message bytes] [cookie_mac: 16 B, only when step & 0x80] [step: u8] [version: u8] [0x09]

@@ -575,11 +575,13 @@ impl Zudp {
         self
     }
 
-    /// Enable Noise XX end-to-end encryption using the given X25519 keypair.
+    /// Enable Noise end-to-end encryption using the given X25519 keypair.
     ///
-    /// When set, every data frame is encrypted with `ChaCha20-Poly1305` and
-    /// authenticated with `BLAKE2s`.  The handshake is performed automatically
-    /// on first contact.
+    /// When set, every frame after the handshake is sealed with AES-256-GCM or
+    /// ChaCha20-Poly1305 (see [`aes_gcm`](Self::aes_gcm)) under keys from a Noise handshake
+    /// (XX, or IK when the peer's key is known), and keys rotate every
+    /// [`rekey_after`](Self::rekey_after).  The handshake is performed automatically on
+    /// first contact.
     ///
     /// Generate a keypair with [`Keypair::generate()`].
     #[cfg(feature = "security")]
@@ -1509,11 +1511,13 @@ impl<M> ZudpSocket<M> {
     /// ([`PeerAddr::Relayed`]).
     ///
     /// This socket must already hold a session with the relay (see
-    /// [`connect`](Self::connect)).  The Noise XX handshake with `target` runs through the
-    /// relay; the relay forwards it, and everything after it, as opaque bytes it cannot
-    /// decrypt or forge.  The session authenticates `target` itself — a relay that delivers
-    /// another key's handshake makes this fail with [`Error::KeyMismatch`] — and pinned keys
-    /// ([`Zudp::pin_remote_key`]) apply as for direct peers.  Relayed peers get the full
+    /// [`connect`](Self::connect)).  The Noise IK handshake with `target` (one round trip:
+    /// its key is the handle) runs through the relay; the relay forwards it, and everything
+    /// after it, as opaque bytes it cannot decrypt or forge.  The session authenticates
+    /// `target` itself — only the holder of `target`'s private key can answer, so a relay
+    /// that delivers anything else makes this time out — and pinned keys
+    /// ([`Zudp::pin_remote_key`]) apply as for direct peers (a `target` outside them fails at
+    /// once with [`Error::KeyMismatch`]).  Relayed peers get the full
     /// feature set: reliable streams, fragmentation (at an MTU reduced by the relay
     /// overhead), congestion control, keepalives, timeouts and [`PeerEvent`]s.
     ///

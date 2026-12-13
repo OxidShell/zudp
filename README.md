@@ -38,7 +38,7 @@ Zudp::default()
     .reliable(true)                          // NACK retransmission on/off
     .mtu(1400)                               // fragmentation threshold in bytes
     .keepalive_interval(Duration::from_secs(5))
-    .security(Keypair::generate())           // enable Noise XX encryption
+    .security(Keypair::generate())           // enable Noise encryption (XX, or IK for known keys)
     .pin_remote_key(*server_keypair.public_key()) // only accept pinned keys (repeatable)
     .punching(true)                          // allow punching relayed sessions (default on)
     .accept_relayed_from(relay_addr)         // accept inbound relayed sessions from this relay
@@ -327,7 +327,7 @@ The policy (`RelayPolicy`, or any `Fn(&[u8; 32], &[u8; 32]) -> bool`) is consult
 
 The relay **sees**: the static keys of its own clients and their public addresses; who talks to whom, when, how often and how much (frame sizes and timing); who asked to be introduced to whom.
 
-The relay **cannot**: read anything (end-to-end AEAD under keys it never holds); forge a frame or a sender (the end-to-end handshake authenticates the peer, the claimed sender is checked against it); replay frames (anti-replay window); impersonate a peer (Noise XX, plus pins); redirect a session to another address (a new direct path has to answer an encrypted challenge at that address); open sessions toward clients that did not accept it; learn a client's address for a client that did not approve punching to that peer.
+The relay **cannot**: read anything (end-to-end AEAD under keys it never holds); forge a frame or a sender (the end-to-end handshake authenticates the peer, the claimed sender is checked against it); replay frames (anti-replay window); impersonate a peer (Noise XX / IK, plus pins); redirect a session to another address (a new direct path has to answer an encrypted challenge at that address); open sessions toward clients that did not accept it; learn a client's address for a client that did not approve punching to that peer.
 
 The relay **can**: drop, delay or reorder traffic (a denial of service any on-path router has), and end a relayed session early — an `Unreachable` ends a session that has no direct path, and a forged `SessionUnknown` triggers a re-handshake — which is no more than dropping its traffic would do; lie in an introduction, which makes the clients send a few authenticated probes and one challenge to a plausible wrong address and then stay on the relay. A relayed session is bound to the relay it was opened through (and to that relay's address as the client sees it).
 
