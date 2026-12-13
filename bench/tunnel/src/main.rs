@@ -157,6 +157,10 @@ async fn run_zudp(mut queues: Vec<Tun>, role: Role, mode: ZudpMode) -> Result<()
     let mut builder = Zudp::default().mtu(ZUDP_MTU);
     if mode.secure {
         builder = builder.security(Keypair::generate());
+        let threads = std::env::var("ZTUN_DECRYPT_THREADS").ok().and_then(|t| t.parse().ok());
+        if let Some(threads) = threads {
+            builder = builder.decrypt_threads(threads);
+        }
     }
     let (mut socket, peer) = match role {
         Role::Listen(port) => (builder.port(port).listen::<RawBytes>().await?, None),
