@@ -63,6 +63,22 @@ impl Tun {
         }
     }
 
+    /// Read one packet, waiting for it, then whatever else is already queued, up to
+    /// `max` packets in all.
+    async fn recv_many(&self, out: &mut Vec<Bytes>, max: usize) -> io::Result<()> {
+        let mut buf = [0u8; BUF];
+        let n = self.recv(&mut buf).await?;
+        out.push(Bytes::copy_from_slice(&buf[..n]));
+        while out.len() < max {
+            match self.0.try_io(tokio::io::Interest::READABLE, |f| (&*f).read(&mut buf)) {
+                Ok(n) => out.push(Bytes::copy_from_slice(&buf[..n])),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     async fn send(&self, buf: &[u8]) -> io::Result<()> {
         loop {
             let mut guard = self.0.writable().await?;
@@ -144,17 +160,21 @@ async fn run_zudp(tun: Tun, role: Role, mode: ZudpMode) -> Result<(), BoxError> 
     let up = {
         let tun = tun.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; BUF];
             let Ok(peer) = peer_rx.wait_for(Option::is_some).await.map(|p| p.expect("some")) else {
                 return Ok::<_, BoxError>(());
             };
+            let mut packets = Vec::with_capacity(BATCH);
             loop {
-                let n = tun.recv(&mut buf).await?;
-                let msg = RawBytes(Bytes::copy_from_slice(&buf[..n]));
+                packets.clear();
+                tun.recv_many(&mut packets, BATCH).await?;
                 if mode.reliable {
-                    sender.send(msg, peer).await?;
+                    for packet in packets.drain(..) {
+                        sender.send(RawBytes(packet), peer).await?;
+                    }
                 } else {
-                    sender.send_unreliable(msg, peer).await?;
+                    sender
+                        .send_unreliable_many(packets.drain(..).map(RawBytes), peer)
+                        .await?;
                 }
             }
         })
