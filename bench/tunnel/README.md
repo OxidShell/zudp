@@ -190,3 +190,22 @@ REPS=5 MODES=zudp-secure SKIP_WG=1 ZTUN_WRAP=$PWD/timewrap.sh ZTUN_AES=0 ./run.s
 With AES-256-GCM the receiving end uses 10 % less CPU for the same throughput; with
 ChaCha20-Poly1305 nothing changes.  Ping under load varies between 0.2 and 1.5 ms run
 to run on this host in every build.
+
+### Kernel side of one flow
+
+With `kernel.perf_event_paranoid=-1` (`perf record -g -p <ztun and iperf3 pids>`, 5 s of
+TCP1, AES-256-GCM): 59–64 % of the samples are in the kernel.  Inclusive shares: TUN
+writes on the receiving end 21–26 % (of which the TCP receive path of the iperf3 socket,
+`tcp_v4_rcv`, 12–18 %), iperf3's `tcp_recvmsg` 10 %, UDP sends 7–8 % (of which the
+`cake` qdisc on the veth 4–5 %), scheduling 5–8 %, futex 6 %, softirq 4–5 %, TUN reads
+4 %, AES-GCM 6–7 %, `recvmmsg` 2 %.
+
+The two TCP1 levels are two receive regimes.  Fast runs (about 11 Gb/s) keep a short
+queue (RTT about 0.6 ms, cwnd about 1 MB) and iperf3 is busy enough to own its socket
+while packets arrive, so they go to its backlog and iperf3 runs much of the TCP receive
+work (`__release_sock` 3 %).  Slow runs (about 8 Gb/s) settle with a standing queue
+(RTT 1.8–3.3 ms, cwnd 2–3 MB): iperf3 waits in `sk_wait_data`, the TUN writer runs the
+whole TCP receive path itself (17 % instead of 12 %) and wakes it for every packet, and
+spinning on the socket lock doubles (3.5 % against 1.5 %), with 20 % more context
+switches system-wide.  Which regime a run falls into does not follow the TUN queue,
+the decryption mode or the CCD.
