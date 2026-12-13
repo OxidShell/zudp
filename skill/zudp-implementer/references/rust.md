@@ -134,6 +134,7 @@ Zudp::default()
     .security(Keypair::generate())           // enable Noise encryption (feature = "security")
     .rekey_after(Duration::from_secs(120))   // key rotation interval (default: 120 s)
     .aes_gcm(true)                           // offer AES-256-GCM when the CPU has AES (default)
+    .decrypt_threads(n)                      // threads decrypting large receive batches (default: cores, max 4)
     .handshake_load_limit(1000.0)            // initiations/s before cookies are required
     .punching(true)                          // punch relayed sessions to direct (default: true)
     .accept_relayed_from(relay_addr)         // accept inbound relayed sessions from it

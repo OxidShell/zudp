@@ -434,6 +434,15 @@ impl SecureChannel {
     /// when the nonce was already accepted or fell out of the replay window.  Only an
     /// authenticated frame advances the window, so forged frames cannot burn nonces.
     pub fn open_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
+        let len = self.authenticate_in_place(nonce, sealed)?;
+        self.accept(nonce).then_some(len)
+    }
+
+    /// The AEAD half of [`open_in_place`](Self::open_in_place): decrypt and authenticate
+    /// `sealed` in place without touching the replay window, so frames of one session can
+    /// be opened on several threads at once.  The caller must pass each authenticated
+    /// nonce to [`accept`](Self::accept) before using the plaintext.
+    pub(crate) fn authenticate_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
         if self.expired() {
             return None;
         }
@@ -443,7 +452,13 @@ impl SecureChannel {
             .open_in_place(self.recv.nonce(nonce), Aad::empty(), sealed)
             .ok()?
             .len();
-        self.replay.lock().accept(nonce).then_some(len)
+        Some(len)
+    }
+
+    /// Record the nonce of an authenticated frame in the replay window; `false` when it was
+    /// already accepted or fell out of the window, and the frame must be dropped.
+    pub(crate) fn accept(&self, nonce: u64) -> bool {
+        self.replay.lock().accept(nonce)
     }
 }
 

@@ -78,6 +78,18 @@ pub(crate) struct Session {
     pub channel: Arc<crate::security::SecureChannel>,
 }
 
+/// A received datagram on its way through the receive loop.
+pub(crate) enum Received {
+    /// Not opened ahead: decoded, and opened if it is a `Secure` frame, by the loop.
+    Raw(BytesMut),
+    /// A `Secure` frame opened ahead by the [`BatchOpener`](crate::opener::BatchOpener).
+    #[cfg(feature = "security")]
+    Opened(crate::opener::Opened),
+    /// A `Secure` frame of a known session that did not authenticate: dropped.
+    #[cfg(feature = "security")]
+    Forged,
+}
+
 /// State shared between the engine task and the [`crate::ZudpSocket`] / [`crate::ZudpConn`] handles.
 pub(crate) struct EngineInner {
     /// Current socket; replaced atomically on rebind.  Use [`get_socket`] to obtain a cheap clone.
@@ -132,6 +144,8 @@ pub(crate) struct EngineInner {
     pub dropped_forged: AtomicU64,
     /// Relayed frames dropped because they came through a relay we never accepted.
     pub dropped_relay_unaccepted: AtomicU64,
+    /// Secure frames decrypted on several threads at once, ahead of the receive loop.
+    pub decrypted_in_parallel: AtomicU64,
     /// Relays allowed to deliver new inbound relayed sessions to us.
     #[cfg(feature = "security")]
     pub inbound_relays: RwLock<std::collections::HashSet<SocketAddr>>,
@@ -420,6 +434,9 @@ async fn run(
     let mut recv_sock = inner.get_socket();
     let mut recv_bufs = socket::RecvBuffers::default();
     let mut datagrams: Vec<(BytesMut, SocketAddr)> = Vec::new();
+    let mut batch: Vec<(Received, SocketAddr)> = Vec::new();
+    #[cfg(feature = "security")]
+    let opener = crate::opener::BatchOpener::new(inner.config.decrypt_threads);
     let mut recv_errors: u32 = 0;
 
     // Often enough for keepalives and for rekeying well inside a key's lifetime.
@@ -446,19 +463,37 @@ async fn run(
                 match result {
                     Ok(()) => {
                         recv_errors = 0;
-                        for (data, from) in datagrams.drain(..) {
-                            if inner.config.max_pps_per_ip > 0.0
-                                && !admit(&inner, &data, from, &mut rate_limiter, &mut handshake_limiter)
-                            {
-                                tracing::trace!(target: "zudp::engine", %from, "rate limited");
-                                inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
-                                continue;
+                        batch.extend(datagrams.drain(..).map(|(data, from)| (Received::Raw(data), from)));
+                        #[cfg(feature = "security")]
+                        opener.open(&inner, &mut batch);
+                        for (received, from) in batch.drain(..) {
+                            match received {
+                                Received::Raw(data) => {
+                                    if inner.config.max_pps_per_ip > 0.0
+                                        && !admit(&inner, &data, from, &mut rate_limiter, &mut handshake_limiter)
+                                    {
+                                        tracing::trace!(target: "zudp::engine", %from, "rate limited");
+                                        inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    handle_incoming(
+                                        data, from, &inner, &inbound_tx,
+                                        &mut recv_states,
+                                        &mut retransmit_tasks,
+                                    ).await;
+                                }
+                                // Secure frames are never rate limited.
+                                #[cfg(feature = "security")]
+                                Received::Opened(opened) => {
+                                    handle_opened(
+                                        opened, from, &inner, &inbound_tx,
+                                        &mut recv_states,
+                                        &mut retransmit_tasks,
+                                    ).await;
+                                }
+                                #[cfg(feature = "security")]
+                                Received::Forged => {}
                             }
-                            handle_incoming(
-                                data, from, &inner, &inbound_tx,
-                                &mut recv_states,
-                                &mut retransmit_tasks,
-                            ).await;
                         }
                     }
                     Err(e) if socket::is_transient_recv_error(&e) => {
@@ -613,22 +648,18 @@ async fn handle_incoming(
                 else {
                     return;
                 };
-                let Some((peer, inner_frame)) = crate::relay::open(inner, peer, inner_frame).await
-                else {
-                    return;
-                };
-                // Dispatch under the session's (possibly just migrated) address so a late
-                // datagram from the old address does not split its state.
-                dispatch_frame(
+                if !deliver_secure(
+                    peer,
                     inner_frame,
-                    peer.addr(),
-                    Some(&peer),
                     inner,
                     inbound_tx,
                     recv_states,
                     retransmit_tasks,
                 )
-                .await;
+                .await
+                {
+                    return;
+                }
             }
             Frame::SessionUnknown { index } => {
                 on_session_unknown(inner, PeerAddr::Direct(from), index);
@@ -670,6 +701,94 @@ async fn handle_incoming(
 
     #[cfg(not(feature = "security"))]
     announce_plain_peer(inner, PeerAddr::Direct(from));
+}
+
+/// Handle a `Secure` frame the [`BatchOpener`](crate::opener::BatchOpener) authenticated,
+/// exactly as [`handle_incoming`] would have handled it at this point of the batch.
+#[cfg(feature = "security")]
+async fn handle_opened(
+    opened: crate::opener::Opened,
+    from: SocketAddr,
+    inner: &Arc<EngineInner>,
+    inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
+    recv_states: &mut RecvStates,
+    retransmit_tasks: &mut JoinSet<()>,
+) {
+    let crate::opener::Opened {
+        session,
+        index,
+        nonce,
+        plain,
+    } = opened;
+    // The batch was opened ahead of the frames before this one, and handling those may
+    // have retired its key: answer as if it had been looked up only now.
+    let current = inner
+        .by_index
+        .get(&index)
+        .map(|r| Arc::ptr_eq(&r.value().channel, &session.channel));
+    match current {
+        Some(true) => {}
+        Some(false) => {
+            tracing::debug!(target: "zudp::engine", peer = %session.peer.addr(), "secure frame for a replaced key dropped");
+            return;
+        }
+        None => {
+            if !crate::handshake::is_pending_index(inner, index) {
+                send_session_unknown(inner, PeerAddr::Direct(from), index).await;
+            }
+            return;
+        }
+    }
+    if !session.channel.accept(nonce) {
+        tracing::debug!(target: "zudp::engine", peer = %session.peer.addr(), "secure frame was replayed");
+        return;
+    }
+    let Some((peer, inner_frame)) =
+        authenticated_secure(inner, from, session, nonce, plain, recv_states).await
+    else {
+        return;
+    };
+    if deliver_secure(
+        peer,
+        inner_frame,
+        inner,
+        inbound_tx,
+        recv_states,
+        retransmit_tasks,
+    )
+    .await
+    {
+        announce_plain_peer(inner, PeerAddr::Direct(from));
+    }
+}
+
+/// Hand the inner frame of an opened `Secure` frame on: through the relay layer, then to
+/// [`dispatch_frame`].  `false` when the relay layer consumed or dropped it.
+#[cfg(feature = "security")]
+async fn deliver_secure(
+    peer: Arc<PeerState>,
+    inner_frame: Frame,
+    inner: &Arc<EngineInner>,
+    inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
+    recv_states: &mut RecvStates,
+    retransmit_tasks: &mut JoinSet<()>,
+) -> bool {
+    let Some((peer, inner_frame)) = crate::relay::open(inner, peer, inner_frame).await else {
+        return false;
+    };
+    // Dispatch under the session's (possibly just migrated) address so a late datagram
+    // from the old address does not split its state.
+    dispatch_frame(
+        inner_frame,
+        peer.addr(),
+        Some(&peer),
+        inner,
+        inbound_tx,
+        recv_states,
+        retransmit_tasks,
+    )
+    .await;
+    true
 }
 
 // All parameters are genuinely distinct state that the frame dispatch needs to mutate or read;
@@ -1818,19 +1937,32 @@ async fn open_secure(
     ciphertext: BytesMut,
     recv_states: &mut RecvStates,
 ) -> Option<(Arc<PeerState>, Frame)> {
-    let Some(Session { peer, channel }) = inner.by_index.get(&index).map(|r| r.value().clone())
-    else {
+    let Some(session) = inner.by_index.get(&index).map(|r| r.value().clone()) else {
         if !crate::handshake::is_pending_index(inner, index) {
             send_session_unknown(inner, PeerAddr::Direct(from), index).await;
         }
         return None;
     };
     // A relayed session only moves onto a direct path when punching is on.
-    let relayed = peer.addr().is_relayed();
-    if relayed && !inner.config.punching {
+    if session.peer.addr().is_relayed() && !inner.config.punching {
         return None;
     }
-    let plain = decrypt(&channel, &peer, nonce, ciphertext)?;
+    let plain = decrypt(&session.channel, &session.peer, nonce, ciphertext)?;
+    authenticated_secure(inner, from, session, nonce, plain, recv_states).await
+}
+
+/// What a `Secure` frame that authenticated and passed the replay window does to its
+/// session (key promotion, liveness, path migration), then its decoded inner frame.
+#[cfg(feature = "security")]
+async fn authenticated_secure(
+    inner: &Arc<EngineInner>,
+    from: SocketAddr,
+    Session { peer, channel }: Session,
+    nonce: u64,
+    plain: BytesMut,
+    recv_states: &mut RecvStates,
+) -> Option<(Arc<PeerState>, Frame)> {
+    let relayed = peer.addr().is_relayed();
     on_authenticated(inner, &peer, &channel);
     let newest = channel.advance(nonce);
     peer.mark_seen();

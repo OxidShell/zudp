@@ -41,6 +41,7 @@ Zudp::default()
                                              // DontFragment sets DF for exact path MTU discovery
     .keepalive_interval(Duration::from_secs(5))
     .security(Keypair::generate())           // enable Noise encryption (XX, or IK for known keys)
+    .decrypt_threads(NonZeroUsize::new(4).unwrap()) // decrypt large receive batches on 4 threads
     .pin_remote_key(*server_keypair.public_key()) // only accept pinned keys (repeatable)
     .punching(true)                          // allow punching relayed sessions (default on)
     .accept_relayed_from(relay_addr)         // accept inbound relayed sessions from this relay

@@ -53,6 +53,8 @@ mod frame;
 #[cfg(feature = "security")]
 mod handshake;
 mod mtu;
+#[cfg(feature = "security")]
+mod opener;
 mod peer;
 mod rate;
 #[cfg(feature = "security")]
@@ -305,6 +307,9 @@ pub struct EngineStats {
     /// Relayed frames dropped because their relay was neither accepted
     /// (`Zudp::accept_relayed_from`) nor carrying a session we opened through it.
     pub dropped_relay_unaccepted: u64,
+    /// Secure frames decrypted on several threads at once because they arrived in a large
+    /// batch (see `Zudp::decrypt_threads`); the rest were decrypted inline.
+    pub decrypted_in_parallel: u64,
     /// Relay node: frames forwarded between clients.
     pub relay_forwarded_packets: u64,
     /// Relay node: inner bytes forwarded between clients.
@@ -419,6 +424,10 @@ pub struct Config {
     /// Offer AES-256-GCM in handshakes when the CPU runs it in hardware.
     #[cfg(feature = "security")]
     pub(crate) aes_gcm: bool,
+    /// Threads that open the Secure frames of a large receive batch (see
+    /// [`Zudp::decrypt_threads`]).
+    #[cfg(feature = "security")]
+    pub(crate) decrypt_threads: std::num::NonZeroUsize,
     /// Relays allowed to deliver new inbound relayed sessions.
     #[cfg(feature = "security")]
     pub(crate) accept_relays: Vec<SocketAddr>,
@@ -485,6 +494,8 @@ impl Default for Config {
             #[cfg(feature = "security")]
             aes_gcm: true,
             #[cfg(feature = "security")]
+            decrypt_threads: default_decrypt_threads(),
+            #[cfg(feature = "security")]
             accept_relays: Vec::new(),
             #[cfg(feature = "relay")]
             relay: None,
@@ -501,6 +512,19 @@ impl Default for Config {
             peer_timeout: None,
         }
     }
+}
+
+/// Most threads opening receive batches by default: past four, one flow rarely has the
+/// datagrams per batch to keep more busy.
+#[cfg(feature = "security")]
+const MAX_DEFAULT_DECRYPT_THREADS: usize = 4;
+
+/// One thread per core, up to [`MAX_DEFAULT_DECRYPT_THREADS`].
+#[cfg(feature = "security")]
+fn default_decrypt_threads() -> std::num::NonZeroUsize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    std::num::NonZeroUsize::new(cores.min(MAX_DEFAULT_DECRYPT_THREADS))
+        .unwrap_or(std::num::NonZeroUsize::MIN)
 }
 
 /// Entry point for constructing a ZUDP socket.
@@ -696,6 +720,23 @@ impl Zudp {
     #[must_use]
     pub fn aes_gcm(mut self, enabled: bool) -> Self {
         self.config.aes_gcm = enabled;
+        self
+    }
+
+    /// Threads that decrypt received frames when traffic is heavy (default: one per core,
+    /// at most 4).
+    ///
+    /// The receive loop takes datagrams in batches.  A batch of 16 or more is decrypted on
+    /// up to this many threads at once, the receive task's own and a pool of `threads - 1`
+    /// per socket (`zudp-open-N`), before the loop handles its frames one by one in
+    /// arrival order, so nothing is reordered and every frame still passes the replay
+    /// window exactly once.  Smaller batches, which is all of them at light load, are
+    /// decrypted inline with no hand-off.  `1` always decrypts inline and starts no
+    /// threads.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn decrypt_threads(mut self, threads: std::num::NonZeroUsize) -> Self {
+        self.config.decrypt_threads = threads;
         self
     }
 
@@ -931,6 +972,7 @@ impl Inner {
             punched: DashMap::new(),
             dropped_forged: AtomicU64::new(0),
             dropped_relay_unaccepted: AtomicU64::new(0),
+            decrypted_in_parallel: AtomicU64::new(0),
             #[cfg(feature = "security")]
             inbound_relays: RwLock::new(config.accept_relays.iter().copied().collect()),
             #[cfg(feature = "security")]
@@ -1475,6 +1517,7 @@ impl<M> ZudpSocket<M> {
             dropped_unauthenticated: e.dropped_unauthenticated.load(Ordering::Relaxed),
             dropped_forged: e.dropped_forged.load(Ordering::Relaxed),
             dropped_relay_unaccepted: e.dropped_relay_unaccepted.load(Ordering::Relaxed),
+            decrypted_in_parallel: e.decrypted_in_parallel.load(Ordering::Relaxed),
             ..relay_stats(e)
         }
     }

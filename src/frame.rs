@@ -112,7 +112,7 @@ pub(crate) const SEAL_OVERHEAD: usize = 16 + SECURE_TRAILER;
 
 /// `[nonce: u64][index: u32][type]` after a `Secure` frame's ciphertext.
 #[cfg(feature = "security")]
-const SECURE_TRAILER: usize = 13;
+pub(crate) const SECURE_TRAILER: usize = 13;
 
 /// Append the `Secure` trailer to `buf`, which holds the ciphertext and its tag.
 #[cfg(feature = "security")]
@@ -120,6 +120,21 @@ pub(crate) fn put_secure_trailer(buf: &mut BytesMut, nonce: u64, index: u32) {
     buf.put_u64(nonce);
     buf.put_u32(index);
     buf.put_u8(TYPE_SECURE);
+}
+
+/// The `(index, nonce)` of a received `Secure` frame, read from its trailer; the
+/// ciphertext and tag are the bytes before the last [`SECURE_TRAILER`].  `None` when the
+/// datagram is not a `Secure` frame; [`Frame::decode`] then reports what is wrong with it.
+#[cfg(feature = "security")]
+pub(crate) fn secure_trailer(data: &[u8]) -> Option<(u32, u64)> {
+    let body = data.len().checked_sub(SECURE_TRAILER)?;
+    let (&kind, rest) = data.get(body..)?.split_last()?;
+    if kind != TYPE_SECURE {
+        return None;
+    }
+    let (nonce, index) = rest.split_first_chunk::<8>()?;
+    let index = u32::from_be_bytes(*index.first_chunk::<4>()?);
+    Some((index, u64::from_be_bytes(*nonce)))
 }
 
 /// Bytes a `Datagram` carries on top of its payload once on the wire: the type byte, plus
@@ -987,6 +1002,28 @@ mod tests {
         assert_eq!(index, 0x0102_0304);
         assert_eq!(nonce, 0xdead_beef_0000_0001);
         assert_eq!(out, ciphertext);
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn secure_trailer_reads_what_decode_reads() {
+        let ciphertext = BytesMut::from(&b"encrypted data with aead tag xxxx"[..]);
+        let wire = Frame::Secure {
+            index: 0x0102_0304,
+            nonce: 0xdead_beef_0000_0001,
+            ciphertext: ciphertext.clone(),
+        }
+        .encode();
+        assert_eq!(
+            secure_trailer(&wire),
+            Some((0x0102_0304, 0xdead_beef_0000_0001))
+        );
+        assert_eq!(&wire[..wire.len() - SECURE_TRAILER], &ciphertext[..]);
+        assert_eq!(
+            secure_trailer(&Frame::SessionUnknown { index: 7 }.encode()),
+            None
+        );
+        assert_eq!(secure_trailer(&[TYPE_SECURE]), None);
     }
 
     #[cfg(feature = "security")]

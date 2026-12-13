@@ -22,7 +22,7 @@ rkyv = ["dep:rkyv"]
 bitcode = ["dep:bitcode"]
 serde = ["dep:serde", "dep:postcard"]
 discovery = ["dep:if-addrs"]
-security = ["dep:snow", "dep:ring", "dep:zeroize"]
+security = ["dep:snow", "dep:ring", "dep:zeroize", "dep:rayon"]
 # Lets a socket act as a public relay node for clients behind NAT.
 relay = ["security"]
 # Hidden hooks for the `datapath` benchmark; not a stable API.
@@ -48,6 +48,8 @@ dashmap = "6"
 # Directed broadcast address of each interface, for discovery probes.
 if-addrs = { version = "0.15", optional = true }
 quinn-udp = { version = "0.6.3", default-features = false, features = ["tracing"] }
+# Opens the Secure frames of a large receive batch on several cores.
+rayon = { version = "1.12", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
@@ -73,6 +75,10 @@ required-features = ["discovery"]
 [[test]]
 name = "relay"
 required-features = ["relay"]
+
+[[test]]
+name = "parallel_decrypt"
+required-features = ["security"]
 
 [[bench]]
 name = "zudp"
