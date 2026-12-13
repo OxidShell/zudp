@@ -589,10 +589,15 @@ impl Zudp {
         self
     }
 
-    /// Per-IP inbound packet rate limit in packets per second (default: 1 000).
+    /// Per-IP inbound packet rate limit for unauthenticated traffic, in packets per second
+    /// (default: 1 000).
     ///
-    /// Uses a token-bucket algorithm with a burst of `max_pps / 5`.
-    /// Set to `0.0` to disable rate limiting.
+    /// Uses a token-bucket algorithm with a burst of `max_pps / 5`.  It only budgets traffic
+    /// nobody vouched for: `Secure` frames authenticate themselves and are never throttled,
+    /// and neither is anything from an established peer (a Noise session, a punched path,
+    /// or on a plain socket a peer whose Ping was seen), so a tunnel runs at line rate.
+    /// Handshakes have a separate budget of 20 per second per network (an IPv6 /64).
+    /// Set to `0.0` to disable both.
     #[must_use]
     pub fn rate_limit(mut self, max_pps: f64) -> Self {
         self.config.max_pps_per_ip = max_pps;

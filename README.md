@@ -129,8 +129,10 @@ A relay node also reports `relay_forwarded_packets` / `relay_forwarded_bytes`, `
 All limits are enforced on the receive path, require no peer cooperation, and are configurable at build time:
 
 ```rust
-// Per-IP rate limit — token bucket, default 1000 pps / 200 burst.
-// Set to 0.0 to disable.
+// Per-IP rate limit for traffic nobody vouched for — token bucket, default
+// 1000 pps / 200 burst.  Established peers (a Noise session, a punched path, or on
+// a plain socket a peer whose Ping was seen) and Secure frames are never throttled;
+// handshakes have their own budget of 20/s per network.  0.0 disables both.
 Zudp::default().rate_limit(500.0) …
 
 // Peer table cap — evicts least-recently-seen peer when full.

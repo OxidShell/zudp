@@ -280,6 +280,15 @@ async fn key_pinning_none_allows_any() {
     assert_eq!(pkt.msg, b"no pin ok".to_vec());
 }
 
+/// Plaintext `Datagram` frames carrying an encoded `vec![0u8]`, from a socket that never
+/// opened a session: nobody has vouched for its traffic.
+async fn unestablished_flood(server: std::net::SocketAddr, count: usize) {
+    let raw = tokio::net::UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+    for _ in 0..count {
+        raw.send_to(&[1, 0, 0x00], server).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn rate_limit_throttled() {
     // max_pps=10 → burst=max(10/5,1)=2 tokens initially.
@@ -293,11 +302,7 @@ async fn rate_limit_throttled() {
         .unwrap();
     let server_addr = server.local_addr().unwrap();
 
-    let client = lo().port(0).connect::<Vec<u8>>(server_addr).await.unwrap();
-
-    for _ in 0..10u8 {
-        client.send(vec![0u8]).await.unwrap();
-    }
+    unestablished_flood(server_addr, 10).await;
 
     // Collect what arrives within a short window.
     let mut received = 0usize;
@@ -315,6 +320,27 @@ async fn rate_limit_throttled() {
         received <= 5,
         "rate limiter should have throttled most, got {received}"
     );
+}
+
+/// The per-IP budget is for traffic nobody vouched for: a peer that opened a session is
+/// never throttled, whatever its rate.
+#[tokio::test]
+async fn established_peer_is_not_rate_limited() {
+    let mut server: zudp::ZudpSocket<Vec<u8>> =
+        lo().port(0).rate_limit(10.0).listen().await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let client = lo().port(0).connect::<Vec<u8>>(server_addr).await.unwrap();
+    // The first message makes sure the server has seen the client's Ping.
+    client.send(vec![0]).await.unwrap();
+    recv!(server);
+
+    for i in 0..200u8 {
+        client.send(vec![i]).await.unwrap();
+    }
+    for _ in 0..200 {
+        recv!(server);
+    }
+    assert_eq!(server.engine_stats().dropped_rate_limited, 0);
 }
 
 #[tokio::test]
@@ -390,10 +416,7 @@ async fn engine_stats_rate_limited_counter_increments() {
         .unwrap();
     let server_addr = server.local_addr().unwrap();
 
-    let client = lo().port(0).connect::<Vec<u8>>(server_addr).await.unwrap();
-    for _ in 0..20u8 {
-        client.send(vec![0u8]).await.unwrap();
-    }
+    unestablished_flood(server_addr, 20).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let stats = server.engine_stats();

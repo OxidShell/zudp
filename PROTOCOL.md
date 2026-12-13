@@ -333,7 +333,7 @@ missing tail frame is delivered, and a hole before it is NACKed.
 | Default `sent_prune_age` | 10 s |
 | Default `keepalive_interval` | 5 s |
 | Default `max_peers` | 1 024 |
-| Default `max_pps_per_ip` | 1 000 (burst: 200); handshakes have a separate 20/s budget; peers with an established Noise session are exempt |
+| Default `max_pps_per_ip` | 1 000 (burst: 200); handshakes have a separate 20/s budget; Secure frames and established peers are exempt |
 | Default `handshake_timeout` | 5 s |
 | Default `peer_timeout` | 3 × `keepalive_interval` |
 | Socket send/recv buffer | 4 MiB each |
@@ -477,9 +477,13 @@ These limits are enforced by the engine on the receiving path and require no coo
 
 ### Per-IP rate limiting
 
-A token-bucket rate limiter is maintained per source IP address. Tokens refill at `max_pps` per second up to `burst` (default: `max_pps / 5`, minimum 1). Each accepted packet consumes one token; packets that arrive when the bucket is empty are silently dropped. The rate limiter is applied before frame parsing — malformed or oversized packets are still subject to the limit.
+A token-bucket rate limiter is maintained per source IP address for traffic nobody has vouched for. Tokens refill at `max_pps` per second up to `burst` (default: `max_pps / 5`, minimum 1). Each accepted packet consumes one token; packets that arrive when the bucket is empty are silently dropped. The rate limiter is applied before frame parsing (it only looks at the type byte) — malformed or oversized packets are still subject to the limit.
 
 - Default: `max_pps = 1 000`, `burst = 200`.
+- `Secure` frames are never budgeted: they authenticate themselves, a frame for an unknown index costs one map lookup and earns at most a rate-limited `SessionUnknown`, and throttling them would cap established tunnels.
+- Nothing from an established peer is budgeted either: a source with a Noise session, a punched direct path, or (on a socket without security) a peer whose Ping, and with it its engine instance id, was seen.
+- Handshake frames have their own bucket per source network (IPv4 address or IPv6 /64), 20/s with a burst of 20, so a data flood cannot starve a reconnect and address rotation inside one allocation buys nothing.
+- `max_pps = 0` disables both.
 - Idle buckets (no traffic for 60 s) are pruned to bound memory.
 
 ### Peer table cap

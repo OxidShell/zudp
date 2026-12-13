@@ -408,26 +408,9 @@ async fn run(
                 match result {
                     Ok((data, from)) => {
                         recv_errors = 0;
-                        let limiter = if is_handshake(&data) {
-                            &mut handshake_limiter
-                        } else {
-                            &mut rate_limiter
-                        };
-                        // Addresses that completed a handshake are not throttled; the budget is
-                        // for traffic nobody has authenticated yet.
-                        let trusted = inner
-                            .peers
-                            .get(&PeerAddr::Direct(from))
-                            .is_some_and(|p| p.has_channel())
-                            || is_punched(&inner, from);
-                        // Handshakes are budgeted per network (an IPv6 /64), so rotating
-                        // addresses inside one allocation buys nothing.
-                        let key = if is_handshake(&data) {
-                            crate::rate::network_of(from.ip())
-                        } else {
-                            from.ip()
-                        };
-                        if inner.config.max_pps_per_ip > 0.0 && !trusted && !limiter.allow(key) {
+                        if inner.config.max_pps_per_ip > 0.0
+                            && !admit(&inner, &data, from, &mut rate_limiter, &mut handshake_limiter)
+                        {
                             tracing::trace!(target: "zudp::engine", %from, "rate limited");
                             inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -1359,6 +1342,52 @@ pub(crate) fn ping_for(inner: &EngineInner, peer: &PeerState) -> Option<Bytes> {
             session_id: inner.instance_id,
         },
     )
+}
+
+/// The per-source budgets: may this datagram from `from` be processed?
+///
+/// Only traffic nobody has authenticated is budgeted.  `Secure` frames never are: they
+/// authenticate themselves, a frame for an unknown session costs one map lookup (and earns
+/// at most a rate-limited `SessionUnknown`), and throttling them would cap an established
+/// tunnel.  Handshakes get their own budget per network (an IPv6 /64), so a data flood
+/// from an IP cannot starve that IP's reconnect and rotating addresses inside one
+/// allocation buys nothing.  Anything else passes untouched once its source is an
+/// established peer: a session on a secured socket, a punched path, or on a plain socket
+/// a peer whose engine instance id is known.
+fn admit(
+    inner: &EngineInner,
+    data: &[u8],
+    from: SocketAddr,
+    data_limiter: &mut crate::rate::RateLimiter,
+    handshake_limiter: &mut crate::rate::RateLimiter,
+) -> bool {
+    if is_secure(data) {
+        return true;
+    }
+    if is_handshake(data) {
+        return handshake_limiter.allow(crate::rate::network_of(from.ip()));
+    }
+    let established = inner.peers.get(&PeerAddr::Direct(from)).is_some_and(|p| {
+        if inner.secured() {
+            p.has_channel()
+        } else {
+            p.their_session_id().is_some()
+        }
+    }) || is_punched(inner, from);
+    established || data_limiter.allow(from.ip())
+}
+
+/// `true` when the datagram is a `Secure` frame (type byte is last on the wire).
+fn is_secure(data: &[u8]) -> bool {
+    #[cfg(feature = "security")]
+    {
+        data.last() == Some(&crate::frame::TYPE_SECURE)
+    }
+    #[cfg(not(feature = "security"))]
+    {
+        let _ = data;
+        false
+    }
 }
 
 /// `true` when the datagram is a Noise handshake frame (type byte is last on the wire).
