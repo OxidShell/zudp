@@ -1,0 +1,23 @@
+[package]
+name = "zudp-tunnel-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "L3 tunnel (TUN <-> transport) used to benchmark zudp against WireGuard implementations"
+
+# Standalone crate: keeps libc/TUN code and its lockfile out of the zudp package.
+[workspace]
+
+[[bin]]
+name = "ztun"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+zudp = { path = "../..", features = ["security"] }
+
+[profile.release]
+# Symbols for perf/samply profiles of the hot path.
+debug = 1

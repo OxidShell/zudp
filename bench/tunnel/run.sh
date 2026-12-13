@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Builds ztun and runs bench.sh REPS times inside an unprivileged user+mount
+# namespace, then prints the median table. Tools come from nixpkgs when `nix`
+# is available; otherwise they must be on PATH.
+#
+#   ./run.sh                         # all modes + boringtun + wireguard-go, 3 reps
+#   REPS=1 DUR=3 MODES=zudp-secure SKIP_WG=1 ./run.sh
+#   NETEM="delay 10ms loss 0.5%" ./run.sh
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPS=${REPS:-3}
+OUT_ROOT=${OUT_ROOT:-$HERE/results/$(date +%Y%m%d-%H%M%S)}
+
+cargo build --release --manifest-path "$HERE/Cargo.toml"
+
+TOOLS="iperf3 iproute2 iputils util-linux procps coreutils boringtun wireguard-tools wireguard-go"
+run() {
+  if command -v nix >/dev/null; then
+    nix shell $(printf 'nixpkgs#%s ' $TOOLS) -c "$@"
+  else
+    "$@"
+  fi
+}
+
+for r in $(seq 1 "$REPS"); do
+  run env OUT="$OUT_ROOT/r$r" unshare -Urm --propagation private bash "$HERE/bench.sh" </dev/null
+done
+python3 "$HERE/summarize.py" "$OUT_ROOT"
+echo "raw results: $OUT_ROOT"
