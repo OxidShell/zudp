@@ -11,13 +11,17 @@ use std::{
     os::unix::fs::OpenOptionsExt,
 };
 
+use std::sync::Arc;
+
 use bytes::Bytes;
-use tokio::{io::unix::AsyncFd, net::UdpSocket};
+use tokio::{io::unix::AsyncFd, net::UdpSocket, sync::watch};
 use zudp::{Keypair, RawBytes, Zudp};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const BUF: usize = 2048;
+/// Packets taken from the transport per wake-up.
+const BATCH: usize = 64;
 /// zudp fragmentation threshold: above the 1380-byte TUN MTU plus Secure framing.
 const ZUDP_MTU: usize = 1452;
 
@@ -82,9 +86,7 @@ struct ZudpMode {
 }
 
 async fn run_raw(tun: Tun, role: Role) -> Result<(), BoxError> {
-    let mut buf = [0u8; BUF];
-    let mut net = [0u8; BUF];
-    let (sock, mut peer) = match role {
+    let (sock, peer) = match role {
         Role::Listen(port) => (UdpSocket::bind(("0.0.0.0", port)).await?, None),
         Role::Connect(addr) => {
             let s = UdpSocket::bind("0.0.0.0:0").await?;
@@ -92,68 +94,90 @@ async fn run_raw(tun: Tun, role: Role) -> Result<(), BoxError> {
             (s, Some(addr))
         }
     };
+    let (tun, sock) = (Arc::new(tun), Arc::new(sock));
+    let (peer_tx, mut peer_rx) = watch::channel(peer);
+    let up = {
+        let (tun, sock) = (tun.clone(), sock.clone());
+        tokio::spawn(async move {
+            let mut buf = [0u8; BUF];
+            let Ok(peer) = peer_rx.wait_for(Option::is_some).await.map(|p| p.expect("some")) else {
+                return Ok::<_, BoxError>(());
+            };
+            loop {
+                let n = tun.recv(&mut buf).await?;
+                sock.send_to(&buf[..n], peer).await?;
+            }
+        })
+    };
+    let mut net = [0u8; BUF];
     loop {
-        tokio::select! {
-            n = tun.recv(&mut buf) => {
-                if let Some(p) = peer { sock.send_to(&buf[..n?], p).await?; }
-            }
-            r = sock.recv_from(&mut net) => {
-                let (n, from) = r?;
-                peer = Some(from);
-                if n > 0 { tun.send(&net[..n]).await?; }
-            }
+        let (n, from) = sock.recv_from(&mut net).await?;
+        if peer_tx.borrow().is_none() {
+            peer_tx.send_replace(Some(from));
+        }
+        if n > 0 {
+            tun.send(&net[..n]).await?;
+        }
+        if up.is_finished() {
+            return up.await?;
         }
     }
 }
 
 async fn run_zudp(tun: Tun, role: Role, mode: ZudpMode) -> Result<(), BoxError> {
-    // Default per-IP limit is 1000 pps, far below tunnel rates.
-    let mut builder = Zudp::default().mtu(ZUDP_MTU).rate_limit(0.0);
+    let mut builder = Zudp::default().mtu(ZUDP_MTU);
     if mode.secure {
         builder = builder.security(Keypair::generate());
     }
-    let mut buf = [0u8; BUF];
-    match role {
-        Role::Listen(port) => {
-            let mut sock = builder.port(port).listen::<RawBytes>().await?;
-            let mut peer = None;
+    let (mut socket, peer) = match role {
+        Role::Listen(port) => (builder.port(port).listen::<RawBytes>().await?, None),
+        Role::Connect(addr) => {
+            let socket = builder.port(0).listen::<RawBytes>().await?;
+            let peer = socket.connect(addr).await?;
+            socket.send(RawBytes(Bytes::new()), peer).await?;
+            (socket, Some(peer))
+        }
+    };
+    let tun = Arc::new(tun);
+    let (peer_tx, mut peer_rx) = watch::channel(peer);
+    let sender = socket.sender();
+    let up = {
+        let tun = tun.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; BUF];
+            let Ok(peer) = peer_rx.wait_for(Option::is_some).await.map(|p| p.expect("some")) else {
+                return Ok::<_, BoxError>(());
+            };
             loop {
-                tokio::select! {
-                    n = tun.recv(&mut buf) => {
-                        let n = n?;
-                        if let Some(p) = peer {
-                            let msg = RawBytes(Bytes::copy_from_slice(&buf[..n]));
-                            if mode.reliable { sock.send(msg, p).await?; } else { sock.send_unreliable(msg, p).await?; }
-                        }
-                    }
-                    pkt = sock.recv() => {
-                        let pkt = pkt?;
-                        peer = Some(pkt.from);
-                        if !pkt.msg.0.is_empty() { tun.send(&pkt.msg.0).await?; }
-                    }
+                let n = tun.recv(&mut buf).await?;
+                let msg = RawBytes(Bytes::copy_from_slice(&buf[..n]));
+                if mode.reliable {
+                    sender.send(msg, peer).await?;
+                } else {
+                    sender.send_unreliable(msg, peer).await?;
                 }
+            }
+        })
+    };
+    let mut batch = Vec::with_capacity(BATCH);
+    loop {
+        batch.clear();
+        socket.recv_many(&mut batch, BATCH).await?;
+        for pkt in &batch {
+            if peer_tx.borrow().is_none() {
+                peer_tx.send_replace(Some(pkt.from));
+            }
+            if !pkt.msg.0.is_empty() {
+                tun.send(&pkt.msg.0).await?;
             }
         }
-        Role::Connect(addr) => {
-            let mut conn = builder.port(0).connect::<RawBytes>(addr).await?;
-            conn.send(RawBytes(Bytes::new())).await?;
-            loop {
-                tokio::select! {
-                    n = tun.recv(&mut buf) => {
-                        let msg = RawBytes(Bytes::copy_from_slice(&buf[..n?]));
-                        if mode.reliable { conn.send(msg).await?; } else { conn.send_unreliable(msg).await?; }
-                    }
-                    pkt = conn.recv() => {
-                        let pkt = pkt?;
-                        if !pkt.msg.0.is_empty() { tun.send(&pkt.msg.0).await?; }
-                    }
-                }
-            }
+        if up.is_finished() {
+            return up.await?;
         }
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), BoxError> {
     let args: Vec<String> = std::env::args().collect();
     let [_, name, mode, verb, target] = args.as_slice() else {
