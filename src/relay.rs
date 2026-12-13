@@ -183,7 +183,9 @@ async fn open_via_from(
             let PeerAddr::Relayed { relay, .. } = handle else {
                 return None;
             };
-            if step == 1 && !engine.relayed_hs_limiter.lock().allow(relay.ip()) {
+            if crate::handshake::is_initiation(step)
+                && !engine.relayed_hs_limiter.lock().allow(relay.ip())
+            {
                 engine.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -234,6 +236,7 @@ async fn open_relayed_secure(
         return None;
     }
     let plain = engine::decrypt(&channel, &peer, nonce, ciphertext)?;
+    engine::on_authenticated(engine, &peer, &channel);
     channel.advance(nonce);
     peer.mark_seen();
     peer.mark_confirmed();

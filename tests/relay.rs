@@ -438,8 +438,10 @@ async fn relayed_handshake_floods_do_not_starve_direct_handshakes() {
     let (b, b_key) = client(lo().max_peers(8), relay_addr).await;
     // The relay turns every msg1 into hundreds of msg1s from made-up keys.
     let flood: RelayTap = Arc::new(move |from, _to, inner: &Bytes| {
-        let is_msg1 =
-            inner.len() >= 3 && inner[inner.len() - 1] == 0x09 && inner[inner.len() - 3] == 1;
+        // First handshake messages: XX msg1 (step 1) or IK msg4 (step 4).
+        let is_msg1 = inner.len() >= 3
+            && inner[inner.len() - 1] == 0x09
+            && matches!(inner[inner.len() - 3], 1 | 4);
         if !is_msg1 {
             return vec![(*from, inner.clone())];
         }
@@ -496,6 +498,8 @@ async fn a_spoofed_source_cannot_move_a_relayed_session() {
     let (a, _) = client(lo(), relay_addr).await;
     let (mut b, b_key) = client(lo(), relay_addr).await;
     let to_b = a.connect_via(relay_addr, b_key).await.unwrap();
+    // Let the first frames of the session (A's ping under the new keys) go through.
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // The relay holds back one authenticated A→B frame...
     let held: Arc<Mutex<Option<Bytes>>> = Arc::default();

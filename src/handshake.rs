@@ -1,32 +1,47 @@
-//! Noise XX handshake driver.
+//! Noise handshake driver: XX for peers whose key we do not know, IK for those we do.
 //!
 //! Message flow (`step` byte on the wire):
 //!
 //! ```text
-//! 1  initiator → responder   e                 payload: initiator session index, capabilities
-//! 2  responder → initiator   e, ee, s, es      payload: responder session index, capabilities
-//! 3  initiator → responder   s, se             (no payload)
+//! XX, 1.5 round trips:
+//! 1  initiator → responder   e                    payload: hello
+//! 2  responder → initiator   e, ee, s, es         payload: hello
+//! 3  initiator → responder   s, se                (no payload)
 //!
-//! A session index is a 32-bit big-endian number, never 0; capabilities are one byte (bit 0:
-//! AES-256-GCM in hardware).  The transport cipher is AES-256-GCM when both ends set bit 0,
-//! ChaCha20-Poly1305 otherwise.  msg1's payload is not encrypted but is part of the
-//! handshake transcript, so tampering with it makes msg2 fail.
+//! IK, one round trip, when the initiator knows the responder's static key:
+//! 4  initiator → responder   e, es, s, ss         payload: hello, timestamp, rekeyed index
+//! 5  responder → initiator   e, ee, se            payload: hello
 //! ```
+//!
+//! A hello is the sender's session index (32-bit big endian, never 0) and a capability
+//! byte (bit 0: AES-256-GCM in hardware).  The transport cipher is AES-256-GCM when both
+//! hellos set bit 0, ChaCha20-Poly1305 otherwise.  msg1's payload is not encrypted but is
+//! part of the handshake transcript, so tampering with it makes msg2 fail.
+//!
+//! IK's first message is encrypted to the responder and authenticates the initiator, so
+//! it can be replayed but not forged: it carries a timestamp that must grow for every
+//! initiator key, and a replay is answered with the cached reply instead of a new session.
+//! Its "rekeyed index" names the session it replaces (0 for none): a rekey keeps the peer's
+//! streams and state and only swaps keys, without losing a frame.
 //!
 //! Recovery rules, because any of these datagrams can be lost or the remote can restart:
 //!
-//! - The initiator retransmits msg1 with back-off until msg2 arrives or the handshake times
-//!   out.  A responder that sees the same msg1 twice resends its cached msg2.
+//! - The initiator retransmits msg1 (msg4) with back-off until msg2 (msg5) arrives or the
+//!   handshake times out.  A responder that sees the same msg1 (msg4) twice resends its
+//!   cached reply.
 //! - A msg1 that does not match the responder's half-open state replaces it: the remote
 //!   restarted mid-handshake, and its old state can never complete.
-//! - The initiator is done after writing msg3, so [`initiate`] keeps resending msg3 and an
-//!   encrypted Ping until something authenticated comes back from the responder.
+//! - The XX initiator is done after writing msg3, so [`initiate`] keeps resending msg3 and
+//!   an encrypted Ping until something authenticated comes back from the responder.
 //! - Half-open states expire after the handshake timeout.
 
 use std::{
     collections::HashMap,
-    sync::Weak,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -36,22 +51,34 @@ use crate::{
     Error, PeerAddr,
     engine::EngineInner,
     frame::{Frame, WIRE_VERSION},
-    peer::random_u64,
-    security::{Capabilities, SecureChannel, build_initiator, build_responder},
+    peer::{PeerState, random_u64},
+    security::{
+        Capabilities, Keypair, REKEY_AFTER_MESSAGES, SecureChannel, build_ik_initiator,
+        build_ik_responder, build_initiator, build_responder,
+    },
 };
 
 const STEP_INIT: u8 = 1;
 const STEP_RESPONSE: u8 = 2;
 const STEP_FINISH: u8 = 3;
+const STEP_IK_INIT: u8 = 4;
+const STEP_IK_RESPONSE: u8 = 5;
+
+/// `true` for the first message of a handshake, the one that costs the responder work.
+pub(crate) fn is_initiation(step: u8) -> bool {
+    step == STEP_INIT || step == STEP_IK_INIT
+}
 
 /// First retransmit delay; doubles up to [`RETRY_MAX`].
 const RETRY_MIN: Duration = Duration::from_millis(200);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 
-/// Largest Noise XX message (msg2: 32 e + 48 s + 16 tag + 8 payload + 16 tag), with headroom.
+/// Largest Noise message we exchange (IK msg4: 32 e + 48 s + 17 payload + 16 tag), with
+/// headroom.
 const MSG_BUF: usize = 256;
 
-/// What msg1 and msg2 carry: the sender's session index and capabilities.
+/// What every first and second message carries: the sender's session index and
+/// capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hello {
     index: u32,
@@ -75,10 +102,66 @@ impl Hello {
     }
 }
 
+/// The payload of IK msg4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Initiation {
+    hello: Hello,
+    /// Nanoseconds since the Unix epoch, strictly growing per initiator process.
+    timestamp: u64,
+    /// The responder's index of the session this one replaces; 0 when it replaces none.
+    rekeys: u32,
+}
+
+impl Initiation {
+    const LEN: usize = Hello::LEN + 12;
+
+    fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[..Hello::LEN].copy_from_slice(&self.hello.to_bytes());
+        out[Hello::LEN..Hello::LEN + 8].copy_from_slice(&self.timestamp.to_be_bytes());
+        out[Hello::LEN + 8..].copy_from_slice(&self.rekeys.to_be_bytes());
+        out
+    }
+
+    fn parse(payload: &[u8]) -> Option<Self> {
+        let hello = Hello::parse(payload)?;
+        let rest = payload.get(Hello::LEN..Self::LEN)?;
+        Some(Self {
+            hello,
+            timestamp: u64::from_be_bytes(rest.get(..8)?.try_into().ok()?),
+            rekeys: u32::from_be_bytes(rest.get(8..)?.try_into().ok()?),
+        })
+    }
+}
+
+/// A timestamp later than every one this process handed out before: IK responders reject
+/// anything not newer than what they saw, so a clock step backwards must not make our own
+/// initiations look like replays.
+fn initiation_timestamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let mut last = LAST.load(Ordering::Acquire);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => last = actual,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
     Initiator,
     Responder,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Pattern {
+    Xx,
+    Ik,
 }
 
 /// How a handshake that someone is waiting on ended.
@@ -97,23 +180,36 @@ pub(crate) enum Outcome {
 pub(crate) struct Pending {
     hs: snow::HandshakeState,
     role: Role,
+    pattern: Pattern,
     /// Session index we told the remote to put on Secure frames addressed to us.
     pub(crate) local_index: u32,
-    /// Remote's session index, learned from msg1 (responder) or msg2 (initiator).
+    /// Remote's session index, learned from its hello.
     remote_index: u32,
     /// What the remote advertised, learned with its index.
     remote_caps: Capabilities,
+    /// IK initiator: the remote's index of the session this handshake rekeys, or 0.
+    rekeys: u32,
     started: Instant,
     /// Wire bytes of the last message we sent, resent on retransmit.
     last_sent: Bytes,
     /// The remote message that produced `last_sent`; a byte-identical copy is a retransmit.
     last_received: Option<Bytes>,
-    /// Our msg1 ephemeral key, used to break the tie when both sides initiate at once.
+    /// Our first message's ephemeral key, used to break the tie when both sides initiate
+    /// at once.
     our_ephemeral: Option<[u8; 32]>,
     waiter: Option<oneshot::Sender<Outcome>>,
 }
 
 pub(crate) type PendingMap = HashMap<PeerAddr, Pending>;
+
+/// The latest IK initiation seen from one initiator key, and our answer to it.
+pub(crate) struct SeenInitiation {
+    timestamp: u64,
+    message: Bytes,
+    reply: Bytes,
+}
+
+pub(crate) type InitiationMap = HashMap<[u8; 32], SeenInitiation>;
 
 /// A finished handshake and whoever is waiting for it.
 pub(crate) type Done = (Established, Option<oneshot::Sender<Outcome>>);
@@ -121,12 +217,24 @@ pub(crate) type Done = (Established, Option<oneshot::Sender<Outcome>>);
 /// What one handshake message produced: a reply to send, and a finished session.
 pub(crate) type StepResult = (Option<Bytes>, Option<Done>);
 
+/// What a finished handshake does to the session with its peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Install {
+    /// A new session: whatever existed at the address is replaced, state and all.
+    Fresh,
+    /// New keys for a live session, named by our local index of it (responder) or by the
+    /// remote's (initiator); streams, buffers and state carry on.
+    Rekey(u32),
+}
+
 /// Material for a freshly established session, handed to the engine to install.
 pub(crate) struct Established {
-    pub channel: SecureChannel,
+    pub channel: Arc<SecureChannel>,
     pub remote_static: Option<[u8; 32]>,
     pub initiator: bool,
-    /// msg3 wire bytes; the initiator resends them until the responder answers.
+    pub pattern: Pattern,
+    pub install: Install,
+    /// XX msg3 wire bytes; the initiator resends them until the responder answers.
     pub finish_wire: Option<Bytes>,
 }
 
@@ -166,23 +274,30 @@ fn remote_static(hs: &snow::HandshakeState) -> Option<[u8; 32]> {
     hs.get_remote_static()?.try_into().ok()
 }
 
-fn pinned_key_ok(inner: &EngineInner, hs: &snow::HandshakeState) -> bool {
+fn pinned_key_ok(inner: &EngineInner, key: Option<[u8; 32]>) -> bool {
     let pinned = &inner.config.pinned_keys;
-    pinned.is_empty() || remote_static(hs).is_some_and(|key| pinned.contains(&key))
+    pinned.is_empty() || key.is_some_and(|key| pinned.iter().any(|p| keys_equal(p, &key)))
+}
+
+/// Compare two static keys in constant time.
+fn keys_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 /// A relayed handshake must authenticate the very key it is addressed by: the relay's
 /// sender claim (responder) or the target we asked for (initiator).
-fn claimed_key_ok(from: PeerAddr, hs: &snow::HandshakeState) -> bool {
+fn claimed_key_ok(from: PeerAddr, key: Option<[u8; 32]>) -> bool {
     match from {
         PeerAddr::Direct(_) => true,
-        PeerAddr::Relayed { key, .. } => remote_static(hs) == Some(key),
+        PeerAddr::Relayed { key: claimed, .. } => key.is_some_and(|k| keys_equal(&k, &claimed)),
     }
 }
 
 fn into_established(
     inner: &EngineInner,
     mut pending: Pending,
+    install: Install,
     finish_wire: Option<Bytes>,
 ) -> Result<Done, snow::Error> {
     let remote_static = remote_static(&pending.hs);
@@ -192,12 +307,15 @@ fn into_established(
         pending.local_index,
         pending.remote_index,
         cipher,
+        inner.config.key_lifetime(),
     )?;
     Ok((
         Established {
-            channel,
+            channel: Arc::new(channel),
             remote_static,
             initiator: pending.role == Role::Initiator,
+            pattern: pending.pattern,
+            install,
             finish_wire,
         },
         pending.waiter,
@@ -226,36 +344,51 @@ pub(crate) fn on_message(
     let mut pending = inner.pending.lock();
     match step {
         STEP_INIT => respond(inner, kp, &mut pending, from, payload),
-        STEP_RESPONSE => finish_as_initiator(inner, &mut pending, from, payload),
+        STEP_RESPONSE | STEP_IK_RESPONSE => {
+            finish_as_initiator(inner, &mut pending, from, step, payload)
+        }
         STEP_FINISH => finish_as_responder(inner, &mut pending, from, payload),
+        STEP_IK_INIT => respond_ik(inner, kp, &mut pending, from, payload),
         _ => (None, None),
     }
 }
 
+/// When both sides initiated at once, the larger first-message ephemeral key stays the
+/// initiator.  Returns `None` when our initiation wins (their message is ignored);
+/// otherwise our initiator state is dropped and its waiter handed over.
+fn resolve_tie(
+    pending: &mut PendingMap,
+    from: PeerAddr,
+    payload: &[u8],
+) -> Option<Option<oneshot::Sender<Outcome>>> {
+    let Some(existing) = pending.get_mut(&from).filter(|p| p.role == Role::Initiator) else {
+        return Some(None);
+    };
+    let theirs: Option<[u8; 32]> = payload.get(..32).and_then(|e| e.try_into().ok());
+    if existing.our_ephemeral > theirs {
+        return None;
+    }
+    let waiter = existing.waiter.take();
+    pending.remove(&from);
+    Some(waiter)
+}
+
 fn respond(
     inner: &EngineInner,
-    kp: &crate::security::Keypair,
+    kp: &Keypair,
     pending: &mut PendingMap,
     from: PeerAddr,
     payload: &Bytes,
 ) -> StepResult {
-    let mut waiter = None;
-    if let Some(existing) = pending.get_mut(&from) {
-        match existing.role {
-            Role::Responder if existing.last_received.as_ref() == Some(payload) => {
-                return (Some(existing.last_sent.clone()), None);
-            }
-            Role::Initiator => {
-                // Both sides initiated: the larger msg1 ephemeral key stays initiator.
-                let theirs: Option<[u8; 32]> = payload.get(..32).and_then(|e| e.try_into().ok());
-                if existing.our_ephemeral > theirs {
-                    return (None, None);
-                }
-                waiter = existing.waiter.take();
-            }
-            Role::Responder => {}
-        }
+    if let Some(existing) = pending.get(&from)
+        && existing.role == Role::Responder
+        && existing.last_received.as_ref() == Some(payload)
+    {
+        return (Some(existing.last_sent.clone()), None);
     }
+    let Some(waiter) = resolve_tie(pending, from, payload) else {
+        return (None, None);
+    };
     if !pending.contains_key(&from) && !pending_budget(inner, pending, from) {
         tracing::warn!(target: "zudp::handshake", peer = %from, "too many handshakes in progress — dropping msg1");
         return (None, None);
@@ -296,9 +429,11 @@ fn respond(
         Pending {
             hs,
             role: Role::Responder,
+            pattern: Pattern::Xx,
             local_index: ours.index,
             remote_index: theirs.index,
             remote_caps: theirs.caps,
+            rekeys: 0,
             started: Instant::now(),
             last_sent: reply.clone(),
             last_received: Some(payload.clone()),
@@ -307,6 +442,128 @@ fn respond(
         },
     );
     (Some(reply), None)
+}
+
+/// Answer an IK initiation: one message, after which our side of the session exists.
+fn respond_ik(
+    inner: &EngineInner,
+    kp: &Keypair,
+    pending: &mut PendingMap,
+    from: PeerAddr,
+    payload: &Bytes,
+) -> StepResult {
+    let mut hs = match build_ik_responder(kp) {
+        Ok(hs) => hs,
+        Err(e) => {
+            tracing::error!(target: "zudp::handshake", peer = %from, "build_ik_responder: {e}");
+            return (None, None);
+        }
+    };
+    let mut buf = [0u8; MSG_BUF];
+    let Some(theirs) = hs
+        .read_message(payload, &mut buf)
+        .ok()
+        .and_then(|n| Initiation::parse(&buf[..n]))
+    else {
+        tracing::debug!(target: "zudp::handshake", peer = %from, "invalid IK initiation");
+        return (None, None);
+    };
+    let key = remote_static(&hs);
+    if !claimed_key_ok(from, key) {
+        tracing::warn!(target: "zudp::security", peer = %from, "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
+        inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
+        return (None, None);
+    }
+    if !pinned_key_ok(inner, key) {
+        tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
+        return (None, None);
+    }
+    let Some(key) = key else {
+        return (None, None);
+    };
+    // A replay, or a retransmit because our reply was lost: never a second session.
+    if let Some(last) = inner.initiations.lock().get(&key)
+        && theirs.timestamp <= last.timestamp
+    {
+        if last.message == *payload {
+            return (Some(last.reply.clone()), None);
+        }
+        tracing::debug!(target: "zudp::handshake", peer = %from, "stale IK initiation ignored");
+        return (None, None);
+    }
+    let Some(waiter) = resolve_tie(pending, from, payload) else {
+        return (None, None);
+    };
+    let ours = Hello {
+        index: fresh_index(inner, pending),
+        caps: local_caps(inner),
+    };
+    let mut out = vec![0u8; MSG_BUF];
+    let n = match hs.write_message(&ours.to_bytes(), &mut out) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(target: "zudp::handshake", peer = %from, "write IK response: {e}");
+            return (None, None);
+        }
+    };
+    out.truncate(n);
+    let reply = wire(STEP_IK_RESPONSE, out);
+    remember_initiation(inner, key, theirs.timestamp, payload, &reply);
+    let install = if theirs.rekeys == 0 {
+        Install::Fresh
+    } else {
+        Install::Rekey(theirs.rekeys)
+    };
+    let state = Pending {
+        hs,
+        role: Role::Responder,
+        pattern: Pattern::Ik,
+        local_index: ours.index,
+        remote_index: theirs.hello.index,
+        remote_caps: theirs.hello.caps,
+        rekeys: 0,
+        started: Instant::now(),
+        last_sent: reply.clone(),
+        last_received: Some(payload.clone()),
+        our_ephemeral: None,
+        waiter,
+    };
+    match into_established(inner, state, install, None) {
+        Ok(done) => (Some(reply), Some(done)),
+        Err(e) => {
+            tracing::error!(target: "zudp::handshake", peer = %from, "IK split: {e}");
+            (None, None)
+        }
+    }
+}
+
+/// Record the newest IK initiation from `key` and our reply, keeping the table bounded.
+fn remember_initiation(
+    inner: &EngineInner,
+    key: [u8; 32],
+    timestamp: u64,
+    message: &Bytes,
+    reply: &Bytes,
+) {
+    let mut seen = inner.initiations.lock();
+    let cap = inner.config.max_peers.saturating_mul(2).max(64);
+    if seen.len() >= cap
+        && !seen.contains_key(&key)
+        && let Some(oldest) = seen
+            .iter()
+            .min_by_key(|(_, s)| s.timestamp)
+            .map(|(k, _)| *k)
+    {
+        seen.remove(&oldest);
+    }
+    seen.insert(
+        key,
+        SeenInitiation {
+            timestamp,
+            message: message.clone(),
+            reply: reply.clone(),
+        },
+    );
 }
 
 /// Room for one more half-open handshake with `from`?  Each relay gets its own budget, a
@@ -324,13 +581,23 @@ fn pending_budget(inner: &EngineInner, pending: &PendingMap, from: PeerAddr) -> 
     }
 }
 
+/// msg2 (XX) or msg5 (IK) arrived for our initiation.
 fn finish_as_initiator(
     inner: &EngineInner,
     pending: &mut PendingMap,
     from: PeerAddr,
+    step: u8,
     payload: &Bytes,
 ) -> StepResult {
-    let Some(state) = pending.get_mut(&from).filter(|p| p.role == Role::Initiator) else {
+    let expected = if step == STEP_RESPONSE {
+        Pattern::Xx
+    } else {
+        Pattern::Ik
+    };
+    let Some(state) = pending
+        .get_mut(&from)
+        .filter(|p| p.role == Role::Initiator && p.pattern == expected)
+    else {
         return (None, None);
     };
     let mut buf = [0u8; MSG_BUF];
@@ -340,14 +607,15 @@ fn finish_as_initiator(
         .ok()
         .and_then(|n| Hello::parse(&buf[..n]))
     else {
-        // A forged or corrupted msg2 leaves our state unusable; start over on retransmit.
-        tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg2");
+        // A forged or corrupted reply leaves our state unusable; start over on retransmit.
+        tracing::debug!(target: "zudp::handshake", peer = %from, step, "invalid handshake reply");
         if let Some(stale) = pending.remove(&from) {
             restart_initiator(inner, pending, from, stale);
         }
         return (None, None);
     };
-    if !pinned_key_ok(inner, &state.hs) || !claimed_key_ok(from, &state.hs) {
+    let key = remote_static(&state.hs);
+    if !pinned_key_ok(inner, key) || !claimed_key_ok(from, key) {
         tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
         if let Some(mut aborted) = pending.remove(&from)
             && let Some(waiter) = aborted.waiter.take()
@@ -358,23 +626,33 @@ fn finish_as_initiator(
     }
     state.remote_index = theirs.index;
     state.remote_caps = theirs.caps;
-    let mut out = vec![0u8; MSG_BUF];
-    let n = match state.hs.write_message(&[], &mut out) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::warn!(target: "zudp::handshake", peer = %from, "write msg3: {e}");
-            return (None, None);
+    let install = if state.rekeys == 0 {
+        Install::Fresh
+    } else {
+        Install::Rekey(state.rekeys)
+    };
+    let finish = match expected {
+        Pattern::Ik => None,
+        Pattern::Xx => {
+            let mut out = vec![0u8; MSG_BUF];
+            let n = match state.hs.write_message(&[], &mut out) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(target: "zudp::handshake", peer = %from, "write msg3: {e}");
+                    return (None, None);
+                }
+            };
+            out.truncate(n);
+            Some(wire(STEP_FINISH, out))
         }
     };
-    out.truncate(n);
-    let finish = wire(STEP_FINISH, out);
     let Some(state) = pending.remove(&from) else {
         return (None, None);
     };
-    match into_established(inner, state, Some(finish.clone())) {
-        Ok(done) => (Some(finish), Some(done)),
+    match into_established(inner, state, install, finish.clone()) {
+        Ok(done) => (finish, Some(done)),
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "into_transport_mode: {e}");
+            tracing::error!(target: "zudp::handshake", peer = %from, "split: {e}");
             (None, None)
         }
     }
@@ -390,7 +668,16 @@ fn restart_initiator(
     let Some(kp) = inner.keypair.as_ref() else {
         return;
     };
-    if let Ok(mut fresh) = new_initiator(inner, kp, pending) {
+    let fresh = match stale.pattern {
+        Pattern::Xx => new_initiator(inner, kp, pending),
+        Pattern::Ik => {
+            let Some(key) = remote_static(&stale.hs) else {
+                return;
+            };
+            new_ik_initiator(inner, kp, pending, &key, stale.rekeys)
+        }
+    };
+    if let Ok(mut fresh) = fresh {
         fresh.waiter = stale.waiter;
         fresh.started = stale.started;
         pending.insert(from, fresh);
@@ -403,7 +690,10 @@ fn finish_as_responder(
     from: PeerAddr,
     payload: &Bytes,
 ) -> StepResult {
-    let Some(state) = pending.get_mut(&from).filter(|p| p.role == Role::Responder) else {
+    let Some(state) = pending
+        .get_mut(&from)
+        .filter(|p| p.role == Role::Responder && p.pattern == Pattern::Xx)
+    else {
         return (None, None);
     };
     let mut buf = [0u8; MSG_BUF];
@@ -411,15 +701,14 @@ fn finish_as_responder(
         tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg3: {e}");
         return (None, None);
     }
-    if !claimed_key_ok(from, &state.hs) {
+    let key = remote_static(&state.hs);
+    if !claimed_key_ok(from, key) {
         tracing::warn!(target: "zudp::security", peer = %from, "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
-        inner
-            .dropped_forged
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
         pending.remove(&from);
         return (None, None);
     }
-    if !pinned_key_ok(inner, &state.hs) {
+    if !pinned_key_ok(inner, key) {
         tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
         pending.remove(&from);
         return (None, None);
@@ -427,10 +716,10 @@ fn finish_as_responder(
     let Some(state) = pending.remove(&from) else {
         return (None, None);
     };
-    match into_established(inner, state, None) {
+    match into_established(inner, state, Install::Fresh, None) {
         Ok(done) => (None, Some(done)),
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "into_transport_mode: {e}");
+            tracing::error!(target: "zudp::handshake", peer = %from, "split: {e}");
             (None, None)
         }
     }
@@ -438,7 +727,7 @@ fn finish_as_responder(
 
 fn new_initiator(
     inner: &EngineInner,
-    kp: &crate::security::Keypair,
+    kp: &Keypair,
     pending: &PendingMap,
 ) -> Result<Pending, Error> {
     let mut hs = build_initiator(kp)?;
@@ -449,19 +738,66 @@ fn new_initiator(
     let mut out = vec![0u8; MSG_BUF];
     let n = hs.write_message(&ours.to_bytes(), &mut out)?;
     out.truncate(n);
-    let our_ephemeral = out.get(..32).and_then(|e| e.try_into().ok());
-    Ok(Pending {
+    Ok(initiator_state(
+        hs,
+        Pattern::Xx,
+        ours.index,
+        0,
+        wire(STEP_INIT, out),
+    ))
+}
+
+fn new_ik_initiator(
+    inner: &EngineInner,
+    kp: &Keypair,
+    pending: &PendingMap,
+    remote: &[u8; 32],
+    rekeys: u32,
+) -> Result<Pending, Error> {
+    let mut hs = build_ik_initiator(kp, remote)?;
+    let ours = Initiation {
+        hello: Hello {
+            index: fresh_index(inner, pending),
+            caps: local_caps(inner),
+        },
+        timestamp: initiation_timestamp(),
+        rekeys,
+    };
+    let mut out = vec![0u8; MSG_BUF];
+    let n = hs.write_message(&ours.to_bytes(), &mut out)?;
+    out.truncate(n);
+    Ok(initiator_state(
+        hs,
+        Pattern::Ik,
+        ours.hello.index,
+        rekeys,
+        wire(STEP_IK_INIT, out),
+    ))
+}
+
+fn initiator_state(
+    hs: snow::HandshakeState,
+    pattern: Pattern,
+    local_index: u32,
+    rekeys: u32,
+    first: Bytes,
+) -> Pending {
+    // The first 32 bytes of either first message are the initiator's ephemeral key.
+    let our_ephemeral = first.get(..32).and_then(|e| e.try_into().ok());
+    Pending {
         hs,
         role: Role::Initiator,
-        local_index: ours.index,
+        pattern,
+        local_index,
         remote_index: 0,
         remote_caps: Capabilities::default(),
+        rekeys,
         started: Instant::now(),
-        last_sent: wire(STEP_INIT, out),
+        last_sent: first,
         last_received: None,
         our_ephemeral,
         waiter: None,
-    })
+    }
 }
 
 /// Drop half-open handshakes older than the handshake timeout.
@@ -498,21 +834,48 @@ pub(crate) fn is_pending_index(inner: &EngineInner, index: u32) -> bool {
         .any(|p| p.local_index == index)
 }
 
+/// How to open a session with a peer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Initiate {
+    /// Noise XX: learns the peer's key.
+    Xx,
+    /// Noise IK to this static key: one round trip.
+    Ik([u8; 32]),
+    /// Noise IK replacing the keys of the live session the remote indexes as `rekeys`.
+    Rekey { key: [u8; 32], rekeys: u32 },
+}
+
 /// Run a full handshake with `peer` as initiator.
 ///
-/// Returns once the session is established on both ends: something authenticated has come
-/// back from the remote.  Fails with [`Error::HandshakeTimeout`] or [`Error::KeyMismatch`].
-pub(crate) async fn initiate(engine: &Weak<EngineInner>, peer: PeerAddr) -> Result<(), Error> {
+/// Returns once the session is established on both ends: for XX, something authenticated
+/// came back from the remote; for IK, its reply did.  Fails with
+/// [`Error::HandshakeTimeout`] or [`Error::KeyMismatch`].
+pub(crate) async fn initiate(
+    engine: &Weak<EngineInner>,
+    peer: PeerAddr,
+    how: Initiate,
+) -> Result<(), Error> {
     let (deadline, rx) = {
         let inner = engine.upgrade().ok_or_else(stopped)?;
         let Some(kp) = inner.keypair.as_ref() else {
             return Ok(());
         };
+        if let Initiate::Ik(key) | Initiate::Rekey { key, .. } = how
+            && !pinned_key_ok(&inner, Some(key))
+        {
+            return Err(Error::KeyMismatch);
+        }
         let mut pending = inner.pending.lock();
-        let mut state = new_initiator(&inner, kp, &pending)?;
+        let mut state = match how {
+            Initiate::Xx => new_initiator(&inner, kp, &pending)?,
+            Initiate::Ik(key) => new_ik_initiator(&inner, kp, &pending, &key, 0)?,
+            Initiate::Rekey { key, rekeys } => {
+                new_ik_initiator(&inner, kp, &pending, &key, rekeys)?
+            }
+        };
         let (tx, rx) = oneshot::channel();
         state.waiter = Some(tx);
-        // Registered before the first send so a fast msg2 always finds the initiator state.
+        // Registered before the first send so a fast reply always finds the initiator state.
         pending.insert(peer, state);
         drop(pending);
         (Instant::now() + inner.config.handshake_timeout, rx)
@@ -528,7 +891,11 @@ pub(crate) async fn initiate(engine: &Weak<EngineInner>, peer: PeerAddr) -> Resu
     })
     .await;
     match outcome {
-        Some(Outcome::Ready { generation }) => confirm(engine, peer, deadline, generation).await,
+        Some(Outcome::Ready { generation }) => match how {
+            Initiate::Xx => confirm(engine, peer, deadline, generation).await,
+            // The reply was sealed by the responder's half of the session: it is up.
+            Initiate::Ik(_) | Initiate::Rekey { .. } => Ok(()),
+        },
         Some(Outcome::KeyMismatch) => Err(Error::KeyMismatch),
         Some(Outcome::Unreachable) => Err(Error::Unreachable {
             key: peer.key().unwrap_or_default(),
@@ -624,6 +991,42 @@ async fn confirm(
     }
 }
 
+/// Start a rekey of `peer`'s session when its key is due: the side that initiated the key
+/// rekeys after the rekey interval (or [`REKEY_AFTER_MESSAGES`] frames), the other side
+/// only once a third of the remaining lifetime is gone too, in case the initiator could
+/// not.  Rekeys run in the background over IK; the old key keeps working meanwhile.
+pub(crate) fn rekey_if_due(inner: &Arc<EngineInner>, peer: &PeerState) {
+    let (Some(key), Some(current)) = (peer.remote_static_key(), peer.sending_key()) else {
+        return;
+    };
+    let rekey_after = inner.config.rekey_after;
+    let grace = inner.config.key_lifetime().saturating_sub(rekey_after) / 3;
+    let due = if current.initiated() {
+        current.age() >= rekey_after || current.sent() >= REKEY_AFTER_MESSAGES
+    } else {
+        current.age() >= rekey_after + grace
+    };
+    let addr = peer.addr();
+    if !due
+        || inner.pending.lock().contains_key(&addr)
+        // A failed attempt is retried after a while, well before the key runs out.
+        || !peer.begin_rehandshake(inner.config.handshake_timeout.min(grace))
+    {
+        return;
+    }
+    tracing::debug!(target: "zudp::handshake", peer = %addr, age = ?current.age(), "rekeying");
+    let weak = Arc::downgrade(inner);
+    let how = Initiate::Rekey {
+        key,
+        rekeys: current.remote_index(),
+    };
+    tokio::spawn(async move {
+        if let Err(e) = initiate(&weak, addr, how).await {
+            tracing::debug!(target: "zudp::handshake", peer = %addr, "rekey failed: {e}");
+        }
+    });
+}
+
 fn stopped() -> Error {
     Error::EngineStopped {
         reason: "engine stopped during handshake".into(),
@@ -647,5 +1050,38 @@ mod tests {
             None,
             "index 0 is never used"
         );
+    }
+
+    #[test]
+    fn initiation_payload_roundtrip() {
+        let initiation = Initiation {
+            hello: Hello {
+                index: 7,
+                caps: Capabilities::default(),
+            },
+            timestamp: 1_234_567_890_123,
+            rekeys: 99,
+        };
+        assert_eq!(Initiation::parse(&initiation.to_bytes()), Some(initiation));
+        assert_eq!(Initiation::parse(&initiation.to_bytes()[..10]), None);
+    }
+
+    #[test]
+    fn initiation_timestamps_always_grow() {
+        let mut last = 0;
+        for _ in 0..1_000 {
+            let ts = initiation_timestamp();
+            assert!(ts > last);
+            last = ts;
+        }
+    }
+
+    #[test]
+    fn key_comparison() {
+        let a = [7u8; 32];
+        let mut b = a;
+        assert!(keys_equal(&a, &b));
+        b[31] ^= 1;
+        assert!(!keys_equal(&a, &b));
     }
 }

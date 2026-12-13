@@ -528,6 +528,43 @@ impl Keys {
             .into_iter()
             .flatten()
     }
+
+    /// We rekeyed and the peer holds the new key: send with it at once, keep accepting the
+    /// old one for frames in flight.  Returns the keys that are gone.
+    pub fn rotate(&mut self, new: Arc<SecureChannel>) -> Vec<Arc<SecureChannel>> {
+        let retired = [self.previous.take(), self.next.take()];
+        self.previous = self.current.replace(new);
+        retired.into_iter().flatten().collect()
+    }
+
+    /// The peer rekeyed: accept the new key, but keep sending with the current one until a
+    /// frame under the new key proves the peer has it.  Returns a staged key it replaces.
+    pub fn stage(&mut self, new: Arc<SecureChannel>) -> Option<Arc<SecureChannel>> {
+        self.next.replace(new)
+    }
+
+    /// A frame arrived under `channel`: when that is the staged key, it becomes the one we
+    /// send with.  Returns the key that is gone.
+    pub fn promote_if_next(&mut self, channel: &Arc<SecureChannel>) -> Option<Arc<SecureChannel>> {
+        if !self.next.as_ref().is_some_and(|n| Arc::ptr_eq(n, channel)) {
+            return None;
+        }
+        let retired = self.previous.take();
+        self.previous = self.current.take();
+        self.current = self.next.take();
+        retired
+    }
+
+    /// Drop the previous and staged keys once they are past their lifetime.
+    pub fn retire_expired(&mut self) -> Vec<Arc<SecureChannel>> {
+        let mut retired = Vec::new();
+        for slot in [&mut self.previous, &mut self.next] {
+            if slot.as_ref().is_some_and(|c| c.expired()) {
+                retired.extend(slot.take());
+            }
+        }
+        retired
+    }
 }
 
 /// Candidate direct addresses of one relayed peer validated at the same time.

@@ -103,6 +103,9 @@ pub(crate) struct EngineInner {
     /// Handshakes in progress, keyed by remote address.
     #[cfg(feature = "security")]
     pub pending: Mutex<crate::handshake::PendingMap>,
+    /// Newest IK initiation per initiator key, to refuse replays.
+    #[cfg(feature = "security")]
+    pub initiations: Mutex<crate::handshake::InitiationMap>,
     /// Our session index → peer and key, so Secure frames find their session from any
     /// address, and the key that opens them without touching the peer's locks.
     #[cfg(feature = "security")]
@@ -410,7 +413,12 @@ async fn run(
     let mut datagrams: Vec<(BytesMut, SocketAddr)> = Vec::new();
     let mut recv_errors: u32 = 0;
 
-    let mut ticker = time::interval(keepalive_interval / 4);
+    // Often enough for keepalives and for rekeying well inside a key's lifetime.
+    #[cfg(feature = "security")]
+    let tick = (keepalive_interval / 4).min(inner.config.rekey_after / 8);
+    #[cfg(not(feature = "security"))]
+    let tick = keepalive_interval / 4;
+    let mut ticker = time::interval(tick.max(Duration::from_millis(10)));
 
     loop {
         // Reap completed retransmit tasks without blocking.
@@ -1188,7 +1196,11 @@ fn run_background(
             continue;
         }
         #[cfg(feature = "security")]
-        crate::relay::tick(inner, &peer);
+        {
+            crate::relay::tick(inner, &peer);
+            retire_keys(inner, &peer);
+            crate::handshake::rekey_if_due(inner, &peer);
+        }
         // Ping when we have been quiet, and also when they have: a peer that only receives
         // must still hear from us, and we must still hear from it, within the timeout.
         if peer.since_sent() >= keepalive_interval || peer.since_seen() >= keepalive_interval {
@@ -1262,7 +1274,26 @@ pub(crate) async fn handle_handshake(
 ) {
     let (reply, done) = crate::handshake::on_message(inner, from, step, version, payload);
     if let Some((established, waiter)) = done {
-        let peer = install_session(inner, from, established);
+        let ik_initiator =
+            established.initiator && established.pattern == crate::handshake::Pattern::Ik;
+        let peer = match established.install {
+            crate::handshake::Install::Rekey(index) => {
+                rekey_session(inner, from, established, index)
+            }
+            crate::handshake::Install::Fresh => Err(established),
+        }
+        .unwrap_or_else(|established| install_session(inner, from, established));
+        if ik_initiator {
+            // The reply proved the responder holds the keys; a first frame under them lets
+            // it confirm the session (or start sending with a rekeyed key) at once.
+            peer.mark_confirmed();
+            if let Some(ping) = ping_for(inner, &peer) {
+                peer.mark_sent();
+                inner
+                    .send_to_peer(&peer, ping, "first ping under new keys")
+                    .await;
+            }
+        }
         if let Some(waiter) = waiter {
             let _ = waiter.send(crate::handshake::Outcome::Ready {
                 generation: peer.generation,
@@ -1271,6 +1302,77 @@ pub(crate) async fn handle_handshake(
     }
     if let Some(reply) = reply {
         inner.send_handshake(from, reply, "handshake").await;
+    }
+}
+
+/// Install new keys for the live session our `index` names (responder) or whose remote
+/// index is `index` (initiator), keeping everything else about it.  Hands `established`
+/// back when there is no such session with the same remote key: it becomes a fresh one.
+#[cfg(feature = "security")]
+fn rekey_session(
+    inner: &Arc<EngineInner>,
+    from: PeerAddr,
+    established: crate::handshake::Established,
+    index: u32,
+) -> Result<Arc<PeerState>, crate::handshake::Established> {
+    let peer = if established.initiator {
+        inner.peers.get(&from).map(|r| r.value().clone())
+    } else {
+        inner
+            .by_index
+            .get(&index)
+            .map(|r| r.value().peer.clone())
+            .filter(|p| p.addr() == from || (!from.is_relayed() && !p.addr().is_relayed()))
+    };
+    let Some(peer) = peer.filter(|p| {
+        inner.is_current(p)
+            && p.remote_static_key().is_some()
+            && p.remote_static_key() == established.remote_static
+    }) else {
+        return Err(established);
+    };
+    let channel = established.channel;
+    let retired = {
+        let mut keys = peer.keys.write();
+        if established.initiator {
+            keys.rotate(channel.clone())
+        } else {
+            keys.stage(channel.clone()).into_iter().collect()
+        }
+    };
+    for old in retired {
+        inner.by_index.remove(&old.local_index());
+    }
+    inner.by_index.insert(
+        channel.local_index(),
+        Session {
+            peer: peer.clone(),
+            channel,
+        },
+    );
+    tracing::debug!(target: "zudp::engine", peer = %peer.addr(), initiator = established.initiator, "session rekeyed");
+    Ok(peer)
+}
+
+/// A frame authenticated under `channel`: a staged rekeyed key the peer now uses becomes
+/// the one we send with.
+#[cfg(feature = "security")]
+pub(crate) fn on_authenticated(
+    inner: &EngineInner,
+    peer: &PeerState,
+    channel: &Arc<crate::security::SecureChannel>,
+) {
+    let retired = peer.keys.write().promote_if_next(channel);
+    if let Some(old) = retired {
+        inner.by_index.remove(&old.local_index());
+    }
+}
+
+/// Forget keys of `peer` that are past their lifetime.
+#[cfg(feature = "security")]
+fn retire_keys(inner: &EngineInner, peer: &PeerState) {
+    for old in peer.keys.write().retire_expired() {
+        inner.by_index.remove(&old.local_index());
     }
 }
 
@@ -1302,7 +1404,7 @@ fn install_session(
             path: crate::Path::Relayed(relay),
         });
     }
-    let channel = Arc::new(established.channel);
+    let channel = established.channel;
     peer.set_channel(
         channel.clone(),
         key,
@@ -1329,7 +1431,7 @@ fn install_session(
     } else {
         PeerEvent::Connected { addr, key }
     });
-    tracing::info!(target: "zudp::engine", peer = %addr, initiator = established.initiator, "Noise XX handshake complete");
+    tracing::info!(target: "zudp::engine", peer = %addr, initiator = established.initiator, pattern = ?established.pattern, "Noise handshake complete");
     peer
 }
 
@@ -1632,6 +1734,7 @@ async fn open_secure(
         return None;
     }
     let plain = decrypt(&channel, &peer, nonce, ciphertext)?;
+    on_authenticated(inner, &peer, &channel);
     let newest = channel.advance(nonce);
     peer.mark_seen();
     peer.mark_confirmed();
@@ -1745,7 +1848,9 @@ pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index
     tracing::info!(target: "zudp::engine", peer = %from, "remote lost our session — re-handshaking");
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
-        if let Err(e) = crate::handshake::initiate(&weak, from).await {
+        if let Err(e) =
+            crate::handshake::initiate(&weak, from, crate::handshake::Initiate::Xx).await
+        {
             tracing::warn!(target: "zudp::engine", peer = %from, "re-handshake failed: {e}");
         }
     });

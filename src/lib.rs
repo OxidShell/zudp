@@ -213,6 +213,20 @@ impl ZudpSender {
         Ok(*self.inner.connect(peer).await?.read())
     }
 
+    /// Open a session with a direct peer whose key is known; see
+    /// [`ZudpSocket::connect_with_key`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::connect_with_key`].
+    #[cfg(feature = "security")]
+    pub async fn connect_with_key(
+        &self,
+        peer: SocketAddr,
+        key: [u8; 32],
+    ) -> Result<PeerAddr, Error> {
+        Ok(*self.inner.connect_with_key(peer, key).await?.read())
+    }
+
     /// Open a relayed session; see [`ZudpSocket::connect_via`].
     ///
     /// # Errors
@@ -419,6 +433,9 @@ pub struct Config {
     pub(crate) sent_buffer_frames: usize,
     /// How long a Noise handshake may take before it is abandoned.
     pub(crate) handshake_timeout: Duration,
+    /// Age at which the side that negotiated a session key replaces it.
+    #[cfg(feature = "security")]
+    pub(crate) rekey_after: Duration,
     /// Silence after which a peer is dropped; `None` = 3 × keepalive interval.
     pub(crate) peer_timeout: Option<Duration>,
 }
@@ -426,6 +443,13 @@ pub struct Config {
 impl Config {
     pub(crate) fn effective_peer_timeout(&self) -> Duration {
         self.peer_timeout.unwrap_or(self.keepalive_interval * 3)
+    }
+
+    /// Age after which a session key is never used again (WireGuard's 180 s for its 120 s
+    /// rekey interval): rekeying has half the interval again to succeed.
+    #[cfg(feature = "security")]
+    pub(crate) fn key_lifetime(&self) -> Duration {
+        self.rekey_after + self.rekey_after / 2
     }
 }
 
@@ -457,6 +481,8 @@ impl Default for Config {
             max_pps_per_ip: 1_000.0,
             sent_buffer_frames: 1_024,
             handshake_timeout: Duration::from_secs(5),
+            #[cfg(feature = "security")]
+            rekey_after: Duration::from_secs(120),
             peer_timeout: None,
         }
     }
@@ -586,6 +612,20 @@ impl Zudp {
     #[must_use]
     pub fn punching(mut self, enabled: bool) -> Self {
         self.config.punching = enabled;
+        self
+    }
+
+    /// Replace each session's keys after this long (default: 120 s, as WireGuard).
+    ///
+    /// The side that negotiated a key starts a one round trip Noise IK handshake when the
+    /// key reaches this age (or after 2^60 frames); the session, its streams and its state
+    /// carry on and no frame is lost: the new key takes over only once both ends hold it,
+    /// and the old one keeps opening frames still in flight.  A key is never used past
+    /// 1.5 × this age, rekeyed or not.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn rekey_after(mut self, interval: Duration) -> Self {
+        self.config.rekey_after = interval;
         self
     }
 
@@ -725,6 +765,29 @@ impl Zudp {
         Ok(ZudpConn::new(socket, peer))
     }
 
+    /// Bind, then connect to the peer at `peer` whose static public key is `key`.
+    ///
+    /// Like [`connect`](Self::connect), but the handshake is Noise IK: knowing the key up
+    /// front (pinned, or handed out by a coordinator) saves half a round trip, and the
+    /// first message is already encrypted to `key` and authenticates us.  The session is
+    /// up when this returns, after one round trip.  A peer that does not hold `key` cannot
+    /// read the first message and never answers, so a wrong key ends in
+    /// [`Error::HandshakeTimeout`].
+    ///
+    /// # Errors
+    /// As [`connect`](Self::connect); [`Error::KeyMismatch`] when keys are pinned and `key`
+    /// is not one of them.
+    #[cfg(feature = "security")]
+    pub async fn connect_with_key<M>(
+        self,
+        peer: SocketAddr,
+        key: [u8; 32],
+    ) -> Result<ZudpConn<M>, Error> {
+        let socket = ZudpSocket::new(self.config).await?;
+        let peer = socket.inner.connect_with_key(peer, key).await?;
+        Ok(ZudpConn::new(socket, peer))
+    }
+
     /// Bind, connect to the relay node at `relay`, then open an end-to-end session through
     /// it with the peer whose static public key is `target`.
     ///
@@ -792,6 +855,8 @@ impl Inner {
             #[cfg(feature = "security")]
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
+            initiations: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(feature = "security")]
             by_index: DashMap::new(),
             #[cfg(feature = "security")]
             hint_limiter: parking_lot::Mutex::new(
@@ -837,7 +902,38 @@ impl Inner {
 
     /// Open a session with the direct peer at `peer`; returns its live handle.  A secure
     /// session that is already up is reused.
+    ///
+    /// With security on, the handshake is Noise XX: it learns the remote's key, so a pinned
+    /// key that does not match fails at once with [`Error::KeyMismatch`].
     async fn connect(&self, peer: SocketAddr) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+        #[cfg(feature = "security")]
+        let how = handshake::Initiate::Xx;
+        #[cfg(not(feature = "security"))]
+        let how = ();
+        self.connect_as(peer, how).await
+    }
+
+    #[cfg(feature = "security")]
+    async fn connect_with_key(
+        &self,
+        peer: SocketAddr,
+        key: [u8; 32],
+    ) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+        let handle = PeerAddr::Direct(reachable(peer));
+        if let Some(existing) = self.established(handle)
+            && existing.remote_static_key() != Some(key)
+        {
+            return Err(Error::KeyMismatch);
+        }
+        self.connect_as(peer, handshake::Initiate::Ik(key)).await
+    }
+
+    async fn connect_as(
+        &self,
+        peer: SocketAddr,
+        #[cfg(feature = "security")] how: handshake::Initiate,
+        #[cfg(not(feature = "security"))] _how: (),
+    ) -> Result<Arc<RwLock<PeerAddr>>, Error> {
         let peer = reachable(peer);
         let handle = PeerAddr::Direct(peer);
         #[cfg(feature = "security")]
@@ -849,7 +945,7 @@ impl Inner {
         let live = peer_state.addr_arc();
         #[cfg(feature = "security")]
         if self.engine.secured() {
-            handshake::initiate(&Arc::downgrade(&self.engine), handle).await?;
+            handshake::initiate(&Arc::downgrade(&self.engine), handle, how).await?;
         }
         if !self.engine.secured()
             && let Some(ping) = engine::ping_for(&self.engine, &peer_state)
@@ -888,7 +984,13 @@ impl Inner {
         }
         let handle = PeerAddr::Relayed { relay, key: target };
         if self.established(handle).is_none() {
-            handshake::initiate(&Arc::downgrade(&self.engine), handle).await?;
+            // The target's key is the handle itself: one round trip through the relay.
+            handshake::initiate(
+                &Arc::downgrade(&self.engine),
+                handle,
+                handshake::Initiate::Ik(target),
+            )
+            .await?;
         }
         self.engine
             .peers
@@ -1342,6 +1444,21 @@ impl<M> ZudpSocket<M> {
     /// [`Error::Io`] when the first datagram cannot be sent.
     pub async fn connect(&self, peer: SocketAddr) -> Result<PeerAddr, Error> {
         Ok(*self.inner.connect(peer).await?.read())
+    }
+
+    /// Open a session with the direct peer at `peer` whose static public key is `key`; see
+    /// [`Zudp::connect_with_key`].
+    ///
+    /// # Errors
+    /// As [`Zudp::connect_with_key`]; [`Error::KeyMismatch`] as well when a session with
+    /// `peer` is already up under another key.
+    #[cfg(feature = "security")]
+    pub async fn connect_with_key(
+        &self,
+        peer: SocketAddr,
+        key: [u8; 32],
+    ) -> Result<PeerAddr, Error> {
+        Ok(*self.inner.connect_with_key(peer, key).await?.read())
     }
 
     /// Open an end-to-end session with the peer whose static public key is `target`,

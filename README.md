@@ -182,7 +182,7 @@ Fragment bombs are also capped: `frag_total > 1 024` and more than 64 concurrent
 
 ## End-to-end encryption
 
-Requires `features = ["security"]`. Uses Noise XX with X25519 DH and BLAKE2s, and ChaCha20-Poly1305 — the same cryptography as WireGuard — or AES-256-GCM when both ends run it in hardware. Mutual authentication: both sides verify each other's public key.
+Requires `features = ["security"]`. Uses Noise (XX, or IK when the peer's key is known) with X25519 DH and BLAKE2s, and ChaCha20-Poly1305 — the same cryptography as WireGuard — or AES-256-GCM when both ends run it in hardware. Mutual authentication: both sides verify each other's public key.
 
 ```rust
 use zudp::{Keypair, Zudp};
@@ -207,9 +207,18 @@ let mut conn = Zudp::default()
 // Send/recv API is identical — encryption is transparent.
 conn.send(Msg::Ping).await?;
 let pkt = conn.recv().await?;
+
+// Peer key known in advance (pinned, or handed out by a coordinator): Noise IK,
+// one round trip, the first message already encrypted to that key.
+let conn = Zudp::default()
+    .security(keypair)
+    .connect_with_key::<Msg>(server_addr, server_public_key)
+    .await?;
 ```
 
-The Noise handshake and one authenticated round trip complete inside `connect()` — both ends hold the session before the first `send()`. A multi-peer socket opens sessions with `socket.connect(addr)` the same way. Lost handshake datagrams are retransmitted; `connect()` fails with `Error::HandshakeTimeout` after `handshake_timeout` (default 5 s) and with `Error::KeyMismatch` when a pinned key does not match. Once the channel is established, **all** data — including unreliable datagrams — is wrapped in `Secure`; only handshake, discovery and MTU-probe frames travel in plaintext. A socket with a keypair drops plaintext data and returns `Error::NoSession` instead of sending in the clear. This includes Ping/Pong keepalives (which carry session IDs) and Nack frames (which expose sequence timing) — encrypting them prevents replay-based migration attacks and traffic analysis. NACK retransmits re-encrypt the original plaintext with a fresh nonce; the old ciphertext is never re-sent. Every secure session keeps a 4 096-nonce anti-replay window: a replayed datagram is dropped, whatever it carries.
+Keys rotate every 2 minutes like WireGuard's (`rekey_after` to change it): a one round trip IK handshake in the background replaces only the keys — streams and state carry on, no event is emitted and no frame is lost — and no key is ever used past 1.5 × that age or 2^64 − 2^13 − 1 frames.
+
+The Noise handshake and one authenticated round trip complete inside `connect()` — both ends hold the session before the first `send()`. A multi-peer socket opens sessions with `socket.connect(addr)` the same way. Lost handshake datagrams are retransmitted; `connect()` fails with `Error::HandshakeTimeout` after `handshake_timeout` (default 5 s) and with `Error::KeyMismatch` when a pinned key does not match. Once the channel is established, **all** data — including unreliable datagrams — is wrapped in `Secure`; only handshake, discovery and MTU-probe frames travel in plaintext. A socket with a keypair drops plaintext data and returns `Error::NoSession` instead of sending in the clear. This includes Ping/Pong keepalives (which carry session IDs) and Nack frames (which expose sequence timing) — encrypting them prevents replay-based migration attacks and traffic analysis. NACK retransmits re-encrypt the original plaintext with a fresh nonce; the old ciphertext is never re-sent. Every secure session keeps an 8 192-bit anti-replay window: a replayed datagram is dropped, whatever it carries. A replayed IK initiation opens nothing: initiations carry a timestamp that must grow.
 
 `pin_remote_key` may be called several times; any pinned key is accepted. Pins apply to every handshake on the socket, direct and relayed alike — a relay client pins the relay node and the peers it reaches through it.
 
@@ -350,6 +359,7 @@ Direct connections work for client→server topologies where the server has a pu
 
 - Session indexes are 32 bits: a `Secure` frame carries 13 bytes of trailer plus the 16-byte tag, so a sealed datagram is 30 bytes larger than its payload (WireGuard: 32).
 - Handshake hellos carry a capability byte; sessions run AES-256-GCM when both ends have AES instructions and ChaCha20-Poly1305 otherwise (`Zudp::aes_gcm(false)` opts out, `peer_cipher` tells which one a session uses).
+- Noise IK (handshake steps 4 and 5) for `connect_with_key`, relayed sessions (`connect_via`) and rekeys; sessions rekey every `rekey_after` (default 120 s).
 
 Changes from 2 to 3: the plaintext, socket-wide `Relay` frame is gone; relayed sessions use `Via` (`0x06`), `ViaFrom` (`0x0E`) and `Unreachable` (`0x0F`), hole punching uses `IntroRequest` (`0x10`) and `Intro` (`0x11`), direct paths are validated with `PathChallenge` (`0x12`) / `PathResponse` (`0x13`), all only inside a `Secure` frame; Secure frames are checked against an anti-replay window; peers are addressed by `PeerAddr` (see [Addressing peers](#addressing-peers)).
 

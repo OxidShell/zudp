@@ -183,7 +183,7 @@ One message in a Noise XX key exchange. Three messages are exchanged before the 
 [noise_message bytes] [step: u8] [version: u8] [0x09]
 ```
 
-- `step`: 1 = msg1, 2 = msg2, 3 = msg3.
+- `step`: 1 = XX msg1, 2 = XX msg2, 3 = XX msg3, 4 = IK initiation, 5 = IK response.
 - `version`: the sender's `WIRE_VERSION`.
 
 Message sizes for `Noise_XX_25519_ChaChaPoly_BLAKE2s`:
@@ -196,7 +196,16 @@ Message sizes for `Noise_XX_25519_ChaChaPoly_BLAKE2s`:
 
 A hello is `[index: u32 BE][capabilities: u8]`: the session index the sender wants on Secure frames addressed to it (never 0, unique among the sender's sessions and pending handshakes) and what it offers. Capability bit 0 means "AES-256-GCM in hardware" (x86 AES-NI + PCLMULQDQ, ARMv8 AES + PMULL, and not turned off with `aes_gcm(false)`); the other bits are reserved and ignored. Tampering with msg1's plaintext hello changes the handshake hash, so msg2 fails to decrypt.
 
-After all three messages the handshake is complete. Both sides take the two transport keys of the Noise split (`initiator → responder`, `responder → initiator`) and use them with the negotiated cipher: **AES-256-GCM** when both hellos set bit 0, **ChaCha20-Poly1305** otherwise. All subsequent data frames are wrapped in `Secure` frames addressed with the other side's session index.
+With `Noise_IK_25519_ChaChaPoly_BLAKE2s` (used when the initiator knows the responder's static key):
+
+| Message | Direction | Noise size | Noise payload |
+|---|---|---|---|
+| IK initiation (step 4) | initiator → responder | 145 B | initiation (encrypted) |
+| IK response (step 5) | responder → initiator | 53 B | responder hello (encrypted) |
+
+An initiation is `[hello: 5 B][timestamp: u64 BE][rekeys: u32 BE]`. `timestamp` is nanoseconds since the Unix epoch, strictly increasing per initiator process. `rekeys` is the responder's session index of the session this handshake replaces, or 0 (see *Rekeying*).
+
+After all three XX messages, or both IK messages, the handshake is complete. Both sides take the two transport keys of the Noise split (`initiator → responder`, `responder → initiator`) and use them with the negotiated cipher: **AES-256-GCM** when both hellos set bit 0, **ChaCha20-Poly1305** otherwise. All subsequent data frames are wrapped in `Secure` frames addressed with the other side's session index.
 
 ### Secure — `0x0A` *(feature: `security`)*
 
@@ -405,6 +414,22 @@ Each `Discovery::advertise`, `scan_stream`, and `scan_once` call binds its own s
 - No pre-shared knowledge required — no certificate authorities, no PSK.
 - After the 3-message handshake both sides derive independent send/recv symmetric keys.
 
+`Noise_IK_25519_ChaChaPoly_BLAKE2s` — the WireGuard pattern — when the initiator already knows the responder's static key: `connect_with_key(addr, key)`, sessions through a relay (`connect_via` names the target by its key) and every rekey. One round trip instead of one and a half; the first message is already encrypted to the responder and authenticates the initiator. A peer that does not hold the key cannot read it and never answers, so a wrong key ends in `HandshakeTimeout` rather than `KeyMismatch`.
+
+IK's first message can be replayed (it does not depend on anything the responder sent), so the responder keeps, per initiator static key, the newest initiation timestamp with that initiation and its response (at most `2 × max_peers` keys, the oldest dropped first). A byte-identical copy of the newest initiation gets the cached response again (its response was lost); anything not newer is ignored. A replay therefore never opens or resets a session. A responder that restarted forgets the timestamps; a replayed initiation then opens a session nobody can use (the attacker lacks the initiator's ephemeral key), which times out, and the genuine initiator's next initiation (newer) replaces it.
+
+### Rekeying
+
+Session keys rotate like WireGuard's. The side that initiated a key starts an IK handshake when the key is `rekey_after` old (default 120 s) or has sealed 2^60 frames; the other side starts one when the key is `rekey_after + (lifetime − rekey_after) / 3` old, in case the initiator could not. A key is never used for sealing or opening once it is `1.5 × rekey_after` old (180 s by default), nor past 2^64 − 2^13 − 1 frames. A failed rekey is retried after `min(handshake_timeout, that third)`.
+
+A rekey replaces only the keys: streams, sequence numbers, buffers, congestion state and path stay, and no event is emitted. Nothing is lost while keys change:
+
+- The initiator sends with the new key as soon as the response arrives (the responder already holds it) and at once sends an encrypted Ping under it; it keeps opening frames under the old key.
+- The responder stages the new key and keeps sending with the old one until a frame authenticated under the new key arrives; then the new key becomes current and the old one stays as the previous key.
+- Each peer holds at most three keys — current, previous and staged — all indexed for receiving; previous and staged keys are dropped when they expire, or when the next rotation replaces them.
+
+The `rekeys` field of the IK initiation names the session being replaced; the responder only treats the handshake as a rekey when that session exists, is live and belongs to the same authenticated static key — otherwise it is a fresh session (state reset, `PeerEvent::Reset`). A rekey initiation from a new source address of a direct peer is accepted (NAT rebinding); the session moves when its frames do.
+
 ### Handshake flow
 
 ```
@@ -431,23 +456,25 @@ The initiator is always the node that called `Zudp::connect()`. The responder is
 - msg2 lost: the initiator resends msg1; a responder that sees a byte-identical msg1 resends its cached msg2.
 - msg3 lost: the initiator resends msg3 together with the confirming Ping until the responder answers.
 - A msg1 that does not match the responder's half-open state replaces it (the remote restarted mid-handshake). Half-open states expire after `handshake_timeout`.
-- If both sides initiate at once, the one whose msg1 ephemeral key is larger stays initiator.
+- If both sides initiate at once, the one whose first-message ephemeral key is larger stays initiator (XX and IK alike).
+- IK initiation lost: resent unchanged; IK response lost: the initiator resends the same initiation and the responder resends its cached response. An IK `connect_with_key()` returns as soon as the response arrives — the response proves the responder holds the session — after sending an encrypted Ping under the new keys.
 
 On a socket with a keypair, plaintext Datagram, Stream, Fragment, Nack, Ping, Pong and relay frames are dropped (counted in `EngineStats::dropped_unauthenticated`), and sending to a peer without a session fails with `Error::NoSession` instead of falling back to plaintext.
 
 ### Encrypted send path
 
-1. Encode the inner frame (Stream / Fragment) as usual.
+1. Encode the inner frame (Stream / Fragment) as usual; a Datagram is encoded straight into the buffer it is sent from, with room for the seal.
 2. Store the **plain** encoded frame in the send buffer (for NACK retransmits).
-3. Encrypt with `channel.encrypt(plain)` → `(nonce, ciphertext)`.
-4. Send `Frame::Secure { nonce, ciphertext }`.
+3. Seal it in place with the peer's current key under the next counter and append tag, counter, the remote's index and the type byte.
+4. Send it.
 
 ### Encrypted receive path
 
-1. Receive `Frame::Secure { nonce, ciphertext }`.
-2. Check anti-replay window; reject if nonce already seen or too old.
-3. Decrypt with `channel.decrypt(nonce, ciphertext)`.
-4. Decode the inner frame and dispatch normally (through the reliability layer).
+1. Receive `Frame::Secure { nonce, index, ciphertext }`.
+2. Find the key by `index` (current, previous or staged key of some peer).
+3. Open it in place; reject if the tag fails, then check the anti-replay window and reject if the nonce was already seen or is too old.
+4. A staged key that opened a frame becomes the current one.
+5. Decode the inner frame and dispatch normally (through the reliability layer).
 
 ### What is and is not encrypted
 
@@ -469,7 +496,7 @@ The send nonce is a monotonically increasing `u64` starting from 0. A key is nev
 
 ### Remote key pinning *(feature: `security`)*
 
-An endpoint may pin one or more expected X25519 static public keys (`pin_remote_key` is repeatable; any pinned key is accepted, and the pins cover direct and relayed handshakes alike). If provided, the key is checked during the Noise XX handshake immediately after the remote's static key becomes available — after `read_message(msg2)` on the initiator side, and after `read_message(msg3)` on the responder side. A mismatch aborts the handshake; no error frame is sent. The initiator learns the responder's key from msg2, so `connect()` fails immediately with `Error::KeyMismatch`. A responder that pins a key drops the handshake silently, and the initiator times out.
+An endpoint may pin one or more expected X25519 static public keys (`pin_remote_key` is repeatable; any pinned key is accepted, and the pins cover direct and relayed handshakes alike). If provided, the key is checked as soon as the remote's static key becomes available — XX: after reading msg2 on the initiator side and msg3 on the responder side; IK: before sending the initiation on the initiator side (a key outside the pins fails at once with `KeyMismatch`) and after reading it on the responder side. A mismatch aborts the handshake; no error frame is sent. The initiator learns the responder's key from msg2, so `connect()` fails immediately with `Error::KeyMismatch`. A responder that pins a key drops the handshake silently, and the initiator times out.
 
 ---
 

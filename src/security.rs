@@ -1,10 +1,15 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 use parking_lot::Mutex;
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroize;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+/// One round trip when the initiator already knows the responder's static key.
+const NOISE_IK_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
 /// A Noise X25519 keypair used to authenticate and encrypt ZUDP connections.
 #[derive(Clone)]
@@ -47,6 +52,26 @@ pub fn build_responder(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error
         .local_private_key(&kp.private)
         .build_responder()
 }
+
+pub fn build_ik_initiator(
+    kp: &Keypair,
+    remote_static: &[u8; 32],
+) -> Result<snow::HandshakeState, snow::Error> {
+    snow::Builder::new(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
+        .local_private_key(&kp.private)
+        .remote_public_key(remote_static)
+        .build_initiator()
+}
+
+pub fn build_ik_responder(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
+    snow::Builder::new(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
+        .local_private_key(&kp.private)
+        .build_responder()
+}
+
+/// Messages after which the side that initiated a key starts a new handshake (WireGuard's
+/// `REKEY_AFTER_MESSAGES`), far below the hard [`REJECT_AFTER_MESSAGES`].
+pub(crate) const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
 
 /// 64-bit sliding window for AEAD anti-replay protection.
 ///
@@ -276,8 +301,15 @@ pub struct SecureChannel {
     recv: DirectionKey,
     send_nonce: AtomicU64,
     replay: Mutex<NonceWindow>,
-    /// Highest counter authenticated so far, so only a newer frame moves the session.
+    /// One past the highest counter authenticated so far, so only a newer frame moves the
+    /// session.
     highest_seen: AtomicU64,
+    /// When the handshake that made this key finished.
+    created: Instant,
+    /// After this the key neither seals nor opens anything.
+    expires: Instant,
+    /// We initiated the handshake that made this key, so we are the side that rekeys.
+    initiated: bool,
     /// Session index we chose; the remote stamps it on Secure frames it sends us.
     local_index: u32,
     /// Session index the remote chose; stamped on every Secure frame we send it.
@@ -294,6 +326,7 @@ impl SecureChannel {
         local_index: u32,
         remote_index: u32,
         cipher: Cipher,
+        lifetime: Duration,
     ) -> Result<Self, snow::Error> {
         if !hs.is_handshake_finished() {
             return Err(snow::Error::State(
@@ -307,12 +340,16 @@ impl SecureChannel {
         } else {
             (&split.1, &split.0)
         };
+        let created = Instant::now();
         let channel = Self {
             send: DirectionKey::new(send, cipher),
             recv: DirectionKey::new(recv, cipher),
             send_nonce: AtomicU64::new(0),
             replay: Mutex::new(NonceWindow::default()),
             highest_seen: AtomicU64::new(0),
+            created,
+            expires: created + lifetime,
+            initiated: hs.is_initiator(),
             local_index,
             remote_index,
         };
@@ -336,14 +373,43 @@ impl SecureChannel {
         self.send.cipher
     }
 
+    /// How long ago the key was made.
+    #[must_use]
+    pub fn age(&self) -> Duration {
+        self.created.elapsed()
+    }
+
+    /// `true` once the key is past its lifetime and must not be used either way.
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
+
+    /// We initiated the handshake that made this key.
+    #[must_use]
+    pub fn initiated(&self) -> bool {
+        self.initiated
+    }
+
+    /// Frames sealed with this key so far.
+    #[must_use]
+    pub fn sent(&self) -> u64 {
+        self.send_nonce.load(Ordering::Relaxed)
+    }
+
     /// Record an authenticated counter; `true` when it is the newest seen so far.
     pub fn advance(&self, nonce: u64) -> bool {
-        self.highest_seen.fetch_max(nonce, Ordering::AcqRel) < nonce
+        // Authenticated counters are below `REJECT_AFTER_MESSAGES`, so this cannot wrap.
+        self.highest_seen.fetch_max(nonce + 1, Ordering::AcqRel) <= nonce
     }
 
     /// Encrypt `plaintext` in place under a fresh counter.  Returns the counter and the
-    /// tag; the caller puts both on the wire.  `None` once the key used up every counter.
+    /// tag; the caller puts both on the wire.  `None` once the key used up every counter or
+    /// outlived its lifetime.
     pub fn seal_in_place(&self, plaintext: &mut [u8]) -> Option<(u64, [u8; TAG_LEN])> {
+        if self.expired() {
+            return None;
+        }
         let nonce = self.send_nonce.fetch_add(1, Ordering::Relaxed);
         if nonce >= REJECT_AFTER_MESSAGES {
             // Keep the counter pinned past the limit so it can never wrap back to 0.
@@ -368,6 +434,9 @@ impl SecureChannel {
     /// when the nonce was already accepted or fell out of the replay window.  Only an
     /// authenticated frame advances the window, so forged frames cannot burn nonces.
     pub fn open_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
+        if self.expired() {
+            return None;
+        }
         let len = self
             .recv
             .key
@@ -381,6 +450,23 @@ impl SecureChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LONG: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn expired_key_neither_seals_nor_opens() {
+        let (mut init, mut resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
+        let short = Duration::from_millis(30);
+        let ch_i = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305, short)
+            .unwrap();
+        let ch_r = SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305, short)
+            .unwrap();
+        let (nonce, sealed) = seal(&ch_i, b"in time");
+        std::thread::sleep(short);
+        let mut buf = sealed;
+        assert_eq!(open(&ch_r, nonce, &mut buf), None);
+        assert!(ch_i.seal_in_place(&mut [0u8; 4]).is_none());
+    }
 
     #[test]
     fn replay_window_in_order() {
@@ -480,9 +566,9 @@ mod tests {
         resp.read_message(&msg3, &mut tmp3).unwrap();
 
         let ch_i =
-            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305).unwrap();
+            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305, LONG).unwrap();
         let ch_r =
-            SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305).unwrap();
+            SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305, LONG).unwrap();
 
         for (from, to) in [(&ch_i, &ch_r), (&ch_r, &ch_i)] {
             let plaintext = b"hello zudp security";
@@ -516,7 +602,7 @@ mod tests {
     fn interoperates_with_noise_transport() {
         let (mut init, resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
         let ours =
-            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305).unwrap();
+            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305, LONG).unwrap();
         let noise = resp.into_stateless_transport_mode().unwrap();
         let (nonce, sealed) = seal(&ours, b"from ring");
         let mut out = [0u8; 64];
@@ -550,9 +636,10 @@ mod tests {
         let (mut ti, _) = handshake_states(&kp_a, &Keypair::generate());
         let (_, mut tr_wrong) = handshake_states(&kp_a, &Keypair::generate());
         let ch_send =
-            SecureChannel::from_handshake(&mut ti, 1, 2, Cipher::ChaCha20Poly1305).unwrap();
+            SecureChannel::from_handshake(&mut ti, 1, 2, Cipher::ChaCha20Poly1305, LONG).unwrap();
         let ch_recv_wrong =
-            SecureChannel::from_handshake(&mut tr_wrong, 2, 1, Cipher::ChaCha20Poly1305).unwrap();
+            SecureChannel::from_handshake(&mut tr_wrong, 2, 1, Cipher::ChaCha20Poly1305, LONG)
+                .unwrap();
         let (nonce, mut sealed) = seal(&ch_send, b"secret");
         assert_eq!(open(&ch_recv_wrong, nonce, &mut sealed), None);
     }
@@ -560,22 +647,24 @@ mod tests {
     #[test]
     fn unfinished_handshake_has_no_keys() {
         let mut init = build_initiator(&Keypair::generate()).unwrap();
-        assert!(SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305).is_err());
+        assert!(
+            SecureChannel::from_handshake(&mut init, 1, 2, Cipher::ChaCha20Poly1305, LONG).is_err()
+        );
     }
 
     #[test]
     fn aes_gcm_roundtrip_and_cipher_mismatch() {
         let (mut init, mut resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
-        let ch_i = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::Aes256Gcm).unwrap();
-        let ch_r = SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::Aes256Gcm).unwrap();
+        let ch_i = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::Aes256Gcm, LONG).unwrap();
+        let ch_r = SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::Aes256Gcm, LONG).unwrap();
         let (nonce, sealed) = seal(&ch_i, b"over aes");
         let mut buf = sealed.clone();
         assert_eq!(open(&ch_r, nonce, &mut buf), Some(&b"over aes"[..]));
         // Same keys, other cipher: nothing authenticates.
         let (mut init, mut resp) = handshake_states(&Keypair::generate(), &Keypair::generate());
-        let aes = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::Aes256Gcm).unwrap();
+        let aes = SecureChannel::from_handshake(&mut init, 1, 2, Cipher::Aes256Gcm, LONG).unwrap();
         let chacha =
-            SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305).unwrap();
+            SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305, LONG).unwrap();
         let (nonce, mut sealed) = seal(&aes, b"x");
         assert_eq!(open(&chacha, nonce, &mut sealed), None);
     }
