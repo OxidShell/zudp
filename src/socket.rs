@@ -34,6 +34,85 @@ const MAX_SEGMENTED_BYTES: usize = 64_000;
 /// Socket-level send and receive buffer sizes (4 MB each).
 const SOCK_BUF_SIZE: usize = 4 * 1024 * 1024;
 
+/// Whether IP may fragment a datagram larger than the path MTU, or must drop it.
+///
+/// Set with [`Zudp::fragmentation`](crate::Zudp::fragmentation).  The default,
+/// [`Allowed`](Self::Allowed), suits a tunnel: like WireGuard, the outer datagram of an
+/// inner packet that does not fit the path is fragmented by IP and reassembled by the
+/// peer's kernel instead of vanishing.  [`DontFragment`](Self::DontFragment) makes path
+/// MTU discovery exact at the cost of losing whatever is larger than the path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fragmentation {
+    /// Datagrams leave without the IP "don't fragment" bit and are fragmented locally or
+    /// by routers when larger than the path allows (IPv6: by the sender only, as IPv6
+    /// routers never fragment).  Path MTU discovery then finds the largest size the path
+    /// delivers, fragmented or not, so it settles on its ceiling on most paths.
+    #[default]
+    Allowed,
+    /// Datagrams carry the "don't fragment" bit and are never fragmented locally: one
+    /// larger than the local interface is dropped by the sender, one larger than a link
+    /// further on by that router.  Path MTU discovery then measures the real path MTU.
+    DontFragment,
+}
+
+impl Fragmentation {
+    /// Apply this policy to a socket bound to `local`.
+    ///
+    /// Overrides what `quinn_udp::UdpSocketState::new` set (it always forbids
+    /// fragmentation, and only sets the options once, at creation), so it must run after
+    /// it.  Options a platform does not know are skipped.
+    fn apply(self, sock: &socket2::Socket, local: SocketAddr) -> std::io::Result<()> {
+        let ipv6 = local.is_ipv6();
+        let dont_fragment = self == Self::DontFragment;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // PROBE sets DF but ignores the kernel's cached path MTU, so a probe above a
+            // stale estimate still leaves; DONT clears DF and fragments locally.
+            let (v4, v6) = if dont_fragment {
+                (libc::IP_PMTUDISC_PROBE, libc::IPV6_PMTUDISC_PROBE)
+            } else {
+                (libc::IP_PMTUDISC_DONT, libc::IPV6_PMTUDISC_DONT)
+            };
+            // A dual-stack IPv6 socket also sends IPv4 datagrams, to v4-mapped peers, and
+            // Linux takes the IPv4 option on it.
+            if !ipv6 || !sock.only_v6()? {
+                unix::set_int(sock, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, v4)?;
+            }
+            if ipv6 {
+                unix::set_int(sock, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, v6)?;
+            }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+            target_os = "freebsd"
+        ))]
+        if !ipv6 {
+            unix::set_int(
+                sock,
+                libc::IPPROTO_IP,
+                libc::IP_DONTFRAG,
+                libc::c_int::from(dont_fragment),
+            )?;
+        }
+        #[cfg(all(unix, not(target_os = "redox")))]
+        if ipv6 {
+            unix::set_int(
+                sock,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_DONTFRAG,
+                libc::c_int::from(dont_fragment),
+            )?;
+        }
+        #[cfg(windows)]
+        win::set_dont_fragment(sock, !ipv6 || !sock.only_v6()?, ipv6, dont_fragment)?;
+        Ok(())
+    }
+}
+
 /// Thin wrapper around a tokio [`UdpSocket`] with OS-level buffer tuning applied at bind time.
 ///
 /// Cloning is cheap: both copies share the same underlying file descriptor via [`Arc`].
@@ -119,7 +198,12 @@ impl RawSocket {
     /// part of the traffic, so neither is set, and Windows gets `SO_EXCLUSIVEADDRUSE`.
     // Async signature kept for API consistency; no await needed at bind time.
     #[allow(clippy::unused_async)]
-    pub async fn bind(addr: SocketAddr) -> Result<Self, crate::Error> {
+    ///
+    /// `fragmentation` decides whether IP may fragment datagrams larger than the path.
+    pub async fn bind(
+        addr: SocketAddr,
+        fragmentation: Fragmentation,
+    ) -> Result<Self, crate::Error> {
         let sock = socket2::Socket::new(
             socket2::Domain::for_address(addr),
             socket2::Type::DGRAM,
@@ -135,6 +219,11 @@ impl RawSocket {
         win::disable_udp_connreset(&sock)?;
         let std_sock: std::net::UdpSocket = sock.into();
         let state = UdpSocketState::new((&std_sock).into())?;
+        let std_sock = {
+            let sock = socket2::Socket::from(std_sock);
+            fragmentation.apply(&sock, addr)?;
+            std::net::UdpSocket::from(sock)
+        };
         Ok(Self {
             inner: Arc::new(UdpSocket::from_std(std_sock)?),
             state: Arc::new(state),
@@ -310,19 +399,119 @@ pub fn is_transient_recv_error(e: &std::io::Error) -> bool {
     )
 }
 
+#[cfg(unix)]
+mod unix {
+    use std::os::fd::AsRawFd;
+
+    #[allow(clippy::cast_possible_truncation)]
+    const INT_LEN: libc::socklen_t = size_of::<libc::c_int>() as libc::socklen_t;
+
+    /// Set an integer socket option; an option the platform does not know is skipped.
+    pub(super) fn set_int(
+        sock: &socket2::Socket,
+        level: libc::c_int,
+        name: libc::c_int,
+        value: libc::c_int,
+    ) -> std::io::Result<()> {
+        // SAFETY: the descriptor is open for the whole call, `value` outlives it and
+        // `INT_LEN` is its size.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                INT_LEN,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOPROTOOPT) {
+            tracing::debug!(target: "zudp::socket", level, name, "socket option not supported — skipped");
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    /// Read an integer socket option.
+    #[cfg(test)]
+    pub(super) fn get_int(
+        sock: &impl AsRawFd,
+        level: libc::c_int,
+        name: libc::c_int,
+    ) -> std::io::Result<libc::c_int> {
+        let mut value: libc::c_int = 0;
+        let mut len = INT_LEN;
+        // SAFETY: the descriptor is open for the whole call; `value` and `len` outlive it
+        // and `len` holds the size of `value`.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                level,
+                name,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        if rc == 0 {
+            Ok(value)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win {
     use std::os::windows::io::AsRawSocket;
 
     use windows_sys::Win32::Networking::WinSock::{
-        SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAIoctl,
-        setsockopt,
+        IP_DONTFRAGMENT, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, SIO_UDP_CONNRESET,
+        SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAIoctl, setsockopt,
     };
 
     #[allow(clippy::cast_possible_truncation)]
     fn raw(sock: &socket2::Socket) -> SOCKET {
         // A Windows SOCKET is pointer-sized; `as_raw_socket` widens it to u64.
         sock.as_raw_socket() as SOCKET
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn set_int(sock: &socket2::Socket, level: i32, name: i32, value: i32) -> std::io::Result<()> {
+        // SAFETY: `value` outlives the call and the length matches its size.
+        let rc = unsafe {
+            setsockopt(
+                raw(sock),
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<i32>() as i32,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Set or clear the "don't fragment" bit for the IPv4 and IPv6 datagrams this socket
+    /// sends.
+    pub fn set_dont_fragment(
+        sock: &socket2::Socket,
+        ipv4: bool,
+        ipv6: bool,
+        on: bool,
+    ) -> std::io::Result<()> {
+        let value = i32::from(on);
+        if ipv4 {
+            set_int(sock, IPPROTO_IP, IP_DONTFRAGMENT, value)?;
+        }
+        if ipv6 {
+            set_int(sock, IPPROTO_IPV6, IPV6_DONTFRAG, value)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -371,5 +560,82 @@ pub(crate) mod win {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use std::{net::SocketAddr, time::Duration};
+
+    use super::{Fragmentation, RawSocket, RecvBuffers, unix};
+
+    async fn bound(ip: &str, fragmentation: Fragmentation) -> RawSocket {
+        let addr: SocketAddr = format!("{ip}:0").parse().unwrap();
+        RawSocket::bind(addr, fragmentation).await.unwrap()
+    }
+
+    fn option(sock: &RawSocket, level: libc::c_int, name: libc::c_int) -> libc::c_int {
+        unix::get_int(&*sock.inner, level, name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fragmentation_is_allowed_by_default() {
+        assert_eq!(Fragmentation::default(), Fragmentation::Allowed);
+        let v4 = bound("127.0.0.1", Fragmentation::default()).await;
+        assert_eq!(
+            option(&v4, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER),
+            libc::IP_PMTUDISC_DONT
+        );
+        let v6 = bound("[::1]", Fragmentation::default()).await;
+        assert_eq!(
+            option(&v6, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+            libc::IPV6_PMTUDISC_DONT
+        );
+        assert_eq!(option(&v6, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG), 0);
+    }
+
+    #[tokio::test]
+    async fn dont_fragment_sets_df_and_ignores_the_cached_path_mtu() {
+        let v4 = bound("127.0.0.1", Fragmentation::DontFragment).await;
+        assert_eq!(
+            option(&v4, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER),
+            libc::IP_PMTUDISC_PROBE
+        );
+        let v6 = bound("[::1]", Fragmentation::DontFragment).await;
+        assert_eq!(
+            option(&v6, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+            libc::IPV6_PMTUDISC_PROBE
+        );
+        assert_eq!(option(&v6, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG), 1);
+    }
+
+    /// Whether a datagram of `len` bytes crosses loopback with this policy.
+    async fn crosses(len: usize, fragmentation: Fragmentation) -> bool {
+        let tx = bound("127.0.0.1", fragmentation).await;
+        let rx = bound("127.0.0.1", Fragmentation::default()).await;
+        tx.send_to(&vec![0x5a; len], rx.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut bufs = RecvBuffers::default();
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            rx.recv_batch(&mut bufs, &mut out),
+        )
+        .await
+        .is_ok_and(|received| received.is_ok() && out.first().is_some_and(|(d, _)| d.len() == len))
+    }
+
+    /// Needs a loopback MTU below 4 000 bytes, so it runs in its own network namespace:
+    /// `unshare -rn sh -c 'ip link set lo mtu 1280 up && cargo test -- --ignored'`.
+    #[tokio::test]
+    #[ignore = "needs the loopback MTU lowered in a network namespace"]
+    async fn datagrams_above_the_path_mtu_cross_unless_dont_fragment() {
+        assert!(
+            !crosses(4_000, Fragmentation::DontFragment).await,
+            "4 000 bytes crossed with DF set: lower the loopback MTU first"
+        );
+        assert!(crosses(4_000, Fragmentation::Allowed).await);
+        assert!(crosses(1_200, Fragmentation::DontFragment).await);
     }
 }

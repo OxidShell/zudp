@@ -514,7 +514,11 @@ async fn run(
 /// On success, replaces `inner.socket` so future `send_to` calls use the new interface.
 async fn rebind_socket(inner: &Arc<EngineInner>) -> Result<RawSocket, crate::Error> {
     let old_local = inner.get_socket().local_addr()?;
-    let mut new_sock = RawSocket::bind(SocketAddr::new(old_local.ip(), 0)).await?;
+    let mut new_sock = RawSocket::bind(
+        SocketAddr::new(old_local.ip(), 0),
+        inner.config.fragmentation,
+    )
+    .await?;
     new_sock.adopt_blocklist(&inner.get_socket());
     let new_addr = new_sock.local_addr()?;
     *inner.socket.write() = new_sock.clone();

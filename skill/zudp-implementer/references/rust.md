@@ -129,6 +129,7 @@ Zudp::default()
     .bind_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)) // default: 0.0.0.0
     .reliable(true)                          // enable NACK retransmission (default: true)
     .mtu(1400)                               // fragmentation threshold in bytes (default: 1400)
+    .fragmentation(Fragmentation::Allowed)   // IP may fragment oversized datagrams (default)
     .keepalive_interval(Duration::from_secs(5))  // idle ping interval (default: 5 s)
     .security(Keypair::generate())           // enable Noise encryption (feature = "security")
     .rekey_after(Duration::from_secs(120))   // key rotation interval (default: 120 s)
@@ -215,6 +216,11 @@ Zudp::default().mtu(8000)  // fewer fragments — better throughput on reliable 
 ```
 
 Maximum message size: `mtu * 65535` bytes.
+
+IP fragmentation is a separate, socket-level choice.  By default
+(`Fragmentation::Allowed`) a datagram larger than the path is fragmented by IP and
+reassembled by the receiving kernel, as WireGuard does; `Fragmentation::DontFragment` sets
+the DF bit so such datagrams are dropped instead and path MTU discovery is exact.
 
 ---
 

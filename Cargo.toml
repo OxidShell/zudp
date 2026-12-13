@@ -52,6 +52,10 @@ quinn-udp = { version = "0.6.3", default-features = false, features = ["tracing"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
+[target.'cfg(unix)'.dependencies]
+# Path MTU discovery and don't-fragment socket options, which socket2 does not expose.
+libc = "0.2"
+
 [dev-dependencies]
 # No codec is on by default: tests, examples, benches and doc tests use
 # wincode. A path-only dev-dependency is dropped on publish.

@@ -662,7 +662,7 @@ When a Ping arrives from an **unknown source address** `new_addr`:
 
 ## Path MTU Discovery (PLPMTUD)
 
-ZUDP probes the actual path MTU between two peers using a binary-search algorithm driven by `MtuProbe` / `MtuAck` frames.  The goal is to send frames as large as the path allows without IP fragmentation, which would cause the entire datagram to be lost if any fragment is dropped.
+ZUDP probes the actual path MTU between two peers using a binary-search algorithm driven by `MtuProbe` / `MtuAck` frames.  The goal is to send frames as large as the path allows without IP fragmentation, which would cause the entire datagram to be lost if any fragment is dropped. Discovery is exact only with `Fragmentation::DontFragment` (see below).
 
 ### When probing runs
 
@@ -683,7 +683,16 @@ Each probe is a `MtuProbe` frame padded so the total datagram equals the size un
 
 ### Don't fragment
 
-Data sockets send with the IP "don't fragment" bit set and never fragment locally (Linux `IP_PMTUDISC_PROBE` / `IPV6_DONTFRAG`, `IP_DONTFRAG` on BSD and Apple, `IP_DONTFRAGMENT` on Windows). A probe therefore only gets acked when the path really carries that size, and a datagram larger than the local interface allows is dropped by the sender (as the network would drop it) instead of being fragmented. ZUDP fragments at its own layer above the effective MTU.
+Whether IP may fragment a datagram larger than the path is a socket option, `Zudp::fragmentation`, applied at bind time:
+
+| `Fragmentation` | IP behaviour | Path MTU discovery |
+|---|---|---|
+| `Allowed` (default) | No DF bit. A datagram larger than the path is fragmented, by the sender or (IPv4) a router, and reassembled by the receiving kernel, as WireGuard and Tailscale do for their outer packets. | Finds the largest size the path delivers, fragmented or not: the ceiling (`max_mtu`) on most paths. |
+| `DontFragment` | DF set, no local fragmentation. A datagram larger than the local interface is dropped by the sender, one larger than a later link by that router. | Measures the real path MTU: a probe is only acked when the path carries that size unfragmented. |
+
+Socket options: Linux and Android `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` (`IP_PMTUDISC_DONT` when allowed, `IP_PMTUDISC_PROBE` for don't fragment, which also ignores the kernel's cached path MTU so probes above a stale estimate still leave), `IP_DONTFRAG` on macOS, iOS and FreeBSD, `IPV6_DONTFRAG` on every Unix for IPv6, `IP_DONTFRAGMENT` / `IPV6_DONTFRAG` on Windows. They are set after the batched-I/O layer (quinn-udp) initialises the socket, which always sets don't fragment. Other platforms keep their default for IPv4.
+
+Either way ZUDP fragments reliable messages at its own layer above the effective MTU; fragmentation by IP only concerns datagrams the application sends larger than the path, such as a tunnel whose inner MTU is above what the path carries. Losing one IP fragment loses the whole datagram.
 
 ### Effective MTU
 

@@ -1816,6 +1816,7 @@ dependencies = [
  "criterion",
  "dashmap",
  "if-addrs",
+ "libc",
  "parking_lot",
  "postcard",
  "quinn-udp",

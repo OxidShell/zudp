@@ -37,6 +37,8 @@ Zudp::default()
     .bind_ip(ip)                             // default: 0.0.0.0
     .reliable(true)                          // NACK retransmission on/off
     .mtu(1400)                               // fragmentation threshold in bytes
+    .fragmentation(Fragmentation::Allowed)   // IP may fragment oversized datagrams (default);
+                                             // DontFragment sets DF for exact path MTU discovery
     .keepalive_interval(Duration::from_secs(5))
     .security(Keypair::generate())           // enable Noise encryption (XX, or IK for known keys)
     .pin_remote_key(*server_keypair.public_key()) // only accept pinned keys (repeatable)

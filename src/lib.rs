@@ -84,6 +84,7 @@ pub use relay::node::RelayTap;
 pub use relay::node::{RelayLimits, RelayPolicy};
 #[cfg(feature = "security")]
 pub use security::{Cipher, Keypair, ReplayWindow};
+pub use socket::Fragmentation;
 
 /// Raw byte passthrough codec: zudp treats the payload as opaque bytes.
 ///
@@ -403,6 +404,8 @@ pub struct Config {
     pub(crate) mtu: usize,
     /// Ceiling for path MTU discovery (see [`Zudp::max_mtu`]).
     pub(crate) max_mtu: usize,
+    /// Whether IP may fragment datagrams larger than the path (see [`Zudp::fragmentation`]).
+    pub(crate) fragmentation: Fragmentation,
     /// Noise X25519 keypair; when set, all data frames are encrypted end-to-end.
     #[cfg(feature = "security")]
     pub(crate) security: Option<security::Keypair>,
@@ -472,6 +475,7 @@ impl Default for Config {
             sent_prune_age: Duration::from_secs(10),
             mtu: 1400,
             max_mtu: mtu::DEFAULT_MTU_CEILING,
+            fragmentation: Fragmentation::Allowed,
             #[cfg(feature = "security")]
             security: None,
             #[cfg(feature = "security")]
@@ -564,14 +568,36 @@ impl Zudp {
     /// for why that's the default and not something bigger).
     ///
     /// Raise this only on a network you know carries jumbo frames end to
-    /// end — every hop, not just the two machines talking. Probes carry the
-    /// DF bit, but a middlebox that clears it can still make discovery settle
-    /// on an MTU that then drops packets under real traffic; this knob doesn't
-    /// change that risk, it just lets you accept it deliberately instead of
-    /// discovery opting you into it silently.
+    /// end — every hop, not just the two machines talking. With the default
+    /// [`Fragmentation::Allowed`] a probe that IP fragments still arrives, so
+    /// discovery settles on this ceiling on most paths. With
+    /// [`Fragmentation::DontFragment`] probes carry the DF bit, but a
+    /// middlebox that clears it can still make discovery settle on an MTU that
+    /// then drops packets under real traffic; this knob doesn't change that
+    /// risk, it just lets you accept it deliberately instead of discovery
+    /// opting you into it silently.
     #[must_use]
     pub fn max_mtu(mut self, bytes: usize) -> Self {
         self.config.max_mtu = bytes;
+        self
+    }
+
+    /// Whether IP may fragment datagrams larger than the path MTU (default:
+    /// [`Fragmentation::Allowed`]).
+    ///
+    /// Allowed, a datagram too large for some link is split by IP and reassembled by the
+    /// peer's kernel, as WireGuard and Tailscale do for their outer packets: a tunnel
+    /// keeps working, at the cost of fragments, when its inner MTU is set above what the
+    /// path carries.  [`Fragmentation::DontFragment`] sets the DF bit on every datagram:
+    /// anything larger than the path is lost instead, and in exchange path MTU discovery
+    /// ([`ZudpConn::effective_mtu`]) measures the real path MTU.
+    ///
+    /// Applied to the socket at bind time on Linux and Android, macOS and iOS, FreeBSD and
+    /// Windows (IPv4 and IPv6), and on other Unix systems for IPv6.  Where a platform has
+    /// no such option the OS default applies.
+    #[must_use]
+    pub fn fragmentation(mut self, fragmentation: Fragmentation) -> Self {
+        self.config.fragmentation = fragmentation;
         self
     }
 
@@ -866,7 +892,7 @@ struct Inner {
 impl Inner {
     async fn new(config: Config) -> Result<(Arc<Self>, mpsc::Receiver<Inbound>), Error> {
         let addr = SocketAddr::new(config.bind_ip, config.port);
-        let socket = RawSocket::bind(addr).await?;
+        let socket = RawSocket::bind(addr, config.fragmentation).await?;
         let config = Arc::new(config);
         let engine = Arc::new(EngineInner {
             socket: RwLock::new(socket),
