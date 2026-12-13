@@ -19,8 +19,14 @@ OUT_ROOT=${OUT_ROOT:-$HERE/results/$(date +%Y%m%d-%H%M%S)}
 cargo build --release --manifest-path "$HERE/Cargo.toml" ${ZTUN_FEATURES:+--features "$ZTUN_FEATURES"}
 
 TOOLS="iperf3 iproute2 iputils util-linux procps coreutils boringtun wireguard-tools wireguard-go"
+have_tools() {
+  for t in iperf3 ip tc ping nsenter unshare pkill wg boringtun-cli wireguard-go; do
+    command -v "$t" >/dev/null || return 1
+  done
+}
 run() {
-  if command -v nix >/dev/null; then
+  # Inside `nix develop` (or with the tools installed) everything is on PATH already.
+  if command -v nix >/dev/null && ! have_tools; then
     nix shell $(printf 'nixpkgs#%s ' $TOOLS) -c "$@"
   else
     "$@"

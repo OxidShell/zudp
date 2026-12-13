@@ -29,6 +29,12 @@ conn.send(Msg::Ping).await?;
 let pkt = conn.recv().await?;     // pkt.msg, pkt.from (== peer), pkt.stream
 ```
 
+## Development
+
+`nix develop` opens a shell with the Rust toolchain (nixpkgs stable: rustc, cargo, clippy,
+rustfmt, rust-analyzer), the tunnel benchmark tools (`bench/tunnel`) and profilers (`perf`,
+`samply`, `cargo flamegraph`, `inferno`, `pidstat`, `strace`). Linux only.
+
 ## Builder options
 
 ```rust

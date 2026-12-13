@@ -14,7 +14,9 @@ REPS=1 DUR=3 MODES="raw zudp-secure" SKIP_WG=1 ./run.sh
 NETEM="delay 10ms loss 0.5%" ./run.sh            # WAN-like path on both veth ends
 ```
 
-`run.sh` pulls the tools from nixpkgs when `nix` is available; otherwise put
+`nix develop` at the repository root gives a shell with every tool, the Rust
+toolchain and the profilers (`perf`, `samply`, `flamegraph`, `pidstat`, `strace`).
+Outside it, `run.sh` pulls the tools from nixpkgs when `nix` is available; otherwise put
 `iperf3 ip tc ping nsenter unshare pkill wg boringtun-cli wireguard-go` on PATH.
 
 | Mode | Transport |
