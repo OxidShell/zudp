@@ -65,6 +65,7 @@ async fn unanswered_mtu_probes_keep_the_configured_mtu() {
     let silent = UdpSocket::bind((common::LO, 0)).await.unwrap();
     let conn = lo()
         .port(0)
+        .fragmentation(zudp::Fragmentation::DontFragment)
         .connect::<Vec<u8>>(silent.local_addr().unwrap())
         .await
         .unwrap();

@@ -38,7 +38,8 @@ Zudp::default()
     .reliable(true)                          // NACK retransmission on/off
     .mtu(1400)                               // fragmentation threshold in bytes
     .fragmentation(Fragmentation::Allowed)   // IP may fragment oversized datagrams (default);
-                                             // DontFragment sets DF for exact path MTU discovery
+                                             // and mtu is fixed; DontFragment sets DF and turns on
+                                             // path MTU discovery
     .keepalive_interval(Duration::from_secs(5))
     .security(Keypair::generate())           // enable Noise encryption (XX, or IK for known keys)
     .decrypt_threads(NonZeroUsize::new(4).unwrap()) // decrypt large receive batches on 4 threads

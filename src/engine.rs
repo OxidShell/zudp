@@ -1124,7 +1124,14 @@ fn migrate_peer(
 ///
 /// Spawned on first contact and on every migration so the server always knows the usable path
 /// MTU — not just the client side (which probes inside `connect()`).
+///
+/// Only with [`Fragmentation::DontFragment`](crate::Fragmentation): when IP may fragment,
+/// every probe up to the ceiling arrives in pieces and discovery would measure nothing, so
+/// the configured `mtu` is used as is, like WireGuard's fixed interface MTU.
 pub(crate) fn spawn_mtu_probe(inner: &Arc<EngineInner>, peer_addr: SocketAddr) {
+    if inner.config.fragmentation == crate::Fragmentation::Allowed {
+        return;
+    }
     let weak = Arc::downgrade(inner);
     let initial_mtu = inner.config.mtu;
     let max_mtu = inner.config.max_mtu;

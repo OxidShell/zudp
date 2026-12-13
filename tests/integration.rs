@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::{net::IpAddr, net::Ipv4Addr, time::Duration};
 
 use tokio::time::timeout;
-use zudp::Zudp;
+use zudp::{Fragmentation, Zudp};
+
+mod common;
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -95,7 +97,12 @@ async fn mtu_discovery_defaults_to_a_safe_non_jumbo_ceiling() {
     // The default ceiling has to hold even here.
     let mut server: zudp::ZudpSocket<Vec<u8>> = lo().port(0).listen().await.unwrap();
     let server_addr = server.local_addr().unwrap();
-    let client = lo().port(0).connect::<Vec<u8>>(server_addr).await.unwrap();
+    let client = lo()
+        .port(0)
+        .fragmentation(Fragmentation::DontFragment)
+        .connect::<Vec<u8>>(server_addr)
+        .await
+        .unwrap();
     client.send(b"hi".to_vec()).await.unwrap();
     recv!(server);
 
@@ -106,6 +113,30 @@ async fn mtu_discovery_defaults_to_a_safe_non_jumbo_ceiling() {
     );
 }
 
+/// With fragmentation allowed nothing is probed: the configured MTU is the MTU.
+#[tokio::test]
+async fn fragmentation_allowed_runs_no_mtu_discovery() {
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut server: zudp::ZudpSocket<Vec<u8>> = lo().port(0).listen().await.unwrap();
+    let proxy = {
+        let probes = probes.clone();
+        // An MtuProbe is the only frame padded far past a Ping.
+        common::Proxy::new(server.local_addr().unwrap(), move |_, wire| {
+            if wire.len() > 600 {
+                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        })
+        .await
+    };
+    let client = lo().port(0).connect::<Vec<u8>>(proxy.addr).await.unwrap();
+    client.send(b"hi".to_vec()).await.unwrap();
+    recv!(server);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(client.effective_mtu(), None);
+    assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn max_mtu_lets_discovery_go_past_the_default_ceiling() {
     let mut server: zudp::ZudpSocket<Vec<u8>> = lo().port(0).max_mtu(9000).listen().await.unwrap();
@@ -113,6 +144,7 @@ async fn max_mtu_lets_discovery_go_past_the_default_ceiling() {
     let client = lo()
         .port(0)
         .max_mtu(9000)
+        .fragmentation(Fragmentation::DontFragment)
         .connect::<Vec<u8>>(server_addr)
         .await
         .unwrap();

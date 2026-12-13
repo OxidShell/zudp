@@ -220,8 +220,9 @@ Maximum message size: `mtu * 65535` bytes.
 
 IP fragmentation is a separate, socket-level choice.  By default
 (`Fragmentation::Allowed`) a datagram larger than the path is fragmented by IP and
-reassembled by the receiving kernel, as WireGuard does; `Fragmentation::DontFragment` sets
-the DF bit so such datagrams are dropped instead and path MTU discovery is exact.
+reassembled by the receiving kernel, as WireGuard does, and `mtu` is a fixed MTU (no path
+MTU discovery); `Fragmentation::DontFragment` sets the DF bit so such datagrams are
+dropped instead, and turns on path MTU discovery.
 
 ---
 

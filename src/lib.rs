@@ -593,15 +593,17 @@ impl Zudp {
     /// non-jumbo Ethernet — see the comment on `mtu::DEFAULT_MTU_CEILING`
     /// for why that's the default and not something bigger).
     ///
+    /// Discovery only runs with [`Fragmentation::DontFragment`]; with the
+    /// default [`Fragmentation::Allowed`] a probe that IP fragments still
+    /// arrives, so it could not measure anything, and the configured
+    /// [`mtu`](Self::mtu) is used as is.
+    ///
     /// Raise this only on a network you know carries jumbo frames end to
-    /// end — every hop, not just the two machines talking. With the default
-    /// [`Fragmentation::Allowed`] a probe that IP fragments still arrives, so
-    /// discovery settles on this ceiling on most paths. With
-    /// [`Fragmentation::DontFragment`] probes carry the DF bit, but a
-    /// middlebox that clears it can still make discovery settle on an MTU that
-    /// then drops packets under real traffic; this knob doesn't change that
-    /// risk, it just lets you accept it deliberately instead of discovery
-    /// opting you into it silently.
+    /// end — every hop, not just the two machines talking. Probes carry the
+    /// DF bit, but a middlebox that clears it can still make discovery settle
+    /// on an MTU that then drops packets under real traffic; this knob doesn't
+    /// change that risk, it just lets you accept it deliberately instead of
+    /// discovery opting you into it silently.
     #[must_use]
     pub fn max_mtu(mut self, bytes: usize) -> Self {
         self.config.max_mtu = bytes;
@@ -614,8 +616,11 @@ impl Zudp {
     /// Allowed, a datagram too large for some link is split by IP and reassembled by the
     /// peer's kernel, as WireGuard and Tailscale do for their outer packets: a tunnel
     /// keeps working, at the cost of fragments, when its inner MTU is set above what the
-    /// path carries.  [`Fragmentation::DontFragment`] sets the DF bit on every datagram:
-    /// anything larger than the path is lost instead, and in exchange path MTU discovery
+    /// path carries.  There is no path MTU discovery then (probes would arrive in pieces
+    /// and measure nothing): reliable messages are split at the configured
+    /// [`mtu`](Self::mtu), as WireGuard uses its fixed interface MTU.
+    /// [`Fragmentation::DontFragment`] sets the DF bit on every datagram: anything larger
+    /// than the path is lost instead, and in exchange path MTU discovery
     /// ([`ZudpConn::effective_mtu`]) measures the real path MTU.
     ///
     /// Applied to the socket at bind time on Linux and Android, macOS and iOS, FreeBSD and
@@ -1908,7 +1913,9 @@ impl<M> ZudpConn<M> {
     }
 
     /// Path MTU discovered by PLPMTUD.  `None` until the background probe completes
-    /// (typically 1–2 s after `connect()`); use `Zudp::mtu(N)` to set a fixed override.
+    /// (typically 1–2 s after `connect()`), and always with the default
+    /// [`Fragmentation::Allowed`], which runs no discovery: the configured `Zudp::mtu` is
+    /// used then.
     #[must_use]
     pub fn effective_mtu(&self) -> Option<usize> {
         self.socket

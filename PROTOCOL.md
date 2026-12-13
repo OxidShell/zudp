@@ -662,9 +662,11 @@ When a Ping arrives from an **unknown source address** `new_addr`:
 
 ## Path MTU Discovery (PLPMTUD)
 
-ZUDP probes the actual path MTU between two peers using a binary-search algorithm driven by `MtuProbe` / `MtuAck` frames.  The goal is to send frames as large as the path allows without IP fragmentation, which would cause the entire datagram to be lost if any fragment is dropped. Discovery is exact only with `Fragmentation::DontFragment` (see below).
+ZUDP probes the actual path MTU between two peers using a binary-search algorithm driven by `MtuProbe` / `MtuAck` frames.  The goal is to send frames as large as the path allows without IP fragmentation, which would cause the entire datagram to be lost if any fragment is dropped. Discovery runs only with `Fragmentation::DontFragment` (see below); with the default `Fragmentation::Allowed` probes would arrive in IP fragments and measure nothing, so the configured `mtu` is used as a fixed MTU, as WireGuard uses its configured interface MTU.
 
 ### When probing runs
+
+Only on sockets built with `Fragmentation::DontFragment`, and then:
 
 - On **first contact**: `spawn_mtu_probe()` is called when a new peer is registered (both on the server side when it first receives a Ping, and on the client side inside `connect()`).
 - On **address migration**: when a peer migrates to a new address, the effective MTU is reset to zero and probing restarts for the new path.
@@ -687,7 +689,7 @@ Whether IP may fragment a datagram larger than the path is a socket option, `Zud
 
 | `Fragmentation` | IP behaviour | Path MTU discovery |
 |---|---|---|
-| `Allowed` (default) | No DF bit. A datagram larger than the path is fragmented, by the sender or (IPv4) a router, and reassembled by the receiving kernel, as WireGuard and Tailscale do for their outer packets. | Finds the largest size the path delivers, fragmented or not: the ceiling (`max_mtu`) on most paths. |
+| `Allowed` (default) | No DF bit. A datagram larger than the path is fragmented, by the sender or (IPv4) a router, and reassembled by the receiving kernel, as WireGuard and Tailscale do for their outer packets. | Off: probes would arrive in fragments and measure nothing. Reliable messages are split at the configured `mtu`, a fixed MTU like WireGuard's interface MTU. |
 | `DontFragment` | DF set, no local fragmentation. A datagram larger than the local interface is dropped by the sender, one larger than a later link by that router. | Measures the real path MTU: a probe is only acked when the path carries that size unfragmented. |
 
 Socket options: Linux and Android `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` (`IP_PMTUDISC_DONT` when allowed, `IP_PMTUDISC_PROBE` for don't fragment, which also ignores the kernel's cached path MTU so probes above a stale estimate still leave), `IP_DONTFRAG` on macOS, iOS and FreeBSD, `IPV6_DONTFRAG` on every Unix for IPv6, `IP_DONTFRAGMENT` / `IPV6_DONTFRAG` on Windows. They are set after the batched-I/O layer (quinn-udp) initialises the socket, which always sets don't fragment. Other platforms keep their default for IPv4.
