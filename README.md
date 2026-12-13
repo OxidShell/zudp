@@ -84,8 +84,10 @@ let pkt = conn.recv().await?;                            // pkt.stream tells whi
 
 For a data plane (a VPN, a game's state stream) send unreliable datagrams of `RawBytes` and
 move each direction in its own task. `RawBytes` is copied once on send, into the buffer the
-frame is sealed in, and handed over on receive without a copy; `recv_many` takes every ready
-message in one wake-up.
+frame is sealed in, and handed over on receive without a copy. `send_unreliable_many` seals a
+whole batch back to back and hands runs of equal-sized datagrams to the kernel in one system
+call each (UDP GSO on Linux); the receive side reads with `recvmmsg` and UDP GRO, and
+`recv_many` takes every ready message in one wake-up.
 
 ```rust
 use zudp::{RawBytes, Zudp};
@@ -94,8 +96,10 @@ let mut conn = Zudp::default().security(keypair).connect::<RawBytes>(server).awa
 let peer = conn.peer();
 let sender = conn.sender();                      // clonable, Send + Sync
 tokio::spawn(async move {
-    while let Some(packet) = device_reads.recv().await {
-        sender.send_unreliable(RawBytes(packet), peer).await?;
+    let mut packets = Vec::with_capacity(64);
+    loop {
+        device_read_many(&mut packets).await?;              // Vec<Bytes>, at least one
+        sender.send_unreliable_many(packets.drain(..).map(RawBytes), peer).await?;
     }
     anyhow::Ok(())
 });

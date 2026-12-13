@@ -293,6 +293,16 @@ impl EngineInner {
         self.outbound_to(peer.addr(), wire)
     }
 
+    /// The address `peer`'s datagrams go to when that is straight to it (a direct peer, or a
+    /// relayed peer on a punched path); `None` while they go through a relay.
+    pub fn direct_destination(&self, peer: &PeerState) -> Option<SocketAddr> {
+        #[cfg(feature = "security")]
+        if let Some(direct) = peer.direct_path() {
+            return Some(direct);
+        }
+        peer.addr().direct()
+    }
+
     /// Like [`outbound`](Self::outbound) for a peer that may have no state yet (handshakes).
     pub fn outbound_to(&self, to: PeerAddr, wire: Bytes) -> Option<(Bytes, SocketAddr)> {
         match to {
@@ -1014,6 +1024,33 @@ fn seal_with(
     plain.extend_from_slice(&tag);
     crate::frame::put_secure_trailer(&mut plain, nonce, channel.remote_index());
     Some(plain.freeze())
+}
+
+/// Seal, in place, the plaintext frame that fills `buf` from `start` to its end: the
+/// ciphertext replaces it and the tag and `Secure` trailer are appended.  Without a
+/// keypair the frame stays as it is.  `false` when it must not leave (a secured socket
+/// without a session, or a key out of nonces).
+pub(crate) fn seal_tail(
+    inner: &EngineInner,
+    peer: &PeerState,
+    buf: &mut BytesMut,
+    start: usize,
+) -> bool {
+    #[cfg(feature = "security")]
+    if let Some(channel) = peer.channel.read().as_ref() {
+        let Some(plain) = buf.get_mut(start..) else {
+            return false;
+        };
+        let Some((nonce, tag)) = channel.seal_in_place(plain) else {
+            tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "session used up its nonces — frame dropped");
+            return false;
+        };
+        buf.extend_from_slice(&tag);
+        crate::frame::put_secure_trailer(buf, nonce, channel.remote_index());
+        return true;
+    }
+    let _ = (peer, buf, start);
+    !inner.secured()
 }
 
 /// Recover from tail loss on a reliable stream.

@@ -596,3 +596,67 @@ async fn full_duplex_split_tasks_over_a_secure_session() {
     assert!(got >= N as usize / 2, "client got {got}");
     assert!(drain_server.await.unwrap() >= N as usize / 2);
 }
+
+/// A batch arrives whole and in order: runs of equal sizes (segmented sends), sizes that
+/// change mid-batch, and a message above the MTU that is fragmented on its own.
+async fn batch_roundtrip(secure: bool) {
+    use zudp::RawBytes;
+
+    let server = lo().port(0).mtu(1200);
+    let client = lo().port(0).mtu(1200);
+    #[cfg(feature = "security")]
+    let (server, client) = if secure {
+        (
+            server.security(zudp::Keypair::generate()),
+            client.security(zudp::Keypair::generate()),
+        )
+    } else {
+        (server, client)
+    };
+    #[cfg(not(feature = "security"))]
+    let _ = secure;
+    let mut server: zudp::ZudpSocket<RawBytes> = server.listen().await.unwrap();
+    let conn = client
+        .connect::<RawBytes>(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let sizes: Vec<usize> = (0..100)
+        .map(|i| match i {
+            0..40 => 1000,
+            40 => 300,
+            41..60 => 1000,
+            60 => 5000,
+            61..80 => 64,
+            _ => 1 + i,
+        })
+        .collect();
+    let msgs: Vec<RawBytes> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| RawBytes(bytes::Bytes::from(vec![i as u8; len])))
+        .collect();
+    conn.send_unreliable_many(msgs.clone()).await.unwrap();
+    let mut got = Vec::new();
+    while got.len() < msgs.len() {
+        let pkt = recv!(server);
+        got.push(pkt.msg);
+    }
+    // The fragmented message travels reliably and may overtake or trail its neighbours.
+    let big = got.iter().position(|m| m.0.len() == 5000).unwrap();
+    let big_msg = got.remove(big);
+    assert_eq!(big_msg, msgs[60]);
+    let mut expected = msgs;
+    expected.remove(60);
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn send_unreliable_many_plain() {
+    batch_roundtrip(false).await;
+}
+
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn send_unreliable_many_secure() {
+    batch_roundtrip(true).await;
+}

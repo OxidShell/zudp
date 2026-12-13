@@ -177,6 +177,19 @@ impl ZudpSender {
             .await
     }
 
+    /// Send `msgs` to `peer` as unreliable datagrams in one batch; see
+    /// [`ZudpSocket::send_unreliable_many`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send_unreliable_many`].
+    pub async fn send_unreliable_many<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        peer: impl Into<PeerAddr>,
+    ) -> Result<(), Error> {
+        self.inner.send_datagrams(msgs, peer.into()).await
+    }
+
     /// Send `msg` to `peer` on `stream_id`.
     ///
     /// # Errors
@@ -990,6 +1003,49 @@ impl Inner {
         Ok(())
     }
 
+    /// Send `msgs` to `dest` as unreliable datagrams, sealed back to back into one buffer
+    /// and handed to the kernel in runs of equal-sized datagrams, one system call per run
+    /// where UDP GSO is available.
+    async fn send_datagrams<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        dest: PeerAddr,
+    ) -> Result<(), Error> {
+        let peer = self.send_peer(dest)?;
+        let Some(to) = self.engine.direct_destination(&peer) else {
+            // Through a relay every datagram is wrapped again: no batching.
+            for msg in msgs {
+                self.send_msg(&msg, dest, false, DEFAULT_STREAM).await?;
+            }
+            return Ok(());
+        };
+        let mtu = self.payload_mtu(&peer);
+        let mut batch = DatagramBatch::default();
+        for msg in msgs {
+            let start = batch.buf.len();
+            batch
+                .buf
+                .reserve(msg.encoded_len_hint() + frame::DATAGRAM_OVERHEAD);
+            msg.encode_into(&mut batch.buf)?;
+            if batch.buf.len() - start > mtu {
+                // Fragmented on its own, after what is already queued, in order.
+                let payload = batch.buf.split_off(start).freeze();
+                batch.flush(&self.engine, to).await?;
+                self.send_fragmented(payload, peer.clone(), DEFAULT_STREAM, mtu)
+                    .await?;
+                continue;
+            }
+            batch.buf.put_u8(frame::TYPE_DATAGRAM);
+            if !engine::seal_tail(&self.engine, &peer, &mut batch.buf, start) {
+                return Err(Error::NoSession { peer: dest });
+            }
+            batch.lens.push(batch.buf.len() - start);
+        }
+        batch.flush(&self.engine, to).await?;
+        peer.mark_sent();
+        Ok(())
+    }
+
     async fn send_fragmented(
         &self,
         payload: Bytes,
@@ -1024,6 +1080,44 @@ impl Inner {
             peer.record_sent(stream_id, seq, plain_frame, self.config.sent_buffer_frames);
         }
         engine::arm_tail_probe(&self.engine, &peer, stream_id);
+        Ok(())
+    }
+}
+
+/// Sealed datagrams queued back to back for one destination.
+#[derive(Default)]
+struct DatagramBatch {
+    buf: BytesMut,
+    /// Length of each datagram in `buf`, in order.
+    lens: Vec<usize>,
+}
+
+impl DatagramBatch {
+    /// Send everything queued: each run of equal-sized datagrams (the last one of a run
+    /// may be shorter) is one segmented send.
+    async fn flush(&mut self, engine: &EngineInner, to: SocketAddr) -> Result<(), Error> {
+        let socket = engine.get_socket();
+        let mut offset = 0;
+        let mut i = 0;
+        while i < self.lens.len() {
+            let size = self.lens[i];
+            let mut run = 1;
+            while i + run < self.lens.len() && self.lens[i + run] == size {
+                run += 1;
+            }
+            // A shorter datagram may close the run.
+            if i + run < self.lens.len() && self.lens[i + run] < size {
+                run += 1;
+            }
+            let bytes: usize = self.lens[i..i + run].iter().sum();
+            socket
+                .send_segments(&self.buf[offset..offset + bytes], size, to)
+                .await?;
+            offset += bytes;
+            i += run;
+        }
+        self.buf.clear();
+        self.lens.clear();
         Ok(())
     }
 }
@@ -1407,6 +1501,28 @@ impl<M> ZudpSocket<M> {
             .await
     }
 
+    /// Send `msgs` to `peer` as unreliable datagrams in one batch.
+    ///
+    /// Each message becomes the same datagram [`send_unreliable`](Self::send_unreliable)
+    /// would send, but they are sealed back to back into one buffer and handed to the
+    /// kernel together: runs of equal-sized datagrams (what a bulk TCP flow inside a tunnel
+    /// produces) go out in one system call each where UDP GSO is available.  A message
+    /// above the MTU is fragmented on its own, in order.
+    ///
+    /// # Errors
+    /// As [`send_unreliable`](Self::send_unreliable); datagrams before a failure may have
+    /// been sent.
+    pub async fn send_unreliable_many(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        peer: impl Into<PeerAddr>,
+    ) -> Result<(), Error>
+    where
+        M: Encode,
+    {
+        self.inner.send_datagrams(msgs, peer.into()).await
+    }
+
     /// Receive the next message from any peer on any stream.
     ///
     /// # Errors
@@ -1603,6 +1719,18 @@ impl<M> ZudpConn<M> {
         M: Encode,
     {
         self.socket.send_unreliable(msg, self.peer()).await
+    }
+
+    /// Send `msgs` to the bound peer as unreliable datagrams in one batch; see
+    /// [`ZudpSocket::send_unreliable_many`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send_unreliable_many`].
+    pub async fn send_unreliable_many(&self, msgs: impl IntoIterator<Item = M>) -> Result<(), Error>
+    where
+        M: Encode,
+    {
+        self.socket.send_unreliable_many(msgs, self.peer()).await
     }
 
     /// Receive every ready message from the bound peer, at least one, up to `limit`,
