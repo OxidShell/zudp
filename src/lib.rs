@@ -43,6 +43,8 @@ mod cc;
 mod codec;
 #[cfg(feature = "security")]
 mod cookie;
+#[cfg(feature = "security")]
+mod crypto;
 #[cfg(feature = "discovery")]
 mod discovery;
 mod engine;

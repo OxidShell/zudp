@@ -3,8 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::crypto::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use parking_lot::Mutex;
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroize;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -682,6 +682,103 @@ mod tests {
             SecureChannel::from_handshake(&mut resp, 2, 1, Cipher::ChaCha20Poly1305, LONG).unwrap();
         let (nonce, mut sealed) = seal(&aes, b"x");
         assert_eq!(open(&chacha, nonce, &mut sealed), None);
+    }
+
+    /// `plaintext` sealed by `DirectionKey` under a fixed key and `counter`: ciphertext
+    /// then tag, as on the wire.
+    fn sealed_by_backend(cipher: Cipher, counter: u64, plaintext: &[u8]) -> Vec<u8> {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let direction = DirectionKey::new(&key, cipher);
+        let mut buf = plaintext.to_vec();
+        let tag = direction
+            .key
+            .seal_in_place_separate_tag(direction.nonce(counter), Aad::empty(), &mut buf)
+            .unwrap();
+        buf.extend_from_slice(tag.as_ref());
+        buf
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Known answers for both ciphers and the nonce layout, so every backend puts the same
+    /// bytes on the wire.
+    #[test]
+    fn sealing_matches_known_answers() {
+        let plaintext = b"zudp known answer";
+        assert_eq!(
+            hex(&sealed_by_backend(
+                Cipher::ChaCha20Poly1305,
+                0x0102_0304_0506_0708,
+                plaintext
+            )),
+            "8a3cc9948b52847713c50aad1d0b16dd92ae0bf3fbabceaacbac5f330fe9b80b7d"
+        );
+        assert_eq!(
+            hex(&sealed_by_backend(
+                Cipher::Aes256Gcm,
+                0x0102_0304_0506_0708,
+                plaintext
+            )),
+            "7e24017efd8a67f174f1dd8e70144e9508866ae2ebcf56d2e4220db181caa70856"
+        );
+    }
+
+    /// With both backends compiled, they seal every size alike and open each other's
+    /// frames.
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn ring_and_aws_lc_produce_identical_frames() {
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7));
+        for (ring_alg, aws_alg) in [
+            (
+                &ring::aead::CHACHA20_POLY1305,
+                &aws_lc_rs::aead::CHACHA20_POLY1305,
+            ),
+            (&ring::aead::AES_256_GCM, &aws_lc_rs::aead::AES_256_GCM),
+        ] {
+            let ring_key =
+                ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(ring_alg, &key).unwrap());
+            let aws_key = aws_lc_rs::aead::LessSafeKey::new(
+                aws_lc_rs::aead::UnboundKey::new(aws_alg, &key).unwrap(),
+            );
+            for (counter, len) in (0u64..).zip([0, 1, 15, 16, 17, 63, 64, 1_000, 1_380, 9_000]) {
+                let mut nonce = [0u8; 12];
+                nonce[4..].copy_from_slice(&counter.to_le_bytes());
+                let plaintext: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+
+                let mut by_ring = plaintext.clone();
+                let tag = ring_key
+                    .seal_in_place_separate_tag(
+                        ring::aead::Nonce::assume_unique_for_key(nonce),
+                        ring::aead::Aad::empty(),
+                        &mut by_ring,
+                    )
+                    .unwrap();
+                by_ring.extend_from_slice(tag.as_ref());
+
+                let mut by_aws = plaintext.clone();
+                let tag = aws_key
+                    .seal_in_place_separate_tag(
+                        aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                        aws_lc_rs::aead::Aad::empty(),
+                        &mut by_aws,
+                    )
+                    .unwrap();
+                by_aws.extend_from_slice(tag.as_ref());
+                assert_eq!(by_ring, by_aws, "length {len}");
+
+                let opened = aws_key
+                    .open_in_place(
+                        aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                        aws_lc_rs::aead::Aad::empty(),
+                        &mut by_ring,
+                    )
+                    .unwrap();
+                assert_eq!(opened, &plaintext[..]);
+            }
+        }
     }
 
     #[test]

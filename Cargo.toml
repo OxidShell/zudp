@@ -27,6 +27,10 @@ security = ["dep:snow", "dep:ring", "dep:zeroize", "dep:rayon"]
 relay = ["security"]
 # Hidden hooks for the `datapath` benchmark; not a stable API.
 bench-internals = ["security"]
+# AWS-LC instead of ring for the transport AEAD, cookies and randomness.  Additive: ring
+# stays compiled for `security`, and with both present AWS-LC is the one used.  Building
+# AWS-LC needs a C compiler (and CMake on some targets).
+aws-lc-rs = ["security", "dep:aws-lc-rs"]
 
 [dependencies]
 tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "macros", "time", "io-util"] }
@@ -50,6 +54,8 @@ if-addrs = { version = "0.15", optional = true }
 quinn-udp = { version = "0.6.3", default-features = false, features = ["tracing"] }
 # Opens the Secure frames of a large receive batch on several cores.
 rayon = { version = "1.12", optional = true }
+# Optional AEAD backend, API-compatible with ring (see the `aws-lc-rs` feature).
+aws-lc-rs = { version = "1.20", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ring::{hmac, rand::SystemRandom};
+use crate::crypto::{hmac, rand::SystemRandom};
 
 /// Bytes of a cookie and of a cookie MAC.
 pub(crate) const COOKIE_LEN: usize = 16;
