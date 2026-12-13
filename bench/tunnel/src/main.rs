@@ -157,6 +157,10 @@ async fn run_zudp(mut queues: Vec<Tun>, role: Role, mode: ZudpMode) -> Result<()
     let mut builder = Zudp::default().mtu(ZUDP_MTU);
     if mode.secure {
         builder = builder.security(Keypair::generate());
+        // ZTUN_AES=0 keeps sessions on ChaCha20-Poly1305 even where AES-GCM is fast.
+        if std::env::var("ZTUN_AES").is_ok_and(|v| v == "0") {
+            builder = builder.aes_gcm(false);
+        }
         let threads = std::env::var("ZTUN_DECRYPT_THREADS").ok().and_then(|t| t.parse().ok());
         if let Some(threads) = threads {
             builder = builder.decrypt_threads(threads);

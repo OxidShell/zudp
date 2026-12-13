@@ -9,6 +9,7 @@
 #   ZTUN_QUEUES=1 ./run.sh           # single-queue TUN for the ztun modes
 #   ZTUN_FEATURES=aws-lc-rs ./run.sh # zudp on AWS-LC instead of ring
 #   ZTUN_DECRYPT_THREADS=1 ./run.sh  # decrypt every receive batch inline
+#   ZTUN_AES=0 ./run.sh              # ChaCha20-Poly1305 instead of AES-256-GCM
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPS=${REPS:-3}
