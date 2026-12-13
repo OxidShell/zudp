@@ -42,9 +42,12 @@ const TAIL_PROBE_DEFAULT: Duration = Duration::from_millis(100);
 
 /// Capacity of the bounded inbound channel between the engine task and the socket handle.
 ///
-/// At 1 400 B/frame and 8 192 slots this is ~11 MB peak backpressure before the engine
-/// starts dropping frames.  The engine uses `try_send` so the recv loop is never stalled.
-const INBOUND_CAP: usize = 8_192;
+/// At 1 400 B/frame 1 024 slots hold ~1.4 MB, about 1 ms at 10 Gbit/s: enough to absorb a
+/// burst, small enough that an application falling behind sees datagrams dropped (and a
+/// tunnelled TCP slows down) instead of a queue that adds latency to everything.  Reliable
+/// streams wait for room instead of dropping.  The engine uses `try_send` so the receive
+/// loop is never stalled.
+const INBOUND_CAP: usize = 1_024;
 
 /// Consecutive hard receive errors before an ephemeral-port socket is replaced.
 const REBIND_AFTER_ERRORS: u32 = 10;

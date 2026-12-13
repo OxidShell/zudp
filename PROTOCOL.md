@@ -350,7 +350,7 @@ missing tail frame is delivered, and a hole before it is NACKed.
 | `MAX_CONCURRENT_ASSEMBLIES` | 64 — max concurrent incomplete fragment assemblies per (peer, stream) |
 | `MAX_SENT_FRAMES_PER_STREAM` | 1 024 — per-stream send buffer cap; oldest frame evicted when full |
 | `MAX_RETRANSMIT_TASKS` | 32 — max concurrent NACK retransmit tasks; overflow batches are dropped |
-| `INBOUND_CAP` | 8 192 — bounded inbound channel slots; reliable frames wait in the reorder buffer when full, unreliable datagrams are dropped |
+| `INBOUND_CAP` | 1 024 — bounded inbound channel slots (about 1 ms at 10 Gbit/s); reliable frames wait in the reorder buffer when full, unreliable datagrams are dropped |
 | Default MTU | 1 400 B |
 | Default `sent_prune_age` | 10 s |
 | Default `keepalive_interval` | 5 s |
