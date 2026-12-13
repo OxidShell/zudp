@@ -26,13 +26,9 @@ fn handshake_step(wire: &[u8]) -> Option<u8> {
 async fn lossy(server: std::net::SocketAddr, dir: Dir, step: u8, n: usize) -> Proxy {
     let dropped = Arc::new(AtomicUsize::new(0));
     Proxy::new(server, move |d, wire| {
-        if d == dir
+        !(d == dir
             && handshake_step(wire) == Some(step)
-            && dropped.fetch_add(1, Ordering::Relaxed) < n
-        {
-            return false;
-        }
-        true
+            && dropped.fetch_add(1, Ordering::Relaxed) < n)
     })
     .await
 }

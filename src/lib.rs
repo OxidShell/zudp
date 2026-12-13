@@ -6,26 +6,24 @@
 //! ## Quick start
 //!
 //! ```rust,no_run
-//! use zudp::wincode::{SchemaRead, SchemaWrite};
-//! use zudp::Zudp;
-//!
-//! #[derive(SchemaWrite, SchemaRead)]
-//! #[wincode(crate = "zudp::wincode")]
-//! enum Msg { Ping, Pong, Data(Vec<u8>) }
+//! use zudp::{RawBytes, Zudp};
 //!
 //! #[tokio::main]
 //! async fn main() -> anyhow::Result<()> {
-//!     // Multi-peer socket — type on the terminal call
-//!     let mut socket = Zudp::default().port(5000).listen::<Msg>().await?;
+//!     // Multi-peer socket — message type on the terminal call
+//!     let mut socket = Zudp::default().port(5000).listen::<RawBytes>().await?;
 //!     let pkt = socket.recv().await?;   // pkt.msg, pkt.from, pkt.stream
 //!
 //!     // Single-peer connection
-//!     let mut conn = Zudp::default().port(0).connect::<Msg>("1.2.3.4:5000".parse()?).await?;
-//!     conn.send(Msg::Ping).await?;
+//!     let mut conn = Zudp::default().port(0).connect::<RawBytes>("1.2.3.4:5000".parse()?).await?;
+//!     conn.send(RawBytes(bytes::Bytes::from_static(b"ping"))).await?;
 //!     let pkt = conn.recv().await?;     // pkt.msg, pkt.from (== peer), pkt.stream
 //!     Ok(())
 //! }
 //! ```
+//!
+//! [`RawBytes`] moves opaque bytes without copying them; enable a codec feature (`wincode`,
+//! `bitcode`, `rkyv`, `serde`) to send typed messages instead.
 //!
 //! ## Peers, direct and relayed
 //!
@@ -244,11 +242,9 @@ pub struct EngineStats {
 /// Returned by [`ZudpSocket::recv`] and [`ZudpConn::recv`].
 ///
 /// ```rust,no_run
-/// # use zudp::{Zudp, Packet};
-/// # use zudp::wincode::{SchemaRead, SchemaWrite};
-/// # #[derive(zudp::wincode::SchemaWrite, zudp::wincode::SchemaRead)] #[wincode(crate = "zudp::wincode")] enum Msg { Hi }
+/// # use zudp::{Zudp, Packet, RawBytes};
 /// # async fn f() -> Result<(), zudp::Error> {
-/// # let mut socket = Zudp::default().port(0).listen::<Msg>().await?;
+/// # let mut socket = Zudp::default().port(0).listen::<RawBytes>().await?;
 /// // field access
 /// let pkt = socket.recv().await?;
 /// println!("from {} on stream {}", pkt.from, pkt.stream);
