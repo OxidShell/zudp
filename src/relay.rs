@@ -194,7 +194,7 @@ async fn open_via_from(
             index,
             nonce,
             ciphertext,
-        }) => open_relayed_secure(engine, handle, index, nonce, &ciphertext).await,
+        }) => open_relayed_secure(engine, handle, index, nonce, ciphertext).await,
         Ok(Frame::SessionUnknown { index }) => {
             engine::on_session_unknown(engine, handle, index);
             None
@@ -218,7 +218,7 @@ async fn open_relayed_secure(
     handle: PeerAddr,
     index: u64,
     nonce: u64,
-    ciphertext: &Bytes,
+    ciphertext: Bytes,
 ) -> Option<(Arc<PeerState>, Frame)> {
     let Some(peer) = engine.by_index.get(&index).map(|r| r.value().clone()) else {
         if !crate::handshake::is_pending_index(engine, index) {
@@ -235,7 +235,7 @@ async fn open_relayed_secure(
     peer.advance_nonce(nonce);
     peer.mark_seen();
     peer.mark_confirmed();
-    engine::inner_frame(peer, &plain)
+    engine::inner_frame(peer, plain)
 }
 
 /// The relay could not deliver to `handle`: fail its pending handshake, or end a session

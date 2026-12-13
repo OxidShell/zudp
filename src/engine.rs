@@ -566,7 +566,7 @@ async fn handle_incoming(
                 ciphertext,
             } => {
                 let Some((peer, inner_frame)) =
-                    open_secure(inner, from, index, nonce, &ciphertext, recv_states).await
+                    open_secure(inner, from, index, nonce, ciphertext, recv_states).await
                 else {
                     return;
                 };
@@ -987,27 +987,37 @@ fn secure_frame(inner: &EngineInner, peer: &PeerState, frame: Frame) -> Option<B
 /// `None`: nothing but handshake traffic may leave a secured socket in plaintext.
 pub(crate) fn seal(inner: &EngineInner, peer: &PeerState, plain: &Bytes) -> Option<Bytes> {
     #[cfg(feature = "security")]
-    {
-        let guard = peer.channel.read();
-        if let Some(channel) = guard.as_ref() {
-            return match channel.encrypt(plain) {
-                Ok((nonce, ct)) => Some(
-                    Frame::Secure {
-                        index: channel.remote_index(),
-                        nonce,
-                        ciphertext: Bytes::from(ct),
-                    }
-                    .encode(),
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "encrypt failed: {e}");
-                    None
-                }
-            };
-        }
+    if peer.has_channel() {
+        let mut buf = BytesMut::with_capacity(plain.len() + crate::frame::SEAL_OVERHEAD);
+        buf.extend_from_slice(plain);
+        return seal_owned(inner, peer, buf);
     }
     let _ = peer;
     (!inner.secured()).then(|| plain.clone())
+}
+
+/// [`seal`] for a plaintext frame the caller owns: encrypted in place, so a buffer with
+/// [`crate::frame::SEAL_OVERHEAD`] bytes of spare capacity is never copied.
+pub(crate) fn seal_owned(
+    inner: &EngineInner,
+    peer: &PeerState,
+    mut plain: BytesMut,
+) -> Option<Bytes> {
+    #[cfg(feature = "security")]
+    {
+        let guard = peer.channel.read();
+        if let Some(channel) = guard.as_ref() {
+            let Some((nonce, tag)) = channel.seal_in_place(&mut plain) else {
+                tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "session used up its nonces — frame dropped");
+                return None;
+            };
+            plain.extend_from_slice(&tag);
+            crate::frame::put_secure_trailer(&mut plain, nonce, channel.remote_index());
+            return Some(plain.freeze());
+        }
+    }
+    let _ = peer;
+    (!inner.secured()).then(|| plain.freeze())
 }
 
 /// Recover from tail loss on a reliable stream.
@@ -1511,7 +1521,7 @@ async fn open_secure(
     from: SocketAddr,
     index: u64,
     nonce: u64,
-    ciphertext: &Bytes,
+    ciphertext: Bytes,
     recv_states: &mut RecvStates,
 ) -> Option<(Arc<PeerState>, Frame)> {
     let Some(peer) = inner.by_index.get(&index).map(|r| r.value().clone()) else {
@@ -1530,34 +1540,40 @@ async fn open_secure(
     peer.mark_seen();
     peer.mark_confirmed();
     if relayed {
-        let (peer, frame) = inner_frame(peer, &plain)?;
+        let (peer, frame) = inner_frame(peer, plain)?;
         return crate::relay::on_direct(inner, peer, from, newest, frame).await;
     }
     if peer.addr() != from && newest {
         migrate_peer(inner, &peer, PeerAddr::Direct(from), recv_states);
     }
-    inner_frame(peer, &plain)
+    inner_frame(peer, plain)
 }
 
-/// Decrypt a Secure frame in `peer`'s session; `None` when it does not authenticate or
-/// is a replay.
+/// Decrypt a Secure frame in `peer`'s session, in place; `None` when it does not
+/// authenticate or is a replay.
 #[cfg(feature = "security")]
-pub(crate) fn decrypt(peer: &PeerState, nonce: u64, ciphertext: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decrypt(peer: &PeerState, nonce: u64, sealed: Bytes) -> Option<BytesMut> {
+    // The receive path hands over the only reference, so this does not copy.
+    let mut buf = sealed
+        .try_into_mut()
+        .unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
     let guard = peer.channel.read();
-    match guard.as_ref()?.decrypt(nonce, ciphertext) {
-        Ok(plain) => Some(plain),
-        Err(e) => {
-            tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "decrypt failed: {e}");
-            None
-        }
-    }
+    let Some(len) = guard.as_ref()?.open_in_place(nonce, &mut buf) else {
+        tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "secure frame did not authenticate or was replayed");
+        return None;
+    };
+    buf.truncate(len);
+    Some(buf)
 }
 
 /// Decode the plaintext of a Secure frame.  Session-layer frames never travel encrypted,
 /// so one found inside is dropped.
 #[cfg(feature = "security")]
-pub(crate) fn inner_frame(peer: Arc<PeerState>, plain: &[u8]) -> Option<(Arc<PeerState>, Frame)> {
-    match Frame::decode(BytesMut::from(plain)) {
+pub(crate) fn inner_frame(
+    peer: Arc<PeerState>,
+    plain: BytesMut,
+) -> Option<(Arc<PeerState>, Frame)> {
+    match Frame::decode(plain) {
         Ok(Frame::Handshake { .. } | Frame::Secure { .. } | Frame::SessionUnknown { .. }) => None,
         Ok(frame) => Some((peer, frame)),
         Err(e) => {

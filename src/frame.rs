@@ -95,6 +95,23 @@ const ADDR_V6: u8 = 0x01;
 #[cfg(feature = "security")]
 pub(crate) const VIA_OVERHEAD: usize = 33 + 17 + 16;
 
+/// Bytes a sealed frame carries on top of its plaintext inner frame: the AEAD tag and the
+/// `Secure` trailer (nonce, index, type).
+#[cfg(feature = "security")]
+pub(crate) const SEAL_OVERHEAD: usize = 16 + SECURE_TRAILER;
+
+/// `[nonce: u64][index: u64][type]` after a `Secure` frame's ciphertext.
+#[cfg(feature = "security")]
+const SECURE_TRAILER: usize = 17;
+
+/// Append the `Secure` trailer to `buf`, which holds the ciphertext and its tag.
+#[cfg(feature = "security")]
+pub(crate) fn put_secure_trailer(buf: &mut BytesMut, nonce: u64, index: u64) {
+    buf.put_u64(nonce);
+    buf.put_u64(index);
+    buf.put_u8(TYPE_SECURE);
+}
+
 /// Largest inner frame a relayed peer ever produces, and the default `max_inner` of a relay
 /// node, so default relays never drop a well-formed relayed frame.
 #[cfg(feature = "security")]
@@ -301,11 +318,9 @@ impl Frame {
                 nonce,
                 ciphertext,
             } => {
-                let mut buf = BytesMut::with_capacity(ciphertext.len() + 17);
+                let mut buf = BytesMut::with_capacity(ciphertext.len() + SECURE_TRAILER);
                 buf.extend_from_slice(&ciphertext);
-                buf.put_u64(nonce);
-                buf.put_u64(index);
-                buf.put_u8(TYPE_SECURE);
+                put_secure_trailer(&mut buf, nonce, index);
                 buf.freeze()
             }
             #[cfg(feature = "security")]

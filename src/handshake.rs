@@ -134,12 +134,13 @@ fn claimed_key_ok(from: PeerAddr, hs: &snow::HandshakeState) -> bool {
     }
 }
 
-fn into_established(pending: Pending, finish_wire: Option<Bytes>) -> Result<Done, snow::Error> {
+fn into_established(mut pending: Pending, finish_wire: Option<Bytes>) -> Result<Done, snow::Error> {
     let remote_static = remote_static(&pending.hs);
-    let transport = pending.hs.into_stateless_transport_mode()?;
+    let channel =
+        SecureChannel::from_handshake(&mut pending.hs, pending.local_index, pending.remote_index)?;
     Ok((
         Established {
-            channel: SecureChannel::new(transport, pending.local_index, pending.remote_index),
+            channel,
             remote_static,
             initiator: pending.role == Role::Initiator,
             finish_wire,

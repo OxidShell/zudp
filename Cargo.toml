@@ -23,7 +23,7 @@ rkyv = ["dep:rkyv"]
 bitcode = ["dep:bitcode"]
 serde = ["dep:serde", "dep:postcard"]
 discovery = ["dep:if-addrs"]
-security = ["dep:snow"]
+security = ["dep:snow", "dep:ring", "dep:zeroize"]
 # Lets a socket act as a public relay node for clients behind NAT.
 relay = ["security"]
 
@@ -35,7 +35,11 @@ rkyv = { version = "0.8", features = ["bytecheck"], optional = true }
 bitcode = { version = "0.6", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 postcard = { version = "1", features = ["alloc"], optional = true }
-snow = { version = "0.9", features = ["default-resolver"], optional = true }
+# Handshakes only; the raw split hands the transport keys to `ring`.
+snow = { version = "0.9", features = ["default-resolver", "risky-raw-split"], optional = true }
+# Transport AEAD: assembly ChaCha20-Poly1305, several times faster than snow's portable one.
+ring = { version = "0.17", optional = true }
+zeroize = { version = "1", optional = true }
 tracing = "0.1"
 socket2 = { version = "0.5", features = ["all"] }
 parking_lot = "0.12"
