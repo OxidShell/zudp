@@ -218,7 +218,7 @@ async fn open_relayed_secure(
     handle: PeerAddr,
     index: u64,
     nonce: u64,
-    ciphertext: Bytes,
+    ciphertext: BytesMut,
 ) -> Option<(Arc<PeerState>, Frame)> {
     let Some(peer) = engine.by_index.get(&index).map(|r| r.value().clone()) else {
         if !crate::handshake::is_pending_index(engine, index) {

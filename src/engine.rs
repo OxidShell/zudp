@@ -386,6 +386,7 @@ async fn run(
 
     // Local recv socket; replaced in-place when the socket is rebound.
     let mut recv_sock = inner.get_socket();
+    let mut arena = BytesMut::new();
     let mut recv_errors: u32 = 0;
 
     let mut ticker = time::interval(keepalive_interval / 4);
@@ -403,7 +404,7 @@ async fn run(
                 break;
             }
 
-            result = recv_sock.recv_from() => {
+            result = recv_sock.recv_from(&mut arena) => {
                 match result {
                     Ok((data, from)) => {
                         recv_errors = 0;
@@ -579,6 +580,7 @@ async fn handle_incoming(
                 dispatch_frame(
                     inner_frame,
                     peer.addr(),
+                    Some(&peer),
                     inner,
                     inbound_tx,
                     recv_states,
@@ -600,6 +602,7 @@ async fn handle_incoming(
                 dispatch_frame(
                     frame,
                     PeerAddr::Direct(from),
+                    known_peer.as_ref(),
                     inner,
                     inbound_tx,
                     recv_states,
@@ -615,6 +618,7 @@ async fn handle_incoming(
     dispatch_frame(
         frame,
         PeerAddr::Direct(from),
+        known_peer.as_ref(),
         inner,
         inbound_tx,
         recv_states,
@@ -632,6 +636,7 @@ async fn handle_incoming(
 async fn dispatch_frame(
     frame: Frame,
     from: PeerAddr,
+    known: Option<&Arc<PeerState>>,
     inner: &Arc<EngineInner>,
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
     recv_states: &mut RecvStates,
@@ -639,7 +644,10 @@ async fn dispatch_frame(
 ) {
     match frame {
         Frame::Datagram(payload) => {
-            let peer = data_peer(inner, from).await;
+            let peer = match known.filter(|p| p.addr() == from) {
+                Some(peer) => peer.clone(),
+                None => data_peer(inner, from).await,
+            };
             peer.rx_bytes
                 .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if inbound_tx.try_send((payload, from, 0)).is_err() {
@@ -998,26 +1006,28 @@ pub(crate) fn seal(inner: &EngineInner, peer: &PeerState, plain: &Bytes) -> Opti
 
 /// [`seal`] for a plaintext frame the caller owns: encrypted in place, so a buffer with
 /// [`crate::frame::SEAL_OVERHEAD`] bytes of spare capacity is never copied.
-pub(crate) fn seal_owned(
-    inner: &EngineInner,
-    peer: &PeerState,
-    mut plain: BytesMut,
-) -> Option<Bytes> {
+pub(crate) fn seal_owned(inner: &EngineInner, peer: &PeerState, plain: BytesMut) -> Option<Bytes> {
     #[cfg(feature = "security")]
-    {
-        let guard = peer.channel.read();
-        if let Some(channel) = guard.as_ref() {
-            let Some((nonce, tag)) = channel.seal_in_place(&mut plain) else {
-                tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "session used up its nonces — frame dropped");
-                return None;
-            };
-            plain.extend_from_slice(&tag);
-            crate::frame::put_secure_trailer(&mut plain, nonce, channel.remote_index());
-            return Some(plain.freeze());
-        }
+    if let Some(channel) = peer.channel.read().as_ref() {
+        return seal_with(channel, peer, plain);
     }
     let _ = peer;
     (!inner.secured()).then(|| plain.freeze())
+}
+
+#[cfg(feature = "security")]
+fn seal_with(
+    channel: &crate::security::SecureChannel,
+    peer: &PeerState,
+    mut plain: BytesMut,
+) -> Option<Bytes> {
+    let Some((nonce, tag)) = channel.seal_in_place(&mut plain) else {
+        tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "session used up its nonces — frame dropped");
+        return None;
+    };
+    plain.extend_from_slice(&tag);
+    crate::frame::put_secure_trailer(&mut plain, nonce, channel.remote_index());
+    Some(plain.freeze())
 }
 
 /// Recover from tail loss on a reliable stream.
@@ -1521,7 +1531,7 @@ async fn open_secure(
     from: SocketAddr,
     index: u64,
     nonce: u64,
-    ciphertext: Bytes,
+    ciphertext: BytesMut,
     recv_states: &mut RecvStates,
 ) -> Option<(Arc<PeerState>, Frame)> {
     let Some(peer) = inner.by_index.get(&index).map(|r| r.value().clone()) else {
@@ -1552,11 +1562,7 @@ async fn open_secure(
 /// Decrypt a Secure frame in `peer`'s session, in place; `None` when it does not
 /// authenticate or is a replay.
 #[cfg(feature = "security")]
-pub(crate) fn decrypt(peer: &PeerState, nonce: u64, sealed: Bytes) -> Option<BytesMut> {
-    // The receive path hands over the only reference, so this does not copy.
-    let mut buf = sealed
-        .try_into_mut()
-        .unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
+pub(crate) fn decrypt(peer: &PeerState, nonce: u64, mut buf: BytesMut) -> Option<BytesMut> {
     let guard = peer.channel.read();
     let Some(len) = guard.as_ref()?.open_in_place(nonce, &mut buf) else {
         tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "secure frame did not authenticate or was replayed");

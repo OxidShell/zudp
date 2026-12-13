@@ -112,6 +112,14 @@ pub(crate) fn put_secure_trailer(buf: &mut BytesMut, nonce: u64, index: u64) {
     buf.put_u8(TYPE_SECURE);
 }
 
+/// Bytes a `Datagram` carries on top of its payload once on the wire: the type byte, plus
+/// the sealing overhead when the `security` feature is on.  Send buffers reserve it up
+/// front so a datagram is framed and sealed without reallocating.
+#[cfg(feature = "security")]
+pub(crate) const DATAGRAM_OVERHEAD: usize = 1 + SEAL_OVERHEAD;
+#[cfg(not(feature = "security"))]
+pub(crate) const DATAGRAM_OVERHEAD: usize = 1;
+
 /// Largest inner frame a relayed peer ever produces, and the default `max_inner` of a relay
 /// node, so default relays never drop a well-formed relayed frame.
 #[cfg(feature = "security")]
@@ -175,7 +183,8 @@ pub enum Frame {
         /// when the sender's address changed.
         index: u64,
         nonce: u64,
-        ciphertext: Bytes,
+        /// Ciphertext and tag, mutable so it is decrypted where it was received.
+        ciphertext: BytesMut,
     },
     /// "I have no session with this index": the sender lost our session (it restarted).
     /// Unauthenticated, so it only ever prompts a re-handshake.
@@ -540,7 +549,7 @@ impl Frame {
                 Ok(Frame::Secure {
                     index,
                     nonce,
-                    ciphertext: data.freeze(),
+                    ciphertext: data,
                 })
             }
 
@@ -891,7 +900,7 @@ mod tests {
     #[cfg(feature = "security")]
     #[test]
     fn secure_roundtrip() {
-        let ciphertext = Bytes::from_static(b"encrypted data with aead tag xxxx");
+        let ciphertext = BytesMut::from(&b"encrypted data with aead tag xxxx"[..]);
         let Frame::Secure {
             index,
             nonce,

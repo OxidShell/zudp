@@ -80,21 +80,48 @@ pub use relay::node::{RelayLimits, RelayPolicy};
 #[cfg(feature = "security")]
 pub use security::{Keypair, ReplayWindow};
 
-/// Raw byte passthrough codec. Encodes by copying the `Bytes` to a `Vec`;
-/// decodes by copying the slice into a new `Bytes`. Use this when you want
-/// to own the framing yourself and have zudp treat the payload as opaque.
-#[derive(Debug, Clone)]
+/// Raw byte passthrough codec: zudp treats the payload as opaque bytes.
+///
+/// Sending copies the bytes once, into the buffer the frame is sealed in; receiving hands
+/// over the received buffer itself, without copying.  Use this when you own the framing,
+/// e.g. to carry IP packets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RawBytes(pub Bytes);
+
+impl From<Bytes> for RawBytes {
+    fn from(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<RawBytes> for Bytes {
+    fn from(raw: RawBytes) -> Self {
+        raw.0
+    }
+}
 
 impl Encode for RawBytes {
     fn encode_to_bytes(&self) -> Result<Vec<u8>, Error> {
         Ok(self.0.to_vec())
+    }
+
+    fn encode_into(&self, buf: &mut bytes::BytesMut) -> Result<(), Error> {
+        buf.extend_from_slice(&self.0);
+        Ok(())
+    }
+
+    fn encoded_len_hint(&self) -> usize {
+        self.0.len()
     }
 }
 
 impl Decode for RawBytes {
     fn decode_from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         Ok(RawBytes(Bytes::copy_from_slice(bytes)))
+    }
+
+    fn decode_owned(bytes: Bytes) -> Result<Self, Error> {
+        Ok(RawBytes(bytes))
     }
 }
 
@@ -291,7 +318,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use engine::EngineInner;
 use parking_lot::RwLock;
@@ -681,9 +708,7 @@ struct Inner {
 }
 
 impl Inner {
-    async fn new(
-        config: Config,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<(Bytes, PeerAddr, u16)>), Error> {
+    async fn new(config: Config) -> Result<(Arc<Self>, mpsc::Receiver<Inbound>), Error> {
         let addr = SocketAddr::new(config.bind_ip, config.port);
         let socket = RawSocket::bind(addr).await?;
         let config = Arc::new(config);
@@ -837,6 +862,38 @@ impl Inner {
         self.engine.get_or_create_peer(addr)
     }
 
+    /// The peer state a message to `dest` is sent through.
+    fn send_peer(&self, dest: PeerAddr) -> Result<Arc<PeerState>, Error> {
+        if self.engine.secured() {
+            // Never create a session-less peer on a secured socket: it could only send plaintext.
+            self.engine
+                .peers
+                .get(&dest)
+                .map(|p| p.value().clone())
+                .filter(|p| p.has_channel())
+                .ok_or(Error::NoSession { peer: dest })
+        } else if dest.is_relayed() {
+            // Relayed peers need security; don't leave a state behind that can never send.
+            Err(Error::NoSession { peer: dest })
+        } else {
+            Ok(self.get_or_create_peer(dest))
+        }
+    }
+
+    /// Largest payload sent to `peer` in one frame; anything bigger is fragmented.
+    fn payload_mtu(&self, peer: &PeerState) -> usize {
+        if let PeerAddr::Relayed { relay, .. } = peer.addr() {
+            let relay_path = self
+                .engine
+                .peers
+                .get(&PeerAddr::Direct(relay))
+                .map_or(self.config.mtu, |r| r.effective_mtu_or(self.config.mtu));
+            relayed_mtu(relay_path.min(self.config.mtu))
+        } else {
+            peer.effective_mtu_or(self.config.mtu)
+        }
+    }
+
     /// Encode and send a message to `dest` on `stream_id`.
     ///
     /// If `reliable` is `true` and the protocol config has reliability enabled,
@@ -848,83 +905,56 @@ impl Inner {
         reliable: bool,
         stream_id: u16,
     ) -> Result<(), Error> {
-        let payload = Bytes::from(msg.encode_to_bytes()?);
-
         let reliable = reliable && self.config.reliable;
-
-        // Single peer lookup covers both MTU discovery and send-side state;
-        // avoids a second lock acquisition in send_single/send_fragmented.
-        let peer = if self.engine.secured() {
-            // Never create a session-less peer on a secured socket: it could only send plaintext.
-            self.engine
-                .peers
-                .get(&dest)
-                .map(|p| p.value().clone())
-                .filter(|p| p.has_channel())
-                .ok_or(Error::NoSession { peer: dest })?
-        } else if dest.is_relayed() {
-            // Relayed peers need security; don't leave a state behind that can never send.
-            return Err(Error::NoSession { peer: dest });
+        let peer = self.send_peer(dest)?;
+        let mtu = self.payload_mtu(&peer);
+        // Room for the frame trailer and the seal, so a datagram never reallocates.
+        let mut payload =
+            BytesMut::with_capacity(msg.encoded_len_hint() + frame::DATAGRAM_OVERHEAD);
+        msg.encode_into(&mut payload)?;
+        if payload.len() > mtu {
+            return self
+                .send_fragmented(payload.freeze(), peer, stream_id, mtu)
+                .await;
+        }
+        if reliable {
+            self.send_reliable(payload.freeze(), &peer, stream_id).await
         } else {
-            self.get_or_create_peer(dest)
-        };
-        let mtu = if let PeerAddr::Relayed { relay, .. } = dest {
-            let relay_path = self
-                .engine
-                .peers
-                .get(&PeerAddr::Direct(relay))
-                .map_or(self.config.mtu, |r| r.effective_mtu_or(self.config.mtu));
-            relayed_mtu(relay_path.min(self.config.mtu))
-        } else {
-            peer.effective_mtu_or(self.config.mtu)
-        };
-
-        if payload.len() <= mtu {
-            self.send_single(payload, peer, reliable, stream_id).await
-        } else {
-            self.send_fragmented(payload, peer, stream_id, mtu).await
+            self.send_datagram(payload, &peer).await
         }
     }
 
-    async fn send_single(
+    /// Frame, seal and send one unreliable datagram whose payload is `buf`, in place.
+    async fn send_datagram(&self, mut buf: BytesMut, peer: &PeerState) -> Result<(), Error> {
+        buf.put_u8(frame::TYPE_DATAGRAM);
+        let (wire, dest) = engine::seal_owned(&self.engine, peer, buf)
+            .and_then(|wire| self.engine.outbound(peer, wire))
+            .ok_or(Error::NoSession { peer: peer.addr() })?;
+        self.engine.get_socket().send_to(&wire, dest).await?;
+        peer.mark_sent();
+        Ok(())
+    }
+
+    async fn send_reliable(
         &self,
         payload: Bytes,
-        peer: Arc<PeerState>,
-        reliable: bool,
+        peer: &Arc<PeerState>,
         stream_id: u16,
     ) -> Result<(), Error> {
-        if reliable {
-            let seq = peer.alloc_seq(stream_id);
-            // Always store plain bytes; retransmits re-encrypt with a fresh nonce.
-            let plain_frame = Frame::Stream {
-                seq,
-                stream_id,
-                payload,
-            }
-            .encode();
-            let (wire, dest) = routed(&self.engine, &peer, &plain_frame)?;
-            // Track token usage; new sends are never delayed (latency budget).
-            peer.cc.lock().consume(wire.len());
-            self.engine.get_socket().send_to(&wire, dest).await?;
-            peer.record_sent(stream_id, seq, plain_frame, self.config.sent_buffer_frames);
-            engine::arm_tail_probe(&self.engine, &peer, stream_id);
-        } else if let (false, PeerAddr::Direct(dest)) = (self.engine.secured(), peer.addr()) {
-            // Scatter-gather: send payload + 1-byte type tag without copying payload.
-            let type_tag = [frame::TYPE_DATAGRAM];
-            self.engine
-                .get_socket()
-                .send_to_vectored(
-                    &[
-                        std::io::IoSlice::new(&payload),
-                        std::io::IoSlice::new(&type_tag),
-                    ],
-                    dest,
-                )
-                .await?;
-        } else {
-            let (wire, dest) = routed(&self.engine, &peer, &Frame::Datagram(payload).encode())?;
-            self.engine.get_socket().send_to(&wire, dest).await?;
+        let seq = peer.alloc_seq(stream_id);
+        // Always store plain bytes; retransmits re-encrypt with a fresh nonce.
+        let plain_frame = Frame::Stream {
+            seq,
+            stream_id,
+            payload,
         }
+        .encode();
+        let (wire, dest) = routed(&self.engine, peer, &plain_frame)?;
+        // Track token usage; new sends are never delayed (latency budget).
+        peer.cc.lock().consume(wire.len());
+        self.engine.get_socket().send_to(&wire, dest).await?;
+        peer.record_sent(stream_id, seq, plain_frame, self.config.sent_buffer_frames);
+        engine::arm_tail_probe(&self.engine, peer, stream_id);
         peer.mark_sent();
         Ok(())
     }
@@ -1024,9 +1054,17 @@ fn relay_stats(engine: &EngineInner) -> EngineStats {
 /// Created by [`Zudp::listen`].
 pub struct ZudpSocket<M> {
     inner: Arc<Inner>,
-    rx: mpsc::Receiver<(Bytes, PeerAddr, u16)>,
+    rx: mpsc::Receiver<Inbound>,
+    /// Messages taken from `rx` in one batch and not returned yet.
+    ready: std::collections::VecDeque<Inbound>,
     _phantom: PhantomData<fn() -> M>,
 }
+
+/// A message handed over by the engine: payload, sender, stream.
+type Inbound = (Bytes, PeerAddr, u16);
+
+/// Most messages taken from the engine per wake-up.
+const RECV_BATCH: usize = 64;
 
 impl<M> ZudpSocket<M> {
     async fn new(config: Config) -> Result<Self, Error> {
@@ -1034,8 +1072,29 @@ impl<M> ZudpSocket<M> {
         Ok(Self {
             inner,
             rx,
+            ready: std::collections::VecDeque::with_capacity(RECV_BATCH),
             _phantom: PhantomData,
         })
+    }
+
+    /// Wait until at least one message is ready, taking up to [`RECV_BATCH`] at once.
+    async fn fill(&mut self) -> Result<(), Error> {
+        if !self.ready.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Vec::with_capacity(RECV_BATCH);
+        if self.rx.recv_many(&mut batch, RECV_BATCH).await == 0 {
+            let reason = self
+                .inner
+                .engine
+                .shutdown_reason
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "channel closed".into());
+            return Err(Error::EngineStopped { reason });
+        }
+        self.ready.extend(batch);
+        Ok(())
     }
 
     /// Local address this socket is bound to.
@@ -1328,23 +1387,51 @@ impl<M> ZudpSocket<M> {
         M: Decode,
     {
         loop {
-            let Some((bytes, from, stream)) = self.rx.recv().await else {
-                let reason = self
-                    .inner
-                    .engine
-                    .shutdown_reason
-                    .lock()
-                    .clone()
-                    .unwrap_or_else(|| "channel closed".into());
-                return Err(Error::EngineStopped { reason });
+            self.fill().await?;
+            let Some((bytes, from, stream)) = self.ready.pop_front() else {
+                continue;
             };
-            match M::decode_from_bytes(&bytes) {
+            match M::decode_owned(bytes) {
                 Ok(msg) => return Ok(Packet { msg, from, stream }),
                 Err(e) => {
                     tracing::warn!(target: "zudp", peer = %from, "decode failed: {e}");
                 }
             }
         }
+    }
+
+    /// Receive every message that is ready, at least one, up to `limit`, appending them to
+    /// `out`.  Returns how many were appended.  Moving packets in batches costs one wake-up
+    /// per batch instead of one per message, which is what a tunnel wants.
+    ///
+    /// Messages that fail to decode are skipped, so it may append fewer than were taken.
+    ///
+    /// # Errors
+    /// As [`recv`](Self::recv).
+    pub async fn recv_many(
+        &mut self,
+        out: &mut Vec<Packet<M>>,
+        limit: usize,
+    ) -> Result<usize, Error>
+    where
+        M: Decode,
+    {
+        let before = out.len();
+        while out.len() == before {
+            self.fill().await?;
+            while out.len() - before < limit.max(1) {
+                let Some((bytes, from, stream)) =
+                    self.ready.pop_front().or_else(|| self.rx.try_recv().ok())
+                else {
+                    break;
+                };
+                match M::decode_owned(bytes) {
+                    Ok(msg) => out.push(Packet { msg, from, stream }),
+                    Err(e) => tracing::warn!(target: "zudp", peer = %from, "decode failed: {e}"),
+                }
+            }
+        }
+        Ok(out.len() - before)
     }
 }
 

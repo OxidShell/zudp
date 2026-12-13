@@ -1,8 +1,28 @@
+use bytes::{Bytes, BytesMut};
+
 /// Serialize `self` into a byte buffer for transmission.
 pub trait Encode: Send + 'static {
     /// # Errors
     /// Returns `Err` if serialization fails.
     fn encode_to_bytes(&self) -> Result<Vec<u8>, crate::Error>;
+
+    /// Append the encoding to `buf`, the buffer the frame is sealed and sent from.
+    ///
+    /// The default goes through [`encode_to_bytes`](Self::encode_to_bytes); override it to
+    /// write straight into `buf` and save an allocation and a copy per message.
+    ///
+    /// # Errors
+    /// Returns `Err` if serialization fails.
+    fn encode_into(&self, buf: &mut BytesMut) -> Result<(), crate::Error> {
+        buf.extend_from_slice(&self.encode_to_bytes()?);
+        Ok(())
+    }
+
+    /// Encoded size when it is cheap to know, so the send buffer is allocated once at the
+    /// right size; `0` when unknown.
+    fn encoded_len_hint(&self) -> usize {
+        0
+    }
 }
 
 /// Deserialize `Self` from a received byte buffer.
@@ -10,6 +30,16 @@ pub trait Decode: Sized + Send + 'static {
     /// # Errors
     /// Returns `Err` if deserialization fails or the bytes are malformed.
     fn decode_from_bytes(bytes: &[u8]) -> Result<Self, crate::Error>;
+
+    /// Decode from the received buffer by value.  The default borrows it for
+    /// [`decode_from_bytes`](Self::decode_from_bytes); override it to keep the buffer
+    /// without copying.
+    ///
+    /// # Errors
+    /// Returns `Err` if deserialization fails or the bytes are malformed.
+    fn decode_owned(bytes: Bytes) -> Result<Self, crate::Error> {
+        Self::decode_from_bytes(&bytes)
+    }
 }
 
 // encode is infallible for bitcode; decode carries a concrete bitcode::Error.

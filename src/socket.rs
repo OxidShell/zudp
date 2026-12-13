@@ -9,9 +9,15 @@ use std::{
 
 use bytes::BytesMut;
 use parking_lot::RwLock;
-use tokio::{io::Interest, net::UdpSocket};
+use tokio::net::UdpSocket;
 
+/// Largest datagram a receive can return.
 const RECV_BUF_LEN: usize = 65_536;
+
+/// Size of one receive arena.  Datagrams are received back to back into it and handed out
+/// as slices of the same allocation, so a full-size datagram costs a fraction of an
+/// allocation instead of a 64 KiB one; an arena is freed once every datagram in it is.
+const RECV_ARENA_LEN: usize = 4 * RECV_BUF_LEN;
 
 /// Socket-level send and receive buffer sizes (4 MB each).
 const SOCK_BUF_SIZE: usize = 4 * 1024 * 1024;
@@ -127,38 +133,23 @@ impl RawSocket {
         Ok(())
     }
 
-    /// Send scatter-gather buffers to `addr` in a single syscall (no payload copy).
-    pub async fn send_to_vectored(
-        &self,
-        bufs: &[std::io::IoSlice<'_>],
-        addr: SocketAddr,
-    ) -> Result<(), crate::Error> {
-        if self.blocked.drops(addr, true) {
-            return Ok(());
-        }
-        let sock_addr = socket2::SockAddr::from(addr);
-        loop {
-            self.inner.writable().await?;
-            match self.inner.try_io(Interest::WRITABLE, || {
-                socket2::SockRef::from(&*self.inner).send_to_vectored(bufs, &sock_addr)
-            }) {
-                Ok(_) => return Ok(()),
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    /// Receive into a fresh buffer without zero-initialising it first.
+    /// Receive one datagram into `arena`'s spare capacity and split it off.
     ///
-    /// `recv_buf_from` uses `ReadBuf` internally, which writes only into uninit
-    /// spare capacity and marks exactly the received bytes as initialised.
-    pub async fn recv_from(&self) -> Result<(BytesMut, SocketAddr), std::io::Error> {
+    /// `recv_buf_from` writes only into uninitialised spare capacity and marks exactly the
+    /// received bytes as initialised, so nothing is zeroed first.  The datagram shares the
+    /// arena's allocation but owns its bytes, so it can be decrypted in place.
+    pub async fn recv_from(
+        &self,
+        arena: &mut BytesMut,
+    ) -> Result<(BytesMut, SocketAddr), std::io::Error> {
         loop {
-            let mut buf = BytesMut::with_capacity(RECV_BUF_LEN);
-            let (_, addr) = self.inner.recv_buf_from(&mut buf).await?;
+            if arena.capacity() - arena.len() < RECV_BUF_LEN {
+                *arena = BytesMut::with_capacity(RECV_ARENA_LEN);
+            }
+            let (n, addr) = self.inner.recv_buf_from(arena).await?;
+            let datagram = arena.split_to(n);
             if !self.blocked.drops(addr, false) {
-                return Ok((buf, addr));
+                return Ok((datagram, addr));
             }
         }
     }
