@@ -386,7 +386,8 @@ async fn run(
 
     // Local recv socket; replaced in-place when the socket is rebound.
     let mut recv_sock = inner.get_socket();
-    let mut arena = BytesMut::new();
+    let mut recv_bufs = socket::RecvBuffers::default();
+    let mut datagrams: Vec<(BytesMut, SocketAddr)> = Vec::new();
     let mut recv_errors: u32 = 0;
 
     let mut ticker = time::interval(keepalive_interval / 4);
@@ -404,22 +405,24 @@ async fn run(
                 break;
             }
 
-            result = recv_sock.recv_from(&mut arena) => {
+            result = recv_sock.recv_batch(&mut recv_bufs, &mut datagrams) => {
                 match result {
-                    Ok((data, from)) => {
+                    Ok(()) => {
                         recv_errors = 0;
-                        if inner.config.max_pps_per_ip > 0.0
-                            && !admit(&inner, &data, from, &mut rate_limiter, &mut handshake_limiter)
-                        {
-                            tracing::trace!(target: "zudp::engine", %from, "rate limited");
-                            inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        for (data, from) in datagrams.drain(..) {
+                            if inner.config.max_pps_per_ip > 0.0
+                                && !admit(&inner, &data, from, &mut rate_limiter, &mut handshake_limiter)
+                            {
+                                tracing::trace!(target: "zudp::engine", %from, "rate limited");
+                                inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            handle_incoming(
+                                data, from, &inner, &inbound_tx,
+                                &mut recv_states,
+                                &mut retransmit_tasks,
+                            ).await;
                         }
-                        handle_incoming(
-                            data, from, &inner, &inbound_tx,
-                            &mut recv_states,
-                            &mut retransmit_tasks,
-                        ).await;
                     }
                     Err(e) if socket::is_transient_recv_error(&e) => {
                         tracing::debug!(target: "zudp::engine", "transient recv error ignored: {e}");

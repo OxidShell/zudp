@@ -46,6 +46,7 @@ parking_lot = "0.12"
 dashmap = "6"
 # Directed broadcast address of each interface, for discovery probes.
 if-addrs = { version = "0.15", optional = true }
+quinn-udp = { version = "0.6.3", default-features = false, features = ["tracing"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }

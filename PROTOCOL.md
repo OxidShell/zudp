@@ -640,6 +640,10 @@ Each probe is a `MtuProbe` frame padded so the total datagram equals the size un
 | Total probe cap (`connect()`) | 5 s |
 | Fallback when no probe is answered | configured `mtu` (no change) |
 
+### Don't fragment
+
+Data sockets send with the IP "don't fragment" bit set and never fragment locally (Linux `IP_PMTUDISC_PROBE` / `IPV6_DONTFRAG`, `IP_DONTFRAG` on BSD and Apple, `IP_DONTFRAGMENT` on Windows). A probe therefore only gets acked when the path really carries that size, and a datagram larger than the local interface allows is dropped by the sender (as the network would drop it) instead of being fragmented. ZUDP fragments at its own layer above the effective MTU.
+
 ### Effective MTU
 
 The discovered value is stored atomically per peer (`effective_mtu: AtomicU32`).  Senders read it on every `send_msg()` call to determine whether to send a single Stream frame or fragment.  Until discovery completes (or if it times out), the configured `mtu` is used.

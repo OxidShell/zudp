@@ -16,15 +16,12 @@ const MTU_MIN: usize = 576;
 /// Ceiling the binary search won't cross unless [`Zudp::max_mtu`] raises it.
 ///
 /// Standard non-jumbo Ethernet (1500 B link MTU minus 20 B IPv4 + 8 B UDP
-/// headers), not the 9000 B a jumbo frame would allow. Probes here don't set
-/// the DF bit, so a probe above the real path MTU can still get acked if it
-/// happens to survive IP fragmentation and reassembly in that one 200 ms
-/// window — which doesn't mean it'll keep working once these packets compete
-/// with real traffic. Searching all the way to 9000 by default settles on an
-/// MTU that then drops data intermittently on any path that doesn't actually
-/// support jumbo frames end to end (most LANs don't). 1472 never needs
-/// fragmentation on a standard link, so this failure mode goes away for
-/// everyone who hasn't said otherwise.
+/// headers), not the 9000 B a jumbo frame would allow. Probes carry the DF
+/// bit where the platform supports it, but a middlebox that clears it can
+/// still fragment and reassemble a probe above the real path MTU in that one
+/// 200 ms window — which doesn't mean it'll keep working once these packets
+/// compete with real traffic. 1472 never needs fragmentation on a standard
+/// link, so that failure mode goes away for everyone who hasn't said otherwise.
 ///
 /// [`Zudp::max_mtu`]: crate::Zudp::max_mtu
 pub(crate) const DEFAULT_MTU_CEILING: usize = 1472;

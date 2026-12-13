@@ -509,10 +509,9 @@ impl Zudp {
     /// for why that's the default and not something bigger).
     ///
     /// Raise this only on a network you know carries jumbo frames end to
-    /// end — every hop, not just the two machines talking. Discovery still
-    /// can't set the DF bit on its probes, so a path that only carries
-    /// jumbo frames some of the way can still make discovery settle on an
-    /// MTU that then drops packets under real traffic; this knob doesn't
+    /// end — every hop, not just the two machines talking. Probes carry the
+    /// DF bit, but a middlebox that clears it can still make discovery settle
+    /// on an MTU that then drops packets under real traffic; this knob doesn't
     /// change that risk, it just lets you accept it deliberately instead of
     /// discovery opting you into it silently.
     #[must_use]
