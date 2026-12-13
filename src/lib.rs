@@ -1459,8 +1459,7 @@ impl<M> ZudpSocket<M> {
     #[must_use]
     pub fn peer_cipher(&self, peer: impl Into<PeerAddr>) -> Option<Cipher> {
         let peer = self.inner.engine.peers.get(&peer.into())?.value().clone();
-        let channel = peer.channel.read();
-        channel.as_ref().map(security::SecureChannel::cipher)
+        peer.sending_key().map(|key| key.cipher())
     }
 
     /// The remote peer's X25519 static public key as negotiated by the Noise

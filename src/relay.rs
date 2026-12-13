@@ -220,7 +220,9 @@ async fn open_relayed_secure(
     nonce: u64,
     ciphertext: BytesMut,
 ) -> Option<(Arc<PeerState>, Frame)> {
-    let Some(peer) = engine.by_index.get(&index).map(|r| r.value().clone()) else {
+    let Some(engine::Session { peer, channel }) =
+        engine.by_index.get(&index).map(|r| r.value().clone())
+    else {
         if !crate::handshake::is_pending_index(engine, index) {
             engine::send_session_unknown(engine, handle, index).await;
         }
@@ -231,8 +233,8 @@ async fn open_relayed_secure(
         engine.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let plain = engine::decrypt(&peer, nonce, ciphertext)?;
-    peer.advance_nonce(nonce);
+    let plain = engine::decrypt(&channel, &peer, nonce, ciphertext)?;
+    channel.advance(nonce);
     peer.mark_seen();
     peer.mark_confirmed();
     engine::inner_frame(peer, plain)

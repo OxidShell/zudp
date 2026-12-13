@@ -276,6 +276,8 @@ pub struct SecureChannel {
     recv: DirectionKey,
     send_nonce: AtomicU64,
     replay: Mutex<NonceWindow>,
+    /// Highest counter authenticated so far, so only a newer frame moves the session.
+    highest_seen: AtomicU64,
     /// Session index we chose; the remote stamps it on Secure frames it sends us.
     local_index: u32,
     /// Session index the remote chose; stamped on every Secure frame we send it.
@@ -310,6 +312,7 @@ impl SecureChannel {
             recv: DirectionKey::new(recv, cipher),
             send_nonce: AtomicU64::new(0),
             replay: Mutex::new(NonceWindow::default()),
+            highest_seen: AtomicU64::new(0),
             local_index,
             remote_index,
         };
@@ -331,6 +334,11 @@ impl SecureChannel {
     #[must_use]
     pub fn cipher(&self) -> Cipher {
         self.send.cipher
+    }
+
+    /// Record an authenticated counter; `true` when it is the newest seen so far.
+    pub fn advance(&self, nonce: u64) -> bool {
+        self.highest_seen.fetch_max(nonce, Ordering::AcqRel) < nonce
     }
 
     /// Encrypt `plaintext` in place under a fresh counter.  Returns the counter and the

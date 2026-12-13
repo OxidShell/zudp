@@ -67,6 +67,14 @@ pub(crate) struct StreamRx {
 
 pub(crate) type RecvStates = HashMap<(PeerAddr, u16), StreamRx>;
 
+/// One of our session indexes: the peer it names and the key that opens its frames.
+#[cfg(feature = "security")]
+#[derive(Clone)]
+pub(crate) struct Session {
+    pub peer: Arc<PeerState>,
+    pub channel: Arc<crate::security::SecureChannel>,
+}
+
 /// State shared between the engine task and the [`crate::ZudpSocket`] / [`crate::ZudpConn`] handles.
 pub(crate) struct EngineInner {
     /// Current socket; replaced atomically on rebind.  Use [`get_socket`] to obtain a cheap clone.
@@ -95,9 +103,10 @@ pub(crate) struct EngineInner {
     /// Handshakes in progress, keyed by remote address.
     #[cfg(feature = "security")]
     pub pending: Mutex<crate::handshake::PendingMap>,
-    /// Our session index → peer, so Secure frames find their session from any address.
+    /// Our session index → peer and key, so Secure frames find their session from any
+    /// address, and the key that opens them without touching the peer's locks.
     #[cfg(feature = "security")]
-    pub by_index: DashMap<u32, Arc<PeerState>>,
+    pub by_index: DashMap<u32, Session>,
     /// Budget for `SessionUnknown` replies per source IP.
     #[cfg(feature = "security")]
     pub hint_limiter: Mutex<crate::rate::RateLimiter<PeerAddr>>,
@@ -232,8 +241,9 @@ impl EngineInner {
 
     pub fn unindex(&self, old: &Arc<PeerState>) {
         #[cfg(feature = "security")]
-        if let Some(index) = old.local_index() {
-            self.by_index.remove_if(&index, |_, p| Arc::ptr_eq(p, old));
+        for index in old.local_indices() {
+            self.by_index
+                .remove_if(&index, |_, s| Arc::ptr_eq(&s.peer, old));
         }
         if let Some(id) = old.their_session_id() {
             self.sessions.remove_if(&id, |_, p| Arc::ptr_eq(p, old));
@@ -1004,7 +1014,7 @@ pub(crate) fn seal(inner: &EngineInner, peer: &PeerState, plain: &Bytes) -> Opti
 /// [`crate::frame::SEAL_OVERHEAD`] bytes of spare capacity is never copied.
 pub(crate) fn seal_owned(inner: &EngineInner, peer: &PeerState, plain: BytesMut) -> Option<Bytes> {
     #[cfg(feature = "security")]
-    if let Some(channel) = peer.channel.read().as_ref() {
+    if let Some(channel) = peer.keys.read().current.as_ref() {
         return seal_with(channel, peer, plain);
     }
     let _ = peer;
@@ -1037,7 +1047,7 @@ pub(crate) fn seal_tail(
     start: usize,
 ) -> bool {
     #[cfg(feature = "security")]
-    if let Some(channel) = peer.channel.read().as_ref() {
+    if let Some(channel) = peer.keys.read().current.as_ref() {
         let Some(plain) = buf.get_mut(start..) else {
             return false;
         };
@@ -1292,14 +1302,20 @@ fn install_session(
             path: crate::Path::Relayed(relay),
         });
     }
-    let local_index = established.channel.local_index();
+    let channel = Arc::new(established.channel);
     peer.set_channel(
-        established.channel,
+        channel.clone(),
         key,
         established.finish_wire,
         established.initiator,
     );
-    inner.by_index.insert(local_index, peer.clone());
+    inner.by_index.insert(
+        channel.local_index(),
+        Session {
+            peer: peer.clone(),
+            channel,
+        },
+    );
     match (addr, key) {
         (PeerAddr::Direct(_), Some(key)) => {
             inner.by_key.insert(key, peer.clone());
@@ -1603,7 +1619,8 @@ async fn open_secure(
     ciphertext: BytesMut,
     recv_states: &mut RecvStates,
 ) -> Option<(Arc<PeerState>, Frame)> {
-    let Some(peer) = inner.by_index.get(&index).map(|r| r.value().clone()) else {
+    let Some(Session { peer, channel }) = inner.by_index.get(&index).map(|r| r.value().clone())
+    else {
         if !crate::handshake::is_pending_index(inner, index) {
             send_session_unknown(inner, PeerAddr::Direct(from), index).await;
         }
@@ -1614,8 +1631,8 @@ async fn open_secure(
     if relayed && !inner.config.punching {
         return None;
     }
-    let plain = decrypt(&peer, nonce, ciphertext)?;
-    let newest = peer.advance_nonce(nonce);
+    let plain = decrypt(&channel, &peer, nonce, ciphertext)?;
+    let newest = channel.advance(nonce);
     peer.mark_seen();
     peer.mark_confirmed();
     if relayed {
@@ -1631,9 +1648,13 @@ async fn open_secure(
 /// Decrypt a Secure frame in `peer`'s session, in place; `None` when it does not
 /// authenticate or is a replay.
 #[cfg(feature = "security")]
-pub(crate) fn decrypt(peer: &PeerState, nonce: u64, mut buf: BytesMut) -> Option<BytesMut> {
-    let guard = peer.channel.read();
-    let Some(len) = guard.as_ref()?.open_in_place(nonce, &mut buf) else {
+pub(crate) fn decrypt(
+    channel: &crate::security::SecureChannel,
+    peer: &PeerState,
+    nonce: u64,
+    mut buf: BytesMut,
+) -> Option<BytesMut> {
+    let Some(len) = channel.open_in_place(nonce, &mut buf) else {
         tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "secure frame did not authenticate or was replayed");
         return None;
     };
@@ -1710,13 +1731,13 @@ pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index
     let Some(peer) = [direct, punched]
         .into_iter()
         .flatten()
-        .find(|p| p.remote_index() == Some(index))
+        .find(|p| p.uses_remote_index(index))
     else {
         return;
     };
     let from = peer.addr();
     if !peer.is_initiator()
-        || peer.remote_index() != Some(index)
+        || !peer.uses_remote_index(index)
         || !peer.begin_rehandshake(inner.config.handshake_timeout)
     {
         return;

@@ -49,10 +49,10 @@ pub struct PeerState {
     effective_mtu: AtomicU32,
     /// Pending MTU probe acks: maps `probe_id → oneshot sender` woken by the engine on `MtuAck`.
     pub probe_acks: Mutex<HashMap<u16, oneshot::Sender<()>>>,
-    /// Established Noise transport channel; replaced on every completed handshake so
-    /// reconnecting peers get fresh keys instead of silently reusing stale ones.
+    /// Transport keys of the session; a completed handshake installs fresh ones so
+    /// reconnecting peers never silently reuse stale keys.
     #[cfg(feature = "security")]
-    pub channel: RwLock<Option<SecureChannel>>,
+    pub keys: RwLock<Keys>,
     /// The remote peer's X25519 static public key from the handshake that set `channel`.
     #[cfg(feature = "security")]
     remote_static_key: RwLock<Option<[u8; 32]>>,
@@ -71,10 +71,6 @@ pub struct PeerState {
     /// When a re-handshake for this session was last started.
     #[cfg(feature = "security")]
     rehandshake_started: Mutex<Option<Instant>>,
-    /// Highest nonce authenticated so far; only a newer frame may move the session to a
-    /// new address, so a replayed old datagram cannot redirect it.
-    #[cfg(feature = "security")]
-    highest_nonce: AtomicU64,
     /// For a relayed peer: the punched direct address now carrying its traffic, and when
     /// an authenticated frame last arrived there.  `None` while traffic goes via the relay.
     #[cfg(feature = "security")]
@@ -126,7 +122,7 @@ impl PeerState {
             effective_mtu: AtomicU32::new(0),
             probe_acks: Mutex::new(HashMap::new()),
             #[cfg(feature = "security")]
-            channel: RwLock::new(None),
+            keys: RwLock::new(Keys::default()),
             #[cfg(feature = "security")]
             remote_static_key: RwLock::new(None),
             #[cfg(feature = "security")]
@@ -139,8 +135,6 @@ impl PeerState {
             initiator: AtomicBool::new(false),
             #[cfg(feature = "security")]
             rehandshake_started: Mutex::new(None),
-            #[cfg(feature = "security")]
-            highest_nonce: AtomicU64::new(0),
             #[cfg(feature = "security")]
             direct: Mutex::new(None),
             #[cfg(feature = "security")]
@@ -296,33 +290,44 @@ impl PeerState {
     #[cfg(feature = "security")]
     pub fn set_channel(
         &self,
-        channel: SecureChannel,
+        channel: Arc<SecureChannel>,
         remote_static: Option<[u8; 32]>,
         finish_wire: Option<Bytes>,
         initiator: bool,
     ) {
         self.initiator.store(initiator, Ordering::Release);
-        *self.channel.write() = Some(channel);
+        *self.keys.write() = Keys {
+            current: Some(channel),
+            ..Keys::default()
+        };
         *self.remote_static_key.write() = remote_static;
         *self.finish_wire.lock() = finish_wire;
         self.confirmed.store(false, Ordering::Release);
     }
 
-    /// Our session index for this peer, if a session is installed.
+    /// Every session index of ours that names this peer.
     #[cfg(feature = "security")]
     #[must_use]
-    pub fn local_index(&self) -> Option<u32> {
-        self.channel.read().as_ref().map(SecureChannel::local_index)
+    pub fn local_indices(&self) -> Vec<u32> {
+        self.keys.read().all().map(|c| c.local_index()).collect()
     }
 
-    /// The remote's session index, if a session is installed.
+    /// `true` when `index` is the remote's index of a key we send or recently sent with.
     #[cfg(feature = "security")]
     #[must_use]
-    pub fn remote_index(&self) -> Option<u32> {
-        self.channel
-            .read()
-            .as_ref()
-            .map(SecureChannel::remote_index)
+    pub fn uses_remote_index(&self, index: u32) -> bool {
+        let keys = self.keys.read();
+        [&keys.current, &keys.previous]
+            .into_iter()
+            .flatten()
+            .any(|c| c.remote_index() == index)
+    }
+
+    /// The key frames to this peer are sealed with.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn sending_key(&self) -> Option<Arc<SecureChannel>> {
+        self.keys.read().current.clone()
     }
 
     #[cfg(feature = "security")]
@@ -340,12 +345,6 @@ impl PeerState {
         }
         *started = Some(Instant::now());
         true
-    }
-
-    /// Record an authenticated nonce; `true` when it is the newest seen so far.
-    #[cfg(feature = "security")]
-    pub fn advance_nonce(&self, nonce: u64) -> bool {
-        self.highest_nonce.fetch_max(nonce, Ordering::AcqRel) < nonce
     }
 
     /// The punched direct address of a relayed peer, if its traffic currently goes there.
@@ -476,7 +475,7 @@ impl PeerState {
     pub fn has_channel(&self) -> bool {
         #[cfg(feature = "security")]
         {
-            self.channel.read().is_some()
+            self.keys.read().current.is_some()
         }
         #[cfg(not(feature = "security"))]
         {
@@ -507,6 +506,27 @@ impl PeerState {
     #[cfg(feature = "security")]
     pub fn clear_finish_wire(&self) {
         self.finish_wire.lock().take();
+    }
+}
+
+/// The transport keys of one peer's session.
+#[cfg(feature = "security")]
+#[derive(Default)]
+pub struct Keys {
+    /// What frames to the peer are sealed with.
+    pub current: Option<Arc<SecureChannel>>,
+    /// The key `current` replaced, still accepted for frames that were in flight.
+    pub previous: Option<Arc<SecureChannel>>,
+    /// A key the peer negotiated that we do not send with until the peer used it.
+    pub next: Option<Arc<SecureChannel>>,
+}
+
+#[cfg(feature = "security")]
+impl Keys {
+    pub fn all(&self) -> impl Iterator<Item = &Arc<SecureChannel>> {
+        [&self.current, &self.previous, &self.next]
+            .into_iter()
+            .flatten()
     }
 }
 
