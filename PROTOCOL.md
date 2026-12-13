@@ -206,11 +206,11 @@ A Noise-encrypted data frame. The `ciphertext` is the output of `ChaCha20-Poly13
 
 - `index`: the session index the **receiver** chose in the handshake. The receiver finds the session by index, not by source address, so a session keeps working after the sender's address changes (see *Network Migration*).
 
-- `nonce`: per-peer send-side counter, strictly increasing per sender. Provided explicitly because UDP packets may arrive out of order — `StatelessTransportState` takes the nonce as a parameter rather than tracking it internally.
+- `nonce`: per-peer send-side counter, strictly increasing per sender. Provided explicitly because UDP packets may arrive out of order. The 96-bit AEAD nonce is the Noise `ChaChaPoly` one: 32 zero bits, then the counter little endian. Each direction has its own key, the two halves of the Noise split, so a frame is exactly what a Noise transport would produce; the implementation seals and opens frames in place without a lock.
 - The AEAD tag (16 B) is appended to the ciphertext by the cipher; it is not a separate field.
 - The decrypting side validates the tag before delivering the plaintext.
 - NACK retransmits re-encrypt the original plaintext with a **fresh nonce** to avoid nonce reuse. The old nonce must not be reused even if the ciphertext is identical.
-- Each session keeps an anti-replay window over the last 4 096 nonces (wire version 3): an authenticated frame whose nonce was already accepted, or is 4 096 or more behind the newest, is dropped. Only authenticated frames advance the window. The window is wide so legitimate reordering at high frame rates is never rejected. The highest authenticated nonce per session is tracked as well, so that only a **newer** frame can move a session to a new address or path; replaying an old datagram from elsewhere cannot redirect it.
+- Each session keeps an anti-replay window (an RFC 6479 bitmap of 8 192 bits, one 64-bit word of it slack): an authenticated frame whose nonce was already accepted, or is more than 8 128 behind the newest, is dropped — at 1 Mpps a frame may still arrive 8 ms late. Only authenticated frames advance the window. The window is wide so legitimate reordering at high frame rates is never rejected. The highest authenticated nonce per session is tracked as well, so that only a **newer** frame can move a session to a new address or path; replaying an old datagram from elsewhere cannot redirect it.
 
 ### SessionUnknown — `0x0D` *(feature: `security`)*
 
@@ -463,7 +463,7 @@ On a socket with a keypair, plaintext Datagram, Stream, Fragment, Nack, Ping, Po
 
 ### Nonce exhaustion
 
-The send nonce is a monotonically increasing `u64` starting from 0. At a rate of one million messages per second it takes ~585 000 years to exhaust. No special handling is needed.
+The send nonce is a monotonically increasing `u64` starting from 0. A key is never used for nonces at or past 2^64 − 2^13 − 1 (WireGuard's `REJECT_AFTER_MESSAGES`): the sender drops the frame instead of sealing it and the receiver rejects such a nonce, so a counter can never wrap and reuse a nonce. At a million messages per second that limit is ~585 000 years away.
 
 ### Remote key pinning *(feature: `security`)*
 
