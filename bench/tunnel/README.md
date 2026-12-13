@@ -119,3 +119,50 @@ decryption (no ztun thread is saturated during TCP1), so it does not move. AWS-L
 and opens AES-256-GCM about 15–20 % faster than ring (`cargo bench --features
 bench-internals[,aws-lc-rs] --bench datapath`: 1380 B open 205 → 173 ns, seal 233 →
 193 ns) and ChaCha20-Poly1305 at the same speed.
+
+## Profiling
+
+`ZTUN_WRAP` runs each ztun under a command, inside the namespaces, e.g. a profiler. With
+`kernel.perf_event_paranoid=2` only user space can be sampled, call chains need
+`--user-callchains`, and the locked-memory budget fits one `perf record` at a time, so a
+wrapper that profiles one end and execs the other is the practical shape:
+
+```sh
+nix develop
+# wrap.sh: [ "$2" = za ] || exec "$@"; exec perf record -e cycles:u -F 499 \
+#   --call-graph dwarf,8192 --user-callchains -o za.data -- "$@"
+ZTUN_WRAP=$PWD/wrap.sh REPS=1 MODES=zudp-secure SKIP_WG=1 ./run.sh
+perf script -i za.data | inferno-collapse-perf | inferno-flamegraph > za.svg
+```
+
+### Where one TCP flow spends its time
+
+One iperf3 flow, zudp-secure with AES-256-GCM and ring, parallel decryption on, 8 s of
+TCP1 (about 8 Gb/s), per-thread CPU from `/proc` and `pidstat`:
+
+- Receiving end: 275 % CPU, two thirds of it in the kernel.  The busiest thread (74 %,
+  67 % system) is the one writing packets to the TUN device: one `write` per packet, and
+  the kernel delivers each packet to the TCP socket of iperf3 inside that call.  The
+  three decryption threads use 18 % each; tokio workers 30–45 % each, with 15–25 k
+  wake-ups per second per thread.
+- Sending end: 220 % CPU spread over five workers (35–45 % each, 40–55 k wake-ups per
+  second each) and the main thread (28 %, 130–170 k wake-ups per second); one TUN `read`
+  per packet.
+- In user space (`cycles:u`), nothing dominates: AES-GCM is 15 % of the receiver's user
+  time and 13 % of the sender's, the engine loop 25–30 %, tokio parking and waking about
+  20 %, session lookups 5 %.  Under `strace -c` (10× slower, so only the mix counts) the
+  receiver's calls are futex, `sched_yield` (idle rayon threads), one `write` per packet
+  and `sendmsg`; the sender's are futex and one TUN `read` per packet.
+
+No single thread is saturated, so one flow is bound by the per-packet path through the
+kernel (one TUN syscall per packet each way, plus wake-ups between the stages), not by
+zudp's crypto or framing.  The fix that would move it is in the tunnel, not in zudp: TUN
+offloads (`IFF_VNET_HDR` with TSO/GRO, as wireguard-go and Tailscale use) to read and
+write 64 KB super-packets instead of 1380-byte packets.
+
+TCP1 stays bimodal (about 8 or about 11 Gb/s per run) with one TUN queue, with inline
+decryption, and with everything pinned to one CCD of this two-CCD Ryzen 9 9950X3D, so it
+does not come from the queue choice, from decryption, or from crossing CCDs alone.
+Pinning does matter for several flows: with the whole benchmark pinned to one CCD
+(`taskset -c 0-7,16-23 ./run.sh`) TCP4 rises to 19–20 Gb/s (V-cache CCD) and 16–18 Gb/s
+(other CCD), from 12–13 Gb/s unpinned.

@@ -9,6 +9,7 @@
 #   NETEM    netem args applied to both veth ends, e.g. "delay 10ms loss 0.5%"
 #   DUR      seconds per iperf3 run (default 10)
 #   OUT      results directory
+#   ZTUN_WRAP command ztun runs under, e.g. a profiler: `$ZTUN_WRAP ztun <tun> ...`
 set -u
 
 # Resolve every tool now: /run is replaced by a tmpfs below (wireguard UAPI
@@ -67,9 +68,9 @@ measure() { # name dst
 # tunnel process: stop tunnels by exact process name instead.
 run_ztun() { # mode
   local m=$1
-  A $ZTUN za $m listen 5000 & local a=$!
+  A ${ZTUN_WRAP:-} $ZTUN za $m listen 5000 & local a=$!
   $SLEEP 0.3
-  B $ZTUN zb $m connect 10.0.0.1:5000 & local b=$!
+  B ${ZTUN_WRAP:-} $ZTUN zb $m connect 10.0.0.1:5000 & local b=$!
   $SLEEP 1
   cfg_if A za 10.9.0.1; cfg_if B zb 10.9.0.2
   $SLEEP 0.5
