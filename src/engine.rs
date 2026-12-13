@@ -1071,31 +1071,51 @@ fn seal_with(
     Some(plain.freeze())
 }
 
-/// Seal, in place, the plaintext frame that fills `buf` from `start` to its end: the
-/// ciphertext replaces it and the tag and `Secure` trailer are appended.  Without a
-/// keypair the frame stays as it is.  `false` when it must not leave (a secured socket
-/// without a session, or a key out of nonces).
-pub(crate) fn seal_tail(
-    inner: &EngineInner,
-    peer: &PeerState,
-    buf: &mut BytesMut,
-    start: usize,
-) -> bool {
+/// How the frames of one batch to a peer are sealed, decided once for the batch.
+pub(crate) enum Sealer {
+    /// No keypair on this socket: frames go out as they are.
+    Plain,
+    /// The peer's current key.
     #[cfg(feature = "security")]
-    if let Some(channel) = peer.keys.read().current.as_ref() {
-        let Some(plain) = buf.get_mut(start..) else {
-            return false;
-        };
-        let Some((nonce, tag)) = channel.seal_in_place(plain) else {
-            tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "session used up its nonces — frame dropped");
-            return false;
-        };
-        buf.extend_from_slice(&tag);
-        crate::frame::put_secure_trailer(buf, nonce, channel.remote_index());
-        return true;
+    Key(Arc<crate::security::SecureChannel>),
+}
+
+impl Sealer {
+    /// `None` when nothing may be sent to `peer`: a secured socket without a session.
+    pub(crate) fn for_peer(inner: &EngineInner, peer: &PeerState) -> Option<Self> {
+        #[cfg(feature = "security")]
+        if let Some(key) = peer.sending_key() {
+            return Some(Self::Key(key));
+        }
+        let _ = peer;
+        (!inner.secured()).then_some(Self::Plain)
     }
-    let _ = (peer, buf, start);
-    !inner.secured()
+
+    /// Seal, in place, the plaintext frame that fills `buf` from `start` to its end: the
+    /// ciphertext replaces it and the tag and `Secure` trailer are appended.  `false` when
+    /// the key is used up or expired.
+    #[cfg_attr(
+        not(feature = "security"),
+        allow(unused_variables, reason = "only a key uses the buffer")
+    )]
+    pub(crate) fn seal_tail(&self, buf: &mut BytesMut, start: usize) -> bool {
+        match self {
+            Self::Plain => true,
+            #[cfg(feature = "security")]
+            Self::Key(channel) => {
+                let Some(plain) = buf.get_mut(start..) else {
+                    return false;
+                };
+                let Some((nonce, tag)) = channel.seal_in_place(plain) else {
+                    tracing::warn!(target: "zudp::engine", "session key used up or expired — frame dropped");
+                    return false;
+                };
+                buf.extend_from_slice(&tag);
+                crate::frame::put_secure_trailer(buf, nonce, channel.remote_index());
+                true
+            }
+        }
+    }
 }
 
 /// Recover from tail loss on a reliable stream.

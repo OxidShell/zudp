@@ -1176,7 +1176,16 @@ impl Inner {
             return Ok(());
         };
         let mtu = self.payload_mtu(&peer);
-        let mut batch = DatagramBatch::default();
+        let sealer =
+            engine::Sealer::for_peer(&self.engine, &peer).ok_or(Error::NoSession { peer: dest })?;
+        let msgs = msgs.into_iter();
+        let mut batch = DatagramBatch {
+            // Sized for the batch up front: growing it would copy everything sealed so far.
+            buf: BytesMut::with_capacity(
+                msgs.size_hint().0.max(1) * (mtu + frame::DATAGRAM_OVERHEAD),
+            ),
+            lens: Vec::with_capacity(msgs.size_hint().0),
+        };
         for msg in msgs {
             let start = batch.buf.len();
             batch
@@ -1192,7 +1201,7 @@ impl Inner {
                 continue;
             }
             batch.buf.put_u8(frame::TYPE_DATAGRAM);
-            if !engine::seal_tail(&self.engine, &peer, &mut batch.buf, start) {
+            if !sealer.seal_tail(&mut batch.buf, start) {
                 return Err(Error::NoSession { peer: dest });
             }
             batch.lens.push(batch.buf.len() - start);
@@ -1241,7 +1250,6 @@ impl Inner {
 }
 
 /// Sealed datagrams queued back to back for one destination.
-#[derive(Default)]
 struct DatagramBatch {
     buf: BytesMut,
     /// Length of each datagram in `buf`, in order.
