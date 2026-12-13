@@ -25,6 +25,8 @@ discovery = ["dep:if-addrs"]
 security = ["dep:snow", "dep:ring", "dep:zeroize"]
 # Lets a socket act as a public relay node for clients behind NAT.
 relay = ["security"]
+# Hidden hooks for the `datapath` benchmark; not a stable API.
+bench-internals = ["security"]
 
 [dependencies]
 tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "macros", "time", "io-util"] }
@@ -71,6 +73,11 @@ required-features = ["relay"]
 [[bench]]
 name = "zudp"
 harness = false
+
+[[bench]]
+name = "datapath"
+harness = false
+required-features = ["bench-internals"]
 
 [[example]]
 name = "ping_pong"

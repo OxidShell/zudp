@@ -36,6 +36,9 @@
 //! is a `PeerAddr::Relayed` handle that stays the same whichever path its traffic takes.
 
 mod addr;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_support;
 mod cc;
 mod codec;
 #[cfg(feature = "discovery")]
