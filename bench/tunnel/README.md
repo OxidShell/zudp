@@ -28,6 +28,66 @@ NETEM="delay 10ms loss 0.5%" ./run.sh            # WAN-like path on both veth en
 Kernel WireGuard is not covered: creating a `wireguard` link needs the module
 loaded, which an unprivileged run cannot do.
 
-The table prints medians across reps. All tunnels share the TUN MTU (1380) and
-one packet per syscall on the TUN side, so on the same host the ceiling is the
-TUN path, not the network; compare against `raw` and the WireGuard rows.
+The table prints medians across reps. All tunnels share the TUN MTU (1380). The
+ztun modes read and write the TUN device one packet per syscall, from
+`ZTUN_QUEUES` (default 4 in `run.sh`) multi-queue file descriptors, each with
+its own sending and writing task; every ztun mode gets the same queues.
+`raw` sends one datagram per syscall and is the naive floor, not a ceiling: the
+zudp modes batch (`send_unreliable_many` with UDP GSO, `recvmmsg` with GRO).
+boringtun uses one queue; wireguard-go uses its own TUN code, which already
+offloads segmentation (TSO/GRO). On the same host the ceiling is the TUN path,
+not the network.
+
+## Results
+
+32-core host, same machine, TUN MTU 1380, medians of 3 × 10 s, AES-256-GCM
+negotiated by zudp (the CPU has AES-NI; WireGuard is always ChaCha20-Poly1305):
+
+```sh
+REPS=3 DUR=10 ./run.sh
+```
+
+| impl | ping idle ms | ping load ms | TCP1 Gb/s | TCP4 Gb/s |
+|---|---|---|---|---|
+| raw UDP | 0.075 | 0.65 | 6.54 | 6.70 |
+| zudp plain | 0.075 | 0.48 | 8.86 | 14.84 |
+| **zudp secure** | 0.083 | **0.29** | **11.03** | **11.75** |
+| zudp reliable | 0.084 | 0.26 | 4.84 | 5.71 |
+| zudp secure reliable | 0.087 | 0.28 | 4.29 | 5.65 |
+| boringtun | 0.054 | 0.88 | 3.54 | 3.38 |
+| wireguard-go | 0.088 | 1.62 | 4.11 | 4.07 |
+
+zudp secure moves 2.7× wireguard-go's and 3.1× boringtun's TCP throughput with
+a third of wireguard-go's latency under load. Before this round (same host and
+harness, one task per tunnel, one packet per syscall) zudp secure did 2.32 Gb/s
+with 1.76 ms under load.
+
+The same with a WAN-like path, 10 ms delay and 0.5 % loss on each veth end,
+medians of 2 × 10 s:
+
+```sh
+NETEM="delay 10ms loss 0.5%" REPS=2 DUR=10 ./run.sh
+```
+
+| impl | ping idle ms | ping load ms | ping loss % | TCP1 Gb/s | TCP4 Gb/s |
+|---|---|---|---|---|---|
+| veth, no tunnel | 20.13 | 20.01 | 1.0 | 0.08 | 9.17 |
+| raw UDP | 20.11 | 20.07 | 6.4 | 0.49 | 1.00 |
+| zudp plain | 20.12 | 20.14 | 0.9 | 0.04 | 13.24 |
+| **zudp secure** | 20.14 | **20.11** | 1.3 | 0.04 | **11.69** |
+| zudp reliable | 20.75 | 62.83 | 81.0 | — | — |
+| zudp secure reliable | 20.55 | 84.39 | 80.5 | — | — |
+| boringtun | 20.09 | 20.06 | 0.9 | 0.01 | 0.99 |
+| wireguard-go | 20.12 | 20.13 | 0.7 | 0.01 | 0.04 |
+
+Read the throughput columns with care: netem drops and delays whole kernel
+packets, and a UDP GSO send (zudp, and the veth baseline's TSO) is one kernel
+packet for up to ~45 datagrams until the veth peer, so batched senders see far
+fewer loss events per byte than one-datagram-per-syscall senders. One cubic
+flow at 20 ms RTT and 0.5 % loss is loss-bound below 0.1 Gb/s whatever the
+tunnel; TCP4 numbers swing widely between runs. The latency columns are the
+meaningful part.
+
+Unreliable tunnels add no latency over the path; the reliable modes run TCP
+over a reliable stream and stall under loss, as expected: reliable streams are
+for control traffic, not for carrying a tunnel.
