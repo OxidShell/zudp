@@ -91,6 +91,8 @@ pub struct DiscoveryConfig<M = ()> {
     pub(crate) broadcast_addr: Ipv4Addr,
     pub(crate) peer_ttl: Option<Duration>,
     pub(crate) probes: ProbePlan,
+    /// Advertisers answer probes from public addresses too, not only from the LAN.
+    pub(crate) answer_public: bool,
     pub(crate) meta: M,
 }
 
@@ -127,6 +129,7 @@ impl DiscoveryConfig<()> {
             broadcast_addr: Ipv4Addr::BROADCAST,
             peer_ttl: None,
             probes: ProbePlan::default(),
+            answer_public: false,
             meta: (),
         }
     }
@@ -154,6 +157,7 @@ impl<M> DiscoveryConfig<M> {
             broadcast_addr: self.broadcast_addr,
             peer_ttl: self.peer_ttl,
             probes: self.probes,
+            answer_public: self.answer_public,
             meta,
         }
     }
@@ -217,6 +221,18 @@ impl<M> DiscoveryConfig<M> {
     #[must_use]
     pub fn probe_targets(mut self, targets: impl IntoIterator<Item = SocketAddr>) -> Self {
         self.probes.extra.extend(targets);
+        self
+    }
+
+    /// Whether an advertiser answers probes from public addresses (default: off).
+    ///
+    /// Off, it answers only loopback, private (RFC 1918, IPv6 ULA) and link-local
+    /// sources: a beacon is larger than the probe that asks for it, so an advertiser
+    /// reachable from the internet would otherwise reflect traffic at any forged source.
+    /// Either way each source gets at most [`BEACONS_PER_SEC`] beacons per second.
+    #[must_use]
+    pub fn answer_public_sources(mut self, enabled: bool) -> Self {
+        self.answer_public = enabled;
         self
     }
 }
@@ -528,9 +544,12 @@ impl Discovery {
 
         let jh = tokio::spawn(run_advertise(
             socket,
-            cfg.app_id.raw(),
-            cfg.data_port,
-            crate::peer::random_u64(),
+            Advertised {
+                app_id: cfg.app_id.raw(),
+                data_port: cfg.data_port,
+                instance: crate::peer::random_u64(),
+                answer_public: cfg.answer_public,
+            },
             meta_arc,
         ));
         Ok(AdvertiseHandle {
@@ -647,13 +666,41 @@ async fn recv_datagram(socket: &UdpSocket) -> std::io::Result<(BytesMut, SocketA
     Ok((buf, addr))
 }
 
-async fn run_advertise<M: Encode + Send + Sync + 'static>(
-    socket: Arc<UdpSocket>,
+/// Beacons an advertiser sends one source address per second at most.
+pub const BEACONS_PER_SEC: f64 = 10.0;
+
+/// What an advertiser announces, and to whom.
+struct Advertised {
     app_id: u64,
     data_port: u16,
     instance: u64,
+    answer_public: bool,
+}
+
+/// `true` for sources on this host or its local networks: loopback, private (RFC 1918,
+/// IPv6 unique local) and link-local addresses.
+fn lan_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => lan_source(IpAddr::V4(v4)),
+            None => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+        },
+    }
+}
+
+async fn run_advertise<M: Encode + Send + Sync + 'static>(
+    socket: Arc<UdpSocket>,
+    advertised: Advertised,
     meta: Arc<RwLock<M>>,
 ) {
+    let Advertised {
+        app_id,
+        data_port,
+        instance,
+        answer_public,
+    } = advertised;
+    let mut budget = crate::rate::RateLimiter::new(BEACONS_PER_SEC, BEACONS_PER_SEC);
     // Never exits on its own: one bad datagram or a transient socket error must not
     // silently end advertising while the handle still looks alive.
     loop {
@@ -677,7 +724,11 @@ async fn run_advertise<M: Encode + Send + Sync + 'static>(
         else {
             continue;
         };
-        if pid != app_id || proto_ver != PROTO_VER {
+        if pid != app_id
+            || proto_ver != PROTO_VER
+            || !(answer_public || lan_source(from.ip()))
+            || !budget.allow(from.ip())
+        {
             continue;
         }
 
@@ -715,4 +766,29 @@ fn interface_broadcasts() -> impl Iterator<Item = Ipv4Addr> {
             if_addrs::IfAddr::V4(v4) => v4.broadcast,
             if_addrs::IfAddr::V6(_) => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_networks_count_as_lan_sources() {
+        for local in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.20",
+            "169.254.3.4",
+            "::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:192.168.0.2",
+        ] {
+            assert!(lan_source(local.parse().unwrap()), "{local}");
+        }
+        for public in ["8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:1.1.1.1"] {
+            assert!(!lan_source(public.parse().unwrap()), "{public}");
+        }
+    }
 }

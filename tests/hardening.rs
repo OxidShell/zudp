@@ -984,3 +984,33 @@ async fn a_conn_learns_its_session_ended_however_many_events_follow() {
         "{ended:?}"
     );
 }
+
+#[cfg(feature = "discovery")]
+#[tokio::test]
+async fn an_advertiser_answers_one_source_within_a_budget() {
+    let port = common::free_port();
+    let _ad = zudp::Discovery::advertise(
+        zudp::DiscoveryConfig::new("hardening", 7000).discovery_port(port),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sock = UdpSocket::bind((LO, 0)).await.unwrap();
+    let mut probe = zudp::AppId::from("hardening").raw().to_be_bytes().to_vec();
+    probe.extend_from_slice(&2u16.to_be_bytes());
+    probe.push(0x07);
+    for _ in 0..200 {
+        sock.send_to(&probe, (LO, port)).await.unwrap();
+    }
+    let mut beacons = 0;
+    let mut buf = [0u8; 512];
+    while timeout(Duration::from_millis(300), sock.recv_from(&mut buf))
+        .await
+        .is_ok()
+    {
+        beacons += 1;
+    }
+    assert!(
+        (1..=12).contains(&beacons),
+        "{beacons} beacons for 200 probes"
+    );
+}

@@ -77,8 +77,8 @@ pub use codec::WincodeConfig;
 pub use codec::{Decode, Encode};
 #[cfg(feature = "discovery")]
 pub use discovery::{
-    AdvertiseHandle, AppId, DISCOVERY_PORT, DiscoveredPeer, Discovery, DiscoveryConfig,
-    DiscoveryEvent, ScanStream,
+    AdvertiseHandle, AppId, BEACONS_PER_SEC, DISCOVERY_PORT, DiscoveredPeer, Discovery,
+    DiscoveryConfig, DiscoveryEvent, ScanStream,
 };
 pub use error::Error;
 pub use event::{CloseReason, DisconnectReason, PeerEvent, PeerEvents};
