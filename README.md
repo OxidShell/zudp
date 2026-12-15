@@ -189,10 +189,20 @@ Zudp::default().rate_limit(500.0) …
 // reach the key exchange; real peers pay one extra round trip.
 Zudp::default().handshake_load_limit(1000.0) …
 
-// Peer table cap — evicts least-recently-seen peer when full.
+// Peer table cap — evicts the least recently seen of a sample of peers when full.
+// Only installed sessions count: an IK session waits aside until its first frame
+// proves its address, so one-way initiations cannot push peers out.
 Zudp::default().max_peers(512) …
 
+// Per peer: streams with receive state (default 1 024) and received bytes held out of
+// order, for the application or in incomplete messages (default 16 MiB).
+Zudp::default().max_recv_streams(256).recv_buffer(4 << 20) …
+
 ```
+
+Every per-source limiter tracks at most 65 536 sources; beyond that, untracked sources share one budget. The address of an installed secure session gets a handshake budget of its own, so rekeys of many sessions behind one NAT address never starve. A Nack lists at most 128 sequence numbers, and each NACKed frame is resent at most once per half round trip. `MtuAck` replies are limited to 10 per second per source network.
+
+Logs at `info`, `warn` and `error` never carry peer addresses; those appear only at `debug` and `trace`.
 
 Relay nodes add their own limits; see [Relay node](#relay-node).
 
@@ -236,7 +246,7 @@ let conn = Zudp::default()
 
 Keys rotate every 2 minutes like WireGuard's (`rekey_after` to change it): a one round trip IK handshake in the background replaces only the keys — streams and state carry on, no event is emitted and no frame is lost — and no key is ever used past 1.5 × that age or 2^64 − 2^13 − 1 frames.
 
-The Noise handshake and one authenticated round trip complete inside `connect()` — both ends hold the session before the first `send()`. A multi-peer socket opens sessions with `socket.connect(addr)` the same way. Lost handshake datagrams are retransmitted; `connect()` fails with `Error::HandshakeTimeout` after `handshake_timeout` (default 5 s) and with `Error::KeyMismatch` when a pinned key does not match. Once the channel is established, **all** data — including unreliable datagrams — is wrapped in `Secure`; only handshake, discovery and MTU-probe frames travel in plaintext. A socket with a keypair drops plaintext data and returns `Error::NoSession` instead of sending in the clear. This includes Ping/Pong keepalives (which carry session IDs) and Nack frames (which expose sequence timing) — encrypting them prevents replay-based migration attacks and traffic analysis. NACK retransmits re-encrypt the original plaintext with a fresh nonce; the old ciphertext is never re-sent. Every secure session keeps an 8 192-bit anti-replay window: a replayed datagram is dropped, whatever it carries. A replayed IK initiation opens nothing: initiations carry a timestamp that must grow.
+The Noise handshake and one authenticated round trip complete inside `connect()` — both ends hold the session before the first `send()`. A multi-peer socket opens sessions with `socket.connect(addr)` the same way. Lost handshake datagrams are retransmitted; `connect()` fails with `Error::HandshakeTimeout` after `handshake_timeout` (default 5 s) and with `Error::KeyMismatch` when a pinned key does not match. Once the channel is established, **all** data — including unreliable datagrams — is wrapped in `Secure`; only handshake, discovery and MTU-probe frames travel in plaintext. A socket with a keypair drops plaintext data and returns `Error::NoSession` instead of sending in the clear. This includes Ping/Pong keepalives (which carry session IDs) and Nack frames (which expose sequence timing) — encrypting them prevents replay-based migration attacks and traffic analysis. NACK retransmits re-encrypt the original plaintext with a fresh nonce; the old ciphertext is never re-sent. Every secure session keeps an 8 192-bit anti-replay window: a replayed datagram is dropped, whatever it carries. A replayed IK initiation opens nothing: initiations carry a timestamp that must grow, and a session opened by one IK message is only installed (`Connected`, replacing any session at that address) once a frame under its keys proves the initiator receives there. `connect_with_key` returns only with a session authenticated by exactly the requested key.
 
 The transport AEAD runs on [ring](https://crates.io/crates/ring) by default. The `aws-lc-rs` feature switches it, the cookie MAC and the random numbers to [AWS-LC](https://crates.io/crates/aws-lc-rs) instead; it is additive (with both compiled, AWS-LC is used) and the wire format is the same, so either end can use either. Building AWS-LC needs a C compiler (clang or gcc), and CMake on targets without prebuilt support.
 
@@ -255,7 +265,7 @@ let keys = socket.allowed_keys();            // Some(list), or None when any key
 
 A revoked key's sessions end immediately on both sides, whatever path they take (direct, relayed, punched): the peer gets an authenticated `Close` and reports `Closed(Removed)`, the socket reports `Disconnected { reason: Removed }`, and its handshakes in progress fail. The default stays `KeyPolicy::AcceptAny`; there these methods fail with `Error::NoAllowlist` instead of silently restricting the socket. The same methods exist on `ZudpSender` (for a `ZudpConn`, use `conn.sender()`). Local policy only, nothing changes on the wire.
 
-`handshake_mode(HandshakeMode::IkOnly)` makes a socket silent to anyone who does not already hold its static key, like a WireGuard peer. An XX first message would otherwise be answered with the responder's static key (encrypted only to the scanner's ephemeral key) and hold state until the third message; in IK-only mode it gets no answer, not even a cookie, and is only counted (`dropped_xx_initiations`). Peers connect with `connect_with_key` or through a relay with `connect_via`, pins are still checked on every initiation, and the socket itself fails `connect()` without a key with `Error::KeyRequired`. Nothing changes on the wire. A session opened with IK is re-opened with IK when the responder lost it (it restarted), so an IK-only responder gets its peers back after a restart.
+`handshake_mode(HandshakeMode::IkOnly)` makes a socket silent to anyone who does not already hold its static key, like a WireGuard peer. An XX first message would otherwise be answered with the responder's static key (encrypted only to the scanner's ephemeral key) and hold state until the third message; in IK-only mode it gets no answer, not even a cookie, and is only counted (`dropped_xx_initiations`); nor do `MtuProbe`s or frames for unknown sessions from anyone without a session. Peers connect with `connect_with_key` or through a relay with `connect_via`, pins are still checked on every initiation, and the socket itself fails `connect()` without a key with `Error::KeyRequired`. Nothing changes on the wire. An IK-only responder that restarted does not tell its peers (it tells strangers nothing); they find out by their peer timeout and connect again with IK.
 
 ## LAN discovery
 
@@ -288,7 +298,9 @@ let peer = stream.next().await?;
 // connect to peer.data_addr via Zudp::connect
 ```
 
-`DiscoveryConfig` builder: `.discovery_port(u16)`, `.probe_interval(Duration)`, `.peer_ttl(Duration)`, `.probe_loopback(bool)`, `.probe_interfaces(bool)`, `.probe_targets(addrs)`.
+`DiscoveryConfig` builder: `.discovery_port(u16)`, `.probe_interval(Duration)`, `.peer_ttl(Duration)`, `.probe_loopback(bool)`, `.probe_interfaces(bool)`, `.probe_targets(addrs)`, `.answer_public_sources(bool)`.
+
+An advertiser answers only probes from loopback, private and link-local addresses unless `answer_public_sources(true)`, and at most `BEACONS_PER_SEC` (10) per second per source: a beacon is larger than a probe, so an advertiser reachable from the internet would otherwise reflect traffic.
 Scans probe `255.255.255.255`, `127.0.0.1` and each interface's directed broadcast, plus any extra targets: same-host apps are found even where the OS blocks LAN broadcast (macOS Local Network privacy), and hosts on networks that drop broadcast can be asked by unicast.
 `ScanStream::next_event()` yields `DiscoveryEvent::{Found, Updated, Lost, ProbeFailed}`: a peer that restarts (new `instance`) or changes its metadata is reported again, one that stops answering for `peer_ttl` is reported lost, and a probe target that cannot be sent to is reported once without ending the scan.
 `AppId` is derived from the app name string via a stable FNV-1a hash.
@@ -363,7 +375,7 @@ The relay **can**: drop, delay or reorder traffic (a denial of service any on-pa
 
 ## Network migration
 
-When a peer's address changes (Wi-Fi → mobile, DHCP renew, VPN toggle, NAT rebinding), the session follows it: secure sessions by the session index in every encrypted frame, plain sessions by the engine instance id in keepalive Pings. The other side emits `PeerEvent::Migrated` — no reconnect, no application-level handling required.
+When a peer's address changes (Wi-Fi → mobile, DHCP renew, VPN toggle, NAT rebinding), the session follows it: secure sessions by the session index in every encrypted frame, plain sessions by the engine instance id in keepalive Pings. The other side emits `PeerEvent::Migrated` — no reconnect, no application-level handling required. A secure session only moves once the new address answered an encrypted `PathChallenge` sent to it (one round trip; frames arriving meanwhile are delivered under the old address), so nobody holding or replaying the session can aim its traffic at another host.
 
 ## Reconnects and peer lifecycle
 
@@ -383,15 +395,21 @@ while let Ok(event) = events.recv().await {
 
 - A peer silent for `peer_timeout` (default 3 × keepalive) is dropped; `ZudpConn::recv()` then fails with `Error::PeerTimeout`.
 - A remote that restarts on the same address gets a fresh session (`Reset`) instead of having its frames discarded as stale.
-- If a secure server restarts, a connected client re-handshakes automatically and emits `Reset`.
+- If a secure server restarts, a connected client re-handshakes automatically and emits `Reset` (an IK-only server says nothing to strangers, so its clients notice by their peer timeout instead).
 - `remove_peer(addr)` drops a peer immediately.
-- Secure sessions end gracefully: `remove_peer` and dropping the socket send the peer a few authenticated `Close` frames (best effort, no retransmission), so it drops the session at once with `DisconnectReason::Closed(CloseReason::Removed | Shutdown)` instead of waiting for `peer_timeout`, and `ZudpConn::recv()` fails with `Error::PeerClosed`. A conn whose own socket drops the session (removed, a revoked key, evicted) fails with `Error::PeerRemoved`, and one whose relayed peer becomes unreachable with `Error::Unreachable`. A `Close` is only accepted inside the session it ends: a plaintext or forged one is dropped, and one replayed against a later session with the same peer ends nothing. Plain sockets have no close.
+- Secure sessions end gracefully: `remove_peer` and dropping the socket send the peer a few authenticated `Close` frames (best effort, no retransmission), so it drops the session at once with `DisconnectReason::Closed(CloseReason::Removed | Shutdown)` instead of waiting for `peer_timeout`, and `ZudpConn::recv()` fails with `Error::PeerClosed`. A conn whose own socket drops the session (removed, a revoked key, evicted) fails with `Error::PeerRemoved`, and one whose relayed peer becomes unreachable with `Error::Unreachable`. A `Close` is only accepted inside the session it ends: a plaintext or forged one is dropped, and one replayed against a later session with the same peer ends nothing. Plain sockets have no close. `ZudpConn::recv()` learns the end from the peer's own state, so it never misses it, however many events other peers produce.
 
 Direct connections work for client→server topologies where the server has a public IP. Peers that are both behind NAT connect through a relay node (see [Relay and NAT traversal](#relay-and-nat-traversal)).
 
-## Wire version 4
+## Wire version 5
 
-`WIRE_VERSION` is 4; peers on another version ignore each other's handshakes. Changes from 3:
+`WIRE_VERSION` is 5; peers on another version ignore each other's handshakes. Changes from 4:
+
+- Every Noise handshake uses the prologue `"zudp" ‖ WIRE_VERSION`, so keys of two wire versions never match whatever the version byte says.
+- An IK initiation ends with a 16-byte `mac1` keyed by the responder's static key (WireGuard's `mac1`): without it the responder does no Diffie-Hellman and sends nothing, not even a cookie.
+- Direct sessions validate a new address with `PathChallenge` / `PathResponse` before moving to it, as relayed sessions already did.
+
+Changes from 3 to 4:
 
 - Session indexes are 32 bits: a `Secure` frame carries 13 bytes of trailer plus the 16-byte tag, so a sealed datagram is 30 bytes larger than its payload (WireGuard: 32).
 - Handshake hellos carry a capability byte; sessions run AES-256-GCM when both ends have AES instructions and ChaCha20-Poly1305 otherwise (`Zudp::aes_gcm(false)` opts out, `peer_cipher` tells which one a session uses).

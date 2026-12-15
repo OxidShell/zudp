@@ -756,8 +756,10 @@ impl Zudp {
     /// WireGuard peer.  Peers reach it with [`connect_with_key`](Self::connect_with_key),
     /// relayed [`connect_via`](Self::connect_via) and the IK rekeys every session runs
     /// anyway, and pinned keys ([`pin_remote_key`](Self::pin_remote_key)) are still
-    /// checked on every initiation.  Such a socket does not start XX either:
-    /// [`connect`](Self::connect) without a key fails with [`Error::KeyRequired`].
+    /// checked on every initiation.  It also stays silent to everyone without a session in
+    /// other ways: no `MtuAck`, and no notice that a session is unknown, so after it
+    /// restarts its peers find out by their peer timeout.  Such a socket does not start XX
+    /// either: [`connect`](Self::connect) without a key fails with [`Error::KeyRequired`].
     #[cfg(feature = "security")]
     #[must_use]
     pub fn handshake_mode(mut self, mode: HandshakeMode) -> Self {

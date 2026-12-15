@@ -52,7 +52,7 @@ pub const MAX_NACK_SEQS: usize = 128;
 /// Intro(v6)    : [port: u16 BE][ip: 16 bytes][0x01][peer: 32 bytes][0x11]         (52 bytes)
 /// ```
 ///
-/// Path validation, only ever sent inside the end-to-end session of a relayed peer:
+/// Path validation, only ever sent inside a session whose remote showed up at a new address:
 ///
 /// ```text
 /// PathChallenge : [token: u64 BE][0x12]                                           (9 bytes)

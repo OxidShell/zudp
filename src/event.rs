@@ -16,8 +16,9 @@ pub(crate) const EVENT_CAPACITY: usize = 256;
 #[non_exhaustive]
 pub enum PeerEvent {
     /// A new session with `addr` exists: the Noise handshake finished, or (without
-    /// security) the first frame arrived from that address.  `key` is the remote's static
-    /// public key when security is on.
+    /// security) the first frame arrived from that address.  A session a remote opened with
+    /// one IK message is announced once its first frame arrived, which proves the remote
+    /// receives at `addr`.  `key` is the remote's static public key when security is on.
     Connected {
         addr: PeerAddr,
         key: Option<[u8; 32]>,
@@ -29,6 +30,7 @@ pub enum PeerEvent {
         key: Option<[u8; 32]>,
     },
     /// The same session is now reachable at `to` (NAT rebinding, Wi-Fi switch, new IP).
+    /// With security, only once `to` answered a path challenge sent there.
     /// Only direct peers migrate; a relayed peer keeps its handle and reports
     /// [`PathChanged`](Self::PathChanged) instead.
     Migrated { from: PeerAddr, to: PeerAddr },

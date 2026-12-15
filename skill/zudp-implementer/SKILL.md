@@ -71,8 +71,8 @@ Fragment  (0x05): [payload] [msg_id:u32] [frag_total:u16] [frag_idx:u16] [seq:u6
 Via       (0x06): [inner] [to:32B]                                                          + [0x06]  ← inside Secure only
 Probe     (0x07): [app_id:u64] [proto_ver:u16]                                               + [0x07]
 Beacon    (0x08): [meta]   [data_port:u16] [proto_ver:u16] [app_id:u64]                      + [0x08]
-Handshake (0x09): [noise_msg] [step:u8] [version:u8]                                       + [0x09]  ← security feature
-Secure    (0x0A): [ciphertext+tag] [nonce:u64] [index:u32]                                   + [0x0A]  ← security feature (wire v4)
+Handshake (0x09): [noise_msg] [mac1:16B, IK initiation only] [cookie_mac:16B if step&0x80] [step:u8] [version:u8] + [0x09]  ← security feature (wire v5)
+Secure    (0x0A): [ciphertext+tag] [nonce:u64] [index:u32]                                   + [0x0A]  ← security feature (wire v5)
 MtuProbe  (0x0B): [zeros:padding_bytes] [probe_id:u16]                                       + [0x0B]  total = padding + 3 B
 MtuAck    (0x0C): [probe_id:u16]                                                             + [0x0C]  always 3 B
 ViaFrom   (0x0E): [inner] [from:32B]                                                        + [0x0E]  ← inside Secure only
@@ -81,7 +81,7 @@ IntroReq  (0x10): [peer:32B]                                                    
 PathChal. (0x12): [token:u64]                                                              + [0x12]  ← inside Secure only
 PathResp. (0x13): [token:u64]                                                              + [0x13]  ← inside Secure only
 Close     (0x15): [reason:u8]                                                               + [0x15]  ← inside Secure only (1 removed, 2 shutdown)
-SessUnkn. (0x0D): [index:u32]                                                               + [0x0D]  ← security feature (wire v4)
+SessUnkn. (0x0D): [index:u32]                                                               + [0x0D]  ← security feature (wire v5)
 Intro     (0x11): [port:u16] [ip:4B|16B] [0x00 v4|0x01 v6] [peer:32B]                       + [0x11]  ← inside Secure only
 ```
 
@@ -142,7 +142,7 @@ on recv(stream_id, seq, payload):
   (they arrive in order because they go through the reliability layer first).  Concatenate
   when all slots are full, in index order.
 - Maximum fragments per message: 65 535 (`u16::MAX`).
-- **Fragment bomb mitigation** (mandatory): reject Fragment frames where `frag_total > MAX_FRAG_RECV` (1 024) before allocating any slot array. Also cap concurrent incomplete assemblies per (peer, stream) at `MAX_CONCURRENT_ASSEMBLIES` (64); drop new assemblies beyond the cap. Without these limits an adversary can exhaust memory by sending Fragment frames with `frag_total = 65535` and never completing them.
+- **Fragment bomb mitigation** (mandatory): reject Fragment frames where `frag_total > MAX_FRAG_RECV` (1 024) before allocating any slot array, and drop a fragment whose `frag_total` differs from the one its message started with (indexing a smaller slot array with it is a crash). Also cap concurrent incomplete assemblies per (peer, stream) at `MAX_CONCURRENT_ASSEMBLIES` (64); drop new assemblies beyond the cap. Without these limits an adversary can exhaust memory by sending Fragment frames with `frag_total = 65535` and never completing them.
 
 ### Keepalives
 - Send Ping when no outbound frame has been sent for `keepalive_interval` (default 5 s).
@@ -212,6 +212,8 @@ if tokens < 0: suggest_sleep = min(−tokens / pacing_rate, 10 ms)
 - Secure frames carry an anti-replay window (RFC 6479 bitmap of 8 192 bits).
 
 ### Network Migration
+- Secure sessions: a Secure frame finds its session by index from any address and is delivered, but the session only moves to a new address after a `PathChallenge { token }` sent there inside the session comes back as a `PathResponse { token }` from there; nothing but the challenge goes to the unvalidated address.  Answer every `PathChallenge` with a `PathResponse` to the address it came from.
+- Plain sessions (no security):
 - Each peer has a random `my_session_id` included in every outgoing Ping/Pong.
 - Maintain `sessions: HashMap<session_id, peer>`.  On Ping/Pong, store `their_session_id`.
 - On Ping from unknown address `new_addr` with known `session_id`:
@@ -249,7 +251,8 @@ Scanner:
 Advertiser:
   1. bind discovery socket
   2. loop recv_from
-  3. on Probe(app_id, proto_ver) where both match:
+  3. on Probe(app_id, proto_ver) where both match, from a loopback / private / link-local
+     source (unless configured to answer public ones), within a per-source budget (10/s):
        encode meta with the active codec
        send Beacon(app_id, proto_ver=1, data_port, meta) → unicast back to probe.from
 ```
@@ -309,12 +312,16 @@ Do not mark the implementation done until every item passes.
 - [ ] Two advertisers: scanner receives two distinct peers.
 - [ ] Mismatched `app_id`: scanner does not surface the peer.
 
-### Security / Noise (if implemented, wire v4)
+### Security / Noise (if implemented, wire v5)
 - [ ] Noise XX handshake completes (3 messages exchanged): initiator → msg1, responder → msg2, initiator → msg3; msg1/msg2 payloads are hellos `[index: u32][caps: u8]`.
 - [ ] Cipher: AES-256-GCM when both hellos set capability bit 0, ChaCha20-Poly1305 otherwise; transport keys are the two halves of the Noise split, nonce = 4 zero bytes + counter (LE for ChaCha, BE for AES).
 - [ ] Noise IK (steps 4 and 5) completes in one round trip when the initiator knows the responder key; the initiation carries `[hello][timestamp: u64][rekeys: u32]`; a replayed initiation opens nothing.
 - [ ] Rekey: after `rekey_after` the key initiator runs IK with `rekeys` = the session's remote index; responder stages the new key and only sends with it after a frame arrives under it; no frame is lost; keys die at 1.5 × `rekey_after`.
-- [ ] Under load (initiations above the limit) the responder answers with `CookieReply` (0x14) and the initiator resends with the cookie MAC (step bit 7).
+- [ ] Every handshake uses the Noise prologue `"zudp" ‖ WIRE_VERSION` (5 bytes).
+- [ ] An IK initiation ends with `mac1 = HMAC-SHA256("zudp/5 mac1" ‖ responder static key, noise msg)[..16]`; a responder drops one with a wrong `mac1` before any DH or cookie.
+- [ ] Under load (initiations above the limit) the responder answers with `CookieReply` (0x14) and the initiator resends with the cookie MAC (step bit 7); only initiations whose Noise message is at least 32 B get one.
+- [ ] A responder holds an IK session aside until a frame under its keys arrives; only then it becomes the peer at that address (one-way initiations evict nobody and replace no session).
+- [ ] A forged handshake reply is ignored without losing the initiator's state; a second, different XX msg1 from an address gets its own half-open state; a dial is settled only by a session with the key it dialed.
 - [ ] `connect()` (or equivalent) **blocks until all 3 messages complete** — the caller cannot send before encryption is active.
 - [ ] After handshake, send a reliable message; it arrives decrypted on the other side.
 - [ ] NACK retransmit re-encrypts with a **fresh nonce** (no nonce reuse).
@@ -324,7 +331,7 @@ Do not mark the implementation done until every item passes.
 - [ ] Key pinning (wrong key): `connect()` never returns (or times out) when the pinned key does not match.
 - [ ] Key pinning (no pin): any valid peer is accepted when no key is pinned.
 - [ ] Key allowlist (local policy, optional): keys can be allowed, revoked and replaced at runtime under an explicit restricted mode; revoking ends that key's sessions at once with a `Close`, and a handshake finishing during the revocation does not survive it.
-- [ ] IK-only mode (local policy, optional): an XX msg1 gets no reply at all (no msg2, no cookie) and leaves no state; IK from a peer that knows the key still works, and pins are checked before replying.
+- [ ] IK-only mode (local policy, optional): an XX msg1 gets no reply at all (no msg2, no cookie) and leaves no state; neither do an MtuProbe or a Secure frame for an unknown session from a source without a session; IK from a peer that knows the key still works, and pins are checked before replying.
 - [ ] Close: removing a peer or closing the socket sends a few `Close` frames sealed in the session; the receiver drops the session at once. A plaintext or unauthenticated `Close` is ignored, and one captured from an old session ends nothing in a later session with the same peer. An unknown inner frame type is dropped without touching the session.
 
 ### Access control and hardening (if implemented)
@@ -334,6 +341,9 @@ Do not mark the implementation done until every item passes.
 - [ ] Forged sender: a `ViaFrom` attributing frames to another key is dropped; replayed inner frames are delivered once.
 - [ ] Relay limits: offline and denied targets both get `Unreachable`; rate limit and max inner size drop and count.
 - [ ] Fragment bomb: Fragment frame with `frag_total > 1024` is rejected; no slot array is allocated.
+- [ ] A Nack with more than 128 sequence numbers is rejected; a frame listed many times is resent once per half round trip.
+- [ ] Per-peer receive limits: streams with receive state and bytes held (out of order, for the application, incomplete messages) are capped.
+- [ ] Every per-source limiter is bounded; a full table never grows.
 - [ ] Concurrent assembly cap: more than 64 incomplete assemblies per (peer, stream) causes the oldest to be dropped.
 - [ ] Send buffer cap: after `MAX_SENT_FRAMES_PER_STREAM` (1024) frames on one stream, the oldest entry is evicted rather than growing unboundedly.
 - [ ] `EngineStats.dropped_peer_cap` increments on each LRU eviction.

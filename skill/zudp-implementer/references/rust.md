@@ -269,7 +269,7 @@ let pkt = conn.recv().await?;
 println!("peer is now {}", conn.peer());
 ```
 
-**How it works**: each peer has a random session ID sent in every Ping/Pong.  On network change, the engine rebinds the socket and sends Pings to all known peers.  Each peer recognises the session ID from the new address and updates its routing table.
+**How it works**: with security, every encrypted frame names its session, so a peer recognises it from a new address; the session moves there once that address answered an encrypted path challenge (one round trip; frames meanwhile are delivered under the old address).  Without security each peer has a random session ID sent in every Ping/Pong.  On network change, the engine rebinds the socket and sends Pings to all known peers.
 
 **Works for:**
 - Client (behind any NAT) → Server (public IP)
@@ -314,7 +314,7 @@ End-to-end encryption using Noise: XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) for 
 IK (WireGuard's pattern, one round trip) for `connect_with_key`, relayed sessions and rekeys.
 X25519 key exchange, BLAKE2s hash; the transport is ChaCha20-Poly1305, or AES-256-GCM when both
 ends have AES instructions. Keys rotate every 2 minutes without interrupting the session.
-Mutual authentication — both endpoints verify each other.
+Mutual authentication — both endpoints verify each other. `connect_with_key` returns only with a session authenticated by exactly that key.
 
 ```rust
 use zudp::{Keypair, Zudp};
