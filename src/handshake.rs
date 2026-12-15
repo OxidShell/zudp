@@ -585,7 +585,7 @@ pub(crate) fn on_message(
         return (None, None);
     };
     if version != WIRE_VERSION {
-        tracing::warn!(target: "zudp::handshake", version, ours = WIRE_VERSION, "ignored — wire version mismatch");
+        tracing::debug!(target: "zudp::handshake", version, ours = WIRE_VERSION, "ignored — wire version mismatch");
         return (None, None);
     }
     let mut pending = inner.pending.lock();
@@ -743,12 +743,12 @@ fn respond_ik(
     };
     let key = remote_static(&hs);
     if !claimed_key_ok(from, key) {
-        tracing::warn!(target: "zudp::security", "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
+        tracing::debug!(target: "zudp::security", "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
         inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return (None, None);
     }
     if !key_allowed(inner, key) {
-        tracing::warn!(target: "zudp::security", "handshake aborted — remote key does not match pinned key");
+        tracing::debug!(target: "zudp::security", "handshake aborted — remote key does not match pinned key");
         return (None, None);
     }
     let Some(key) = key else {
@@ -946,7 +946,7 @@ fn finish_as_initiator(
     };
     let key = remote_static(&state.hs);
     if !key_allowed(inner, key) || !claimed_key_ok(from, key) || !state.settled_by(key) {
-        tracing::warn!(target: "zudp::security", "handshake aborted — remote key not accepted");
+        tracing::debug!(target: "zudp::security", "handshake aborted — remote key not accepted");
         if let Some(slot) = pending.get_mut(&from) {
             slot.fail(|| Outcome::KeyMismatch);
             slot.initiator = None;
@@ -1018,12 +1018,12 @@ fn finish_as_responder(
     }
     let key = remote_static(&state.hs);
     if !claimed_key_ok(from, key) {
-        tracing::warn!(target: "zudp::security", "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
+        tracing::debug!(target: "zudp::security", "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
         inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return (None, None);
     }
     if !key_allowed(inner, key) {
-        tracing::warn!(target: "zudp::security", "handshake aborted — remote key not accepted");
+        tracing::debug!(target: "zudp::security", "handshake aborted — remote key not accepted");
         return (None, None);
     }
     let waiter = settle_dial(pending, from, key);

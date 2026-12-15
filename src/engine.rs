@@ -418,14 +418,29 @@ impl EngineInner {
         if self.peers.len() < self.config.max_peers.max(1) {
             return;
         }
-        let Some(evict) = self
-            .peers
-            .iter()
-            .filter(|r| *r.key() != new)
-            .take(EVICTION_SAMPLE)
-            .min_by_key(|r| r.value().seen_at())
-            .map(|r| *r.key())
-        else {
+        // A sample of consecutive entries from a random point of the table: the table's
+        // order is its keys' hash order, so any peer may be in it, and a peer that happens
+        // to sit early in the table is not the only kind ever evicted.
+        let len = self.peers.len();
+        let start = crate::peer::random_u64()
+            .ok()
+            .and_then(|r| usize::try_from(r % len as u64).ok())
+            .unwrap_or(0);
+        let sample = |skip: usize, take: usize| -> Vec<(u64, PeerAddr)> {
+            self.peers
+                .iter()
+                .skip(skip)
+                .filter(|r| *r.key() != new)
+                .take(take)
+                .map(|r| (r.value().seen_at(), *r.key()))
+                .collect()
+        };
+        let mut candidates = sample(start, EVICTION_SAMPLE);
+        if candidates.len() < EVICTION_SAMPLE {
+            // Wrapped around the end of the table: the rest from its start.
+            candidates.extend(sample(0, EVICTION_SAMPLE - candidates.len()));
+        }
+        let Some((_, evict)) = candidates.into_iter().min() else {
             return;
         };
         self.evict(evict, new);
@@ -455,7 +470,8 @@ impl EngineInner {
     }
 
     fn evict(&self, evict: PeerAddr, new: PeerAddr) {
-        tracing::warn!(
+        // Counted in `dropped_peer_cap`; a stranger can cause evictions, so not a warning.
+        tracing::debug!(
             target: "zudp::engine",
             "peer cap reached — evicting least-recently-seen peer"
         );
@@ -996,7 +1012,7 @@ async fn handle_incoming(
     let frame = match Frame::decode(data) {
         Ok(f) => f,
         Err(e) => {
-            tracing::warn!(target: "zudp::engine", "bad frame: {e}");
+            tracing::debug!(target: "zudp::engine", "bad frame: {e}");
             return;
         }
     };
@@ -1239,7 +1255,7 @@ async fn dispatch_frame(
             peer.rx_bytes
                 .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if inbound_tx.try_send((payload, from, 0)).is_err() {
-                tracing::warn!(target: "zudp::engine", "inbound channel full — dropping datagram");
+                tracing::debug!(target: "zudp::engine", "inbound channel full — dropping datagram");
             }
         }
 
@@ -2862,7 +2878,7 @@ pub(crate) fn inner_frame(
         ) => None,
         Ok(frame) => Some((peer, frame)),
         Err(e) => {
-            tracing::warn!(target: "zudp::engine", "inner frame decode failed: {e}");
+            tracing::debug!(target: "zudp::engine", "inner frame decode failed: {e}");
             None
         }
     }

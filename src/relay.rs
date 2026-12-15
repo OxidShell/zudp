@@ -252,7 +252,7 @@ async fn open_relayed_secure(
         return None;
     };
     if peer.addr() != handle {
-        tracing::warn!(target: "zudp::relay", "relayed frame attributed to the wrong sender — dropped");
+        tracing::debug!(target: "zudp::relay", "relayed frame attributed to the wrong sender — dropped");
         engine.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -456,7 +456,7 @@ fn on_intro(engine: &Arc<EngineInner>, handle: PeerAddr, addr: SocketAddr) {
         return;
     }
     if !punchable(addr, relay) {
-        tracing::warn!(target: "zudp::relay", "introduction to an address we will not probe");
+        tracing::debug!(target: "zudp::relay", "introduction to an address we will not probe");
         return;
     }
     if !peer.begin_punch() {
