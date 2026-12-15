@@ -209,6 +209,21 @@ impl ZudpSender {
         self.inner.send_datagrams(msgs, peer.into()).await
     }
 
+    /// Send `msgs` to `peer` as reliable, ordered messages on stream 0 in one batch; see
+    /// [`ZudpSocket::send_many`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send_many`].
+    pub async fn send_many<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        peer: impl Into<PeerAddr>,
+    ) -> Result<(), Error> {
+        self.inner
+            .send_reliable_many(msgs, peer.into(), DEFAULT_STREAM)
+            .await
+    }
+
     /// Send `msg` to `peer` on `stream_id`.
     ///
     /// # Errors
@@ -438,8 +453,7 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use frag::fragment;
-use frame::Frame;
-use peer::PeerState;
+use peer::{PeerState, SentFrame};
 use socket::RawSocket;
 
 /// Protocol configuration, built via [`Zudp`].
@@ -1389,20 +1403,102 @@ impl Inner {
         stream_id: u16,
     ) -> Result<(), Error> {
         let seq = peer.alloc_seq(stream_id);
-        // Always store plain bytes; retransmits re-encrypt with a fresh nonce.
-        let plain_frame = Frame::Stream {
-            seq,
-            stream_id,
+        // The payload is kept as it is; retransmits frame and re-encrypt it with a fresh nonce.
+        let frame = SentFrame {
             payload,
-        }
-        .encode();
-        let (wire, dest) = routed(&self.engine, peer, &plain_frame)?;
+            trailer: frame::ReliableTrailer::Stream { seq, stream_id },
+        };
+        let (wire, dest) = routed(&self.engine, peer, frame.plain())?;
         // Track token usage; new sends are never delayed (latency budget).
         peer.cc.lock().consume(wire.len());
         self.engine.get_socket().send_to(&wire, dest).await?;
-        peer.record_sent(stream_id, seq, plain_frame, self.config.sent_buffer_frames);
+        peer.record_sent(stream_id, seq, frame, self.config.sent_buffer_frames);
         engine::arm_tail_probe(&self.engine, peer, stream_id);
         peer.mark_sent();
+        Ok(())
+    }
+
+    /// Send `msgs` to `dest` as reliable frames on `stream_id`, sealed back to back into
+    /// one buffer and handed to the kernel in runs of equal-sized datagrams.
+    async fn send_reliable_many<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        dest: PeerAddr,
+        stream_id: u16,
+    ) -> Result<(), Error> {
+        if !self.config.reliable {
+            return self.send_datagrams(msgs, dest).await;
+        }
+        let peer = self.send_peer(dest)?;
+        let Some(to) = self.engine.direct_destination(&peer) else {
+            // Through a relay every datagram is wrapped again: no batching.
+            for msg in msgs {
+                self.send_msg(&msg, dest, true, stream_id).await?;
+            }
+            return Ok(());
+        };
+        let mtu = self.payload_mtu(&peer);
+        let sealer =
+            engine::Sealer::for_peer(&self.engine, &peer).ok_or(Error::NoSession { peer: dest })?;
+        let msgs = msgs.into_iter();
+        let mut batch = DatagramBatch {
+            buf: BytesMut::with_capacity(
+                msgs.size_hint().0.clamp(1, FRAGMENTS_PER_SEND) * (mtu + FRAGMENT_OVERHEAD),
+            ),
+            lens: Vec::with_capacity(msgs.size_hint().0.min(FRAGMENTS_PER_SEND)),
+        };
+        let mut sent = Vec::with_capacity(batch.lens.capacity());
+        for msg in msgs {
+            let mut payload =
+                BytesMut::with_capacity(msg.encoded_len_hint() + frame::DATAGRAM_OVERHEAD);
+            msg.encode_into(&mut payload)?;
+            if payload.len() > mtu {
+                // Fragmented on its own, after what is already queued, in order.
+                self.flush_reliable(&mut batch, &mut sent, &peer, to, stream_id)
+                    .await?;
+                self.send_fragmented(payload.freeze(), peer.clone(), stream_id, mtu)
+                    .await?;
+                continue;
+            }
+            let seq = peer.alloc_seq(stream_id);
+            let frame = SentFrame {
+                payload: payload.freeze(),
+                trailer: frame::ReliableTrailer::Stream { seq, stream_id },
+            };
+            let start = batch.buf.len();
+            frame.put(&mut batch.buf);
+            if !sealer.seal_tail(&mut batch.buf, start) {
+                return Err(Error::NoSession { peer: dest });
+            }
+            batch.lens.push(batch.buf.len() - start);
+            sent.push((seq, frame));
+            if batch.lens.len() >= FRAGMENTS_PER_SEND {
+                self.flush_reliable(&mut batch, &mut sent, &peer, to, stream_id)
+                    .await?;
+            }
+        }
+        self.flush_reliable(&mut batch, &mut sent, &peer, to, stream_id)
+            .await?;
+        engine::arm_tail_probe(&self.engine, &peer, stream_id);
+        Ok(())
+    }
+
+    /// Send the reliable frames queued in `batch` and record them for retransmission.
+    async fn flush_reliable(
+        &self,
+        batch: &mut DatagramBatch,
+        sent: &mut Vec<(u64, SentFrame)>,
+        peer: &PeerState,
+        to: SocketAddr,
+        stream_id: u16,
+    ) -> Result<(), Error> {
+        if sent.is_empty() {
+            return Ok(());
+        }
+        // Track tokens; new sends are never delayed (latency budget).
+        peer.cc.lock().consume(batch.buf.len());
+        batch.flush(&self.engine, to).await?;
+        peer.record_sent_many(stream_id, sent.drain(..), self.config.sent_buffer_frames);
         Ok(())
     }
 
@@ -1473,28 +1569,63 @@ impl Inner {
             max: frag::MAX_FRAGMENTS,
         })?;
 
-        for (frag_idx, chunk) in (0u16..).zip(chunks) {
-            let seq = peer.alloc_seq(stream_id);
-            let plain_frame = Frame::Fragment {
+        let first_seq = peer.alloc_seqs(stream_id, u64::from(frag_total));
+        let frames = (0u16..).zip(chunks).map(|(frag_idx, payload)| {
+            let seq = first_seq + u64::from(frag_idx);
+            let trailer = frame::ReliableTrailer::Fragment {
                 msg_id,
-                frag_idx,
                 frag_total,
+                frag_idx,
                 seq,
                 stream_id,
-                payload: chunk,
+            };
+            (seq, SentFrame { payload, trailer })
+        });
+        let Some(to) = self.engine.direct_destination(&peer) else {
+            // Through a relay every datagram is wrapped again: one at a time.
+            for (seq, frame) in frames {
+                let (wire, dest) = routed(&self.engine, &peer, frame.plain())?;
+                peer.cc.lock().consume(wire.len());
+                self.engine.get_socket().send_to(&wire, dest).await?;
+                peer.record_sent(stream_id, seq, frame, self.config.sent_buffer_frames);
             }
-            .encode();
-            let (wire, dest) = routed(&self.engine, &peer, &plain_frame)?;
-            // Track tokens; new fragment sends are not delayed (65 KB burst budget
-            // covers typical game state syncs without any pacing delay).
-            peer.cc.lock().consume(wire.len());
-            self.engine.get_socket().send_to(&wire, dest).await?;
-            peer.record_sent(stream_id, seq, plain_frame, self.config.sent_buffer_frames);
+            engine::arm_tail_probe(&self.engine, &peer, stream_id);
+            return Ok(());
+        };
+        let sealer = engine::Sealer::for_peer(&self.engine, &peer)
+            .ok_or(Error::NoSession { peer: peer.addr() })?;
+        // Fragments are sealed back to back and leave in segmented sends, a run at a time
+        // so a large message never needs one buffer for all of it.
+        let mut frames = frames.peekable();
+        let mut batch = DatagramBatch {
+            buf: BytesMut::with_capacity(FRAGMENTS_PER_SEND * (mtu + FRAGMENT_OVERHEAD)),
+            lens: Vec::with_capacity(FRAGMENTS_PER_SEND),
+        };
+        let mut sent = Vec::with_capacity(FRAGMENTS_PER_SEND);
+        while frames.peek().is_some() {
+            for (seq, frame) in frames.by_ref().take(FRAGMENTS_PER_SEND) {
+                let start = batch.buf.len();
+                frame.put(&mut batch.buf);
+                if !sealer.seal_tail(&mut batch.buf, start) {
+                    return Err(Error::NoSession { peer: peer.addr() });
+                }
+                batch.lens.push(batch.buf.len() - start);
+                sent.push((seq, frame));
+            }
+            self.flush_reliable(&mut batch, &mut sent, &peer, to, stream_id)
+                .await?;
         }
         engine::arm_tail_probe(&self.engine, &peer, stream_id);
         Ok(())
     }
 }
+
+/// Fragments sealed into one buffer before it is sent: a few segmented sends' worth.
+const FRAGMENTS_PER_SEND: usize = 128;
+
+/// What a fragment adds to its chunk once on the wire: the `Fragment` header and type
+/// byte, and the sealing overhead with `security`.
+const FRAGMENT_OVERHEAD: usize = 18 + frame::DATAGRAM_OVERHEAD;
 
 /// Sealed datagrams queued back to back for one destination.
 struct DatagramBatch {
@@ -1556,9 +1687,9 @@ fn relayed_mtu(mtu: usize) -> usize {
 fn routed(
     engine: &EngineInner,
     peer: &PeerState,
-    plain: &Bytes,
+    plain: BytesMut,
 ) -> Result<(Bytes, SocketAddr), Error> {
-    engine::seal(engine, peer, plain)
+    engine::seal_owned(engine, peer, plain)
         .and_then(|wire| engine.outbound(peer, wire))
         .ok_or(Error::NoSession { peer: peer.addr() })
 }
@@ -2008,6 +2139,29 @@ impl<M> ZudpSocket<M> {
         self.inner.send_datagrams(msgs, peer.into()).await
     }
 
+    /// Send `msgs` to `peer` as reliable, ordered messages on stream 0 in one batch.
+    ///
+    /// Each message is delivered exactly as [`send`](Self::send) would deliver it, in
+    /// order, but the frames are sealed back to back into one buffer and handed to the
+    /// kernel together, one system call per run of equal-sized datagrams where UDP GSO is
+    /// available.  A message above the MTU is fragmented in its place in the order.
+    /// Through a relay the frames go one at a time.
+    ///
+    /// # Errors
+    /// As [`send`](Self::send); messages before a failure may have been sent.
+    pub async fn send_many(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        peer: impl Into<PeerAddr>,
+    ) -> Result<(), Error>
+    where
+        M: Encode,
+    {
+        self.inner
+            .send_reliable_many(msgs, peer.into(), DEFAULT_STREAM)
+            .await
+    }
+
     /// Receive the next message from any peer on any stream.
     ///
     /// # Errors
@@ -2256,6 +2410,18 @@ impl<M> ZudpConn<M> {
         M: Encode,
     {
         self.socket.send_unreliable_many(msgs, self.peer()).await
+    }
+
+    /// Send `msgs` to the bound peer as reliable, ordered messages on stream 0 in one
+    /// batch; see [`ZudpSocket::send_many`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send_many`].
+    pub async fn send_many(&self, msgs: impl IntoIterator<Item = M>) -> Result<(), Error>
+    where
+        M: Encode,
+    {
+        self.socket.send_many(msgs, self.peer()).await
     }
 
     /// Receive every ready message from the bound peer, at least one, up to `limit`,

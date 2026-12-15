@@ -126,7 +126,13 @@ loop {
 ```
 
 Reliable streams are meant for control traffic next to it: TCP inside a reliable stream
-stalls under loss.
+stalls under loss. A large reliable message leaves the same way: its fragments are sealed
+back to back and handed to the kernel a run at a time (a 1 MB message is about 20 segmented
+sends instead of 740 single ones), and `send_many` does the same for a burst of reliable
+messages. Retransmissions are framed again from the message's own bytes, so the send buffer
+holds no second copy. New reliable frames are not paced: a sender that outruns its receiver
+loses frames to the receiver's buffers and recovers them by NACK, so bulk transfers belong on
+unreliable datagrams with their own congestion control.
 
 ## Congestion control
 

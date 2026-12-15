@@ -1049,9 +1049,9 @@ async fn dispatch_frame(
                         let sock = inner.get_socket();
                         let wires: Vec<(u64, Bytes, SocketAddr)> = to_retransmit
                             .into_iter()
-                            .filter_map(|(seq, plain)| {
-                                let (wire, dest) =
-                                    inner.outbound(&peer, seal(inner, &peer, &plain)?)?;
+                            .filter_map(|(seq, frame)| {
+                                let (wire, dest) = inner
+                                    .outbound(&peer, seal_owned(inner, &peer, frame.plain())?)?;
                                 Some((seq, wire, dest))
                             })
                             .collect();
@@ -1527,11 +1527,11 @@ fn probe_timeout(peer: &PeerState) -> Duration {
 async fn send_tail_probe(
     inner: &Arc<EngineInner>,
     peer: &PeerState,
-    plain_frame: &Bytes,
+    frame: &crate::peer::SentFrame,
     stream_id: u16,
     seq: u64,
 ) {
-    let Some(wire) = seal(inner, peer, plain_frame) else {
+    let Some(wire) = seal_owned(inner, peer, frame.plain()) else {
         return;
     };
     peer.cc.lock().consume(wire.len());

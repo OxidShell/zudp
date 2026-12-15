@@ -12,7 +12,7 @@ use std::{net::SocketAddr, sync::atomic::AtomicBool};
 
 use tokio::sync::oneshot;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 
 use crate::cc::CongestionCtrl;
@@ -21,9 +21,37 @@ use crate::frame::MAX_NACK_SEQS;
 use crate::security::SecureChannel;
 use crate::{PeerAddr, event::DisconnectReason};
 
-/// A fully encoded frame retained for NACK-triggered retransmission.
-pub struct SentPacket {
-    pub frame: Bytes,
+/// A reliable frame as sent: its payload (a slice of the message, not a copy) and what
+/// follows it on the wire.
+#[derive(Clone, Debug)]
+pub(crate) struct SentFrame {
+    pub payload: Bytes,
+    pub trailer: crate::frame::ReliableTrailer,
+}
+
+impl SentFrame {
+    /// Bytes of the encoded inner frame.
+    pub(crate) fn len(&self) -> usize {
+        self.payload.len() + self.trailer.len()
+    }
+
+    /// Append the encoded inner frame to `buf`.
+    pub(crate) fn put(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(&self.payload);
+        self.trailer.put(buf);
+    }
+
+    /// The encoded inner frame in a buffer with room to be sealed in place.
+    pub(crate) fn plain(&self) -> BytesMut {
+        let mut buf = BytesMut::with_capacity(self.len() + crate::frame::DATAGRAM_OVERHEAD);
+        self.put(&mut buf);
+        buf
+    }
+}
+
+/// A reliable frame retained for NACK-triggered retransmission.
+pub(crate) struct SentPacket {
+    pub frame: SentFrame,
     pub sent_at: Instant,
     /// When a NACK last had it sent again.
     pub retransmitted: Option<Instant>,
@@ -234,38 +262,63 @@ impl PeerState {
 
     /// Allocate the next sequence number for `stream_id`.  Each stream starts at 1.
     pub fn alloc_seq(&self, stream_id: u16) -> u64 {
+        self.alloc_seqs(stream_id, 1)
+    }
+
+    /// Allocate `count` consecutive sequence numbers for `stream_id`; returns the first.
+    pub fn alloc_seqs(&self, stream_id: u16, count: u64) -> u64 {
         let mut map = self.next_seqs.lock();
         let counter = map.entry(stream_id).or_insert(1);
         let seq = *counter;
-        *counter += 1;
+        *counter += count;
         seq
     }
 
-    pub fn record_sent(&self, stream_id: u16, seq: u64, frame: Bytes, max_frames: usize) {
-        self.tx_bytes
-            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+    pub(crate) fn record_sent(
+        &self,
+        stream_id: u16,
+        seq: u64,
+        frame: SentFrame,
+        max_frames: usize,
+    ) {
+        self.record_sent_many(stream_id, [(seq, frame)], max_frames);
+    }
+
+    /// [`record_sent`](Self::record_sent) for frames sent together, under one lock.
+    pub(crate) fn record_sent_many(
+        &self,
+        stream_id: u16,
+        frames: impl IntoIterator<Item = (u64, SentFrame)>,
+        max_frames: usize,
+    ) {
+        let sent_at = Instant::now();
+        let mut bytes = 0;
         let mut map = self.sent.lock();
         let stream_buf = map.entry(stream_id).or_default();
-        if stream_buf.len() >= max_frames
-            && let Some((evicted_seq, _)) = stream_buf.pop_first()
-        {
-            tracing::warn!(
-                target: "zudp::peer",
-                stream_id,
-                evicted_seq,
-                cap = max_frames,
-                "sent buffer full — evicting oldest frame (NACK for it will not retransmit)"
+        for (seq, frame) in frames {
+            if stream_buf.len() >= max_frames
+                && let Some((evicted_seq, _)) = stream_buf.pop_first()
+            {
+                tracing::warn!(
+                    target: "zudp::peer",
+                    stream_id,
+                    evicted_seq,
+                    cap = max_frames,
+                    "sent buffer full — evicting oldest frame (NACK for it will not retransmit)"
+                );
+            }
+            bytes += frame.len() as u64;
+            stream_buf.insert(
+                seq,
+                SentPacket {
+                    frame,
+                    sent_at,
+                    retransmitted: None,
+                },
             );
         }
-        stream_buf.insert(
-            seq,
-            SentPacket {
-                frame,
-                sent_at: Instant::now(),
-                retransmitted: None,
-            },
-        );
         drop(map);
+        self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.last_sent.touch();
     }
 
@@ -277,13 +330,13 @@ impl PeerState {
         stream_id: u16,
         seqs: &[u64],
         interval: Duration,
-    ) -> Vec<(u64, Bytes)> {
+    ) -> Vec<(u64, SentFrame)> {
         let mut map = self.sent.lock();
         let Some(stream_buf) = map.get_mut(&stream_id) else {
             return vec![];
         };
         let now = Instant::now();
-        let frames: Vec<(u64, Bytes)> = seqs
+        let frames: Vec<(u64, SentFrame)> = seqs
             .iter()
             .filter_map(|seq| {
                 let packet = stream_buf.get_mut(seq)?;
@@ -303,7 +356,7 @@ impl PeerState {
     }
 
     /// The most recently sent frame still buffered on `stream_id`: `(seq, plain_frame, sent_at)`.
-    pub fn newest_sent(&self, stream_id: u16) -> Option<(u64, Bytes, Instant)> {
+    pub(crate) fn newest_sent(&self, stream_id: u16) -> Option<(u64, SentFrame, Instant)> {
         let map = self.sent.lock();
         let (seq, packet) = map.get(&stream_id)?.last_key_value()?;
         Some((*seq, packet.frame.clone(), packet.sent_at))

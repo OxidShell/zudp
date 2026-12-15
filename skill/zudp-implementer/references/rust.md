@@ -347,6 +347,7 @@ Key points:
 - The handshake is driven automatically by the engine; no user code is required.
 - Every frame after the handshake is encrypted, unreliable datagrams, keepalives and NACKs included.
 - For a tunnel: `RawBytes` (zero-copy receive), `send_unreliable_many` (one GSO syscall per batch), `recv_many`, and a `ZudpSender` per sending task.
+- For control bursts: `send_many` seals reliable messages back to back like `send_unreliable_many`; fragments of a large message are batched the same way.  The send buffer keeps each frame's payload slice and header, not an encoded copy, and retransmits re-frame and re-seal from it.
 - NACK retransmits re-encrypt with a fresh nonce — nonce reuse is never possible.
 - The `Error::Security(snow::Error)` variant is added when this feature is enabled.
 

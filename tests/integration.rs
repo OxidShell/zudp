@@ -729,3 +729,54 @@ async fn cipher_is_negotiated() {
         assert_eq!(client.peer_cipher(), cipher);
     }
 }
+
+/// `send_many` delivers every message reliably and in order, a fragmented one included,
+/// and a batch larger than one segmented send.
+async fn reliable_batch_roundtrip(secure: bool) {
+    use zudp::RawBytes;
+
+    let server = lo().port(0);
+    let client = lo().port(0);
+    #[cfg(feature = "security")]
+    let (server, client) = if secure {
+        (
+            server.security(zudp::Keypair::generate()),
+            client.security(zudp::Keypair::generate()),
+        )
+    } else {
+        (server, client)
+    };
+    #[cfg(not(feature = "security"))]
+    let _ = secure;
+    let mut server: zudp::ZudpSocket<RawBytes> = server.listen().await.unwrap();
+    let conn = client
+        .connect::<RawBytes>(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let msgs: Vec<RawBytes> = (0..300usize)
+        .map(|i| {
+            let len = match i {
+                150 => 200_000,
+                _ => 1 + i % 1200,
+            };
+            RawBytes(bytes::Bytes::from(vec![(i % 251) as u8; len]))
+        })
+        .collect();
+    conn.send_many(msgs.clone()).await.unwrap();
+    let mut got = Vec::new();
+    while got.len() < msgs.len() {
+        got.push(recv!(server).msg);
+    }
+    assert_eq!(got, msgs);
+}
+
+#[tokio::test]
+async fn send_many_plain() {
+    reliable_batch_roundtrip(false).await;
+}
+
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn send_many_secure() {
+    reliable_batch_roundtrip(true).await;
+}

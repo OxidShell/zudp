@@ -165,6 +165,60 @@ pub(crate) const RELAYED_INNER_MAX: usize = 1_500;
 #[cfg(feature = "security")]
 pub(crate) const SECURE_FRAGMENT_OVERHEAD: usize = 19 + SEAL_OVERHEAD;
 
+/// What follows the payload of a reliable frame on the wire: the `Stream` or `Fragment`
+/// header and the type byte.  Kept apart from the payload so a frame can be written
+/// straight into a sealing buffer and re-encoded for a retransmission from its payload
+/// slice, without a stored copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReliableTrailer {
+    Stream {
+        seq: u64,
+        stream_id: u16,
+    },
+    Fragment {
+        msg_id: u32,
+        frag_total: u16,
+        frag_idx: u16,
+        seq: u64,
+        stream_id: u16,
+    },
+}
+
+impl ReliableTrailer {
+    /// Bytes [`put`](Self::put) writes.
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Stream { .. } => 11,
+            Self::Fragment { .. } => 19,
+        }
+    }
+
+    /// Append the trailer to a buffer that already holds the payload.
+    pub(crate) fn put(self, buf: &mut BytesMut) {
+        match self {
+            Self::Stream { seq, stream_id } => {
+                buf.put_u64(seq);
+                buf.put_u16(stream_id);
+                buf.put_u8(TYPE_STREAM);
+            }
+            Self::Fragment {
+                msg_id,
+                frag_total,
+                frag_idx,
+                seq,
+                stream_id,
+            } => {
+                buf.put_u32(msg_id);
+                buf.put_u16(frag_total);
+                buf.put_u16(frag_idx);
+                buf.put_u64(seq);
+                buf.put_u16(stream_id);
+                buf.put_u8(TYPE_FRAGMENT);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Frame {
     /// Unreliable fire-and-forget delivery.
@@ -281,11 +335,10 @@ impl Frame {
                 stream_id,
                 payload,
             } => {
-                let mut buf = BytesMut::with_capacity(payload.len() + 11);
+                let trailer = ReliableTrailer::Stream { seq, stream_id };
+                let mut buf = BytesMut::with_capacity(payload.len() + trailer.len());
                 buf.extend_from_slice(&payload);
-                buf.put_u64(seq);
-                buf.put_u16(stream_id);
-                buf.put_u8(TYPE_STREAM);
+                trailer.put(&mut buf);
                 buf.freeze()
             }
             Frame::Nack { stream_id, seqs } => {
@@ -320,14 +373,16 @@ impl Frame {
                 stream_id,
                 payload,
             } => {
-                let mut buf = BytesMut::with_capacity(payload.len() + 19);
+                let trailer = ReliableTrailer::Fragment {
+                    msg_id,
+                    frag_total,
+                    frag_idx,
+                    seq,
+                    stream_id,
+                };
+                let mut buf = BytesMut::with_capacity(payload.len() + trailer.len());
                 buf.extend_from_slice(&payload);
-                buf.put_u32(msg_id);
-                buf.put_u16(frag_total);
-                buf.put_u16(frag_idx);
-                buf.put_u64(seq);
-                buf.put_u16(stream_id);
-                buf.put_u8(TYPE_FRAGMENT);
+                trailer.put(&mut buf);
                 buf.freeze()
             }
             Frame::Probe { app_id, proto_ver } => {

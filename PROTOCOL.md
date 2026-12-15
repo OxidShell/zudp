@@ -97,7 +97,7 @@ Negative acknowledgement. Requests retransmission of one or more sequence number
 - The `seq` body must be a multiple of 8 bytes; each 8-byte group is one `u64` sequence number.
 - Maximum sequences per Nack: 128 (`MAX_NACK_SEQS`). A Nack listing more is rejected whole.
 - Nacks are sent immediately when a gap is detected in the received sequence space for a stream.
-- The sender retransmits the buffered encoded frame for each requested sequence number, each frame at most once per half probe timeout (`srtt`, clamped to 5 ms–500 ms; 50 ms before the first RTT sample) however often and however many times it is listed: a receiver repeats its Nack for every frame that arrives after a gap, and repeats must not multiply what is sent. Frames older than `sent_prune_age` (default 10 s) have been pruned and cannot be retransmitted.
+- The sender retransmits the buffered frame (the same bytes, sealed again) for each requested sequence number, each frame at most once per half probe timeout (`srtt`, clamped to 5 ms–500 ms; 50 ms before the first RTT sample) however often and however many times it is listed: a receiver repeats its Nack for every frame that arrives after a gap, and repeats must not multiply what is sent. Frames older than `sent_prune_age` (default 10 s) have been pruned and cannot be retransmitted.
 
 ### Ping — `0x03`
 
