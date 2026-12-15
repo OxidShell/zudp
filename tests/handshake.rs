@@ -82,16 +82,23 @@ async fn lost_msg3_does_not_leave_a_half_open_session() {
 
 #[tokio::test]
 async fn silent_peer_times_out() {
+    const TIMEOUT: Duration = Duration::from_millis(800);
     let silent = UdpSocket::bind((LO, 0)).await.unwrap();
-    let started = std::time::Instant::now();
-    let result = lo()
+    // Bound first: only the handshake is timed, not key generation and socket setup,
+    // which a loaded machine can make slow.
+    let client: zudp::ZudpSocket<Vec<u8>> = lo()
         .port(0)
         .security(Keypair::generate())
-        .handshake_timeout(Duration::from_millis(800))
-        .connect::<Vec<u8>>(silent.local_addr().unwrap())
-        .await;
+        .handshake_timeout(TIMEOUT)
+        .listen()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let result = client.connect(silent.local_addr().unwrap()).await;
+    let took = started.elapsed();
     assert!(matches!(result, Err(zudp::Error::HandshakeTimeout { .. })));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(took >= TIMEOUT, "gave up early, after {took:?}");
+    assert!(took < TIMEOUT + Duration::from_millis(1_200), "took {took:?}");
 }
 
 /// A client that died after msg2 must not wedge its address on the server.
