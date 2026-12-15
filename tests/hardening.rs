@@ -5,10 +5,7 @@
 
 mod common;
 
-use std::{
-    net::SocketAddr,
-    time::{Duration, SystemTime},
-};
+use std::{net::SocketAddr, time::Duration};
 
 use common::{LO, lo};
 use tokio::{net::UdpSocket, time::timeout};
@@ -65,6 +62,8 @@ async fn conflicting_fragment_totals_on_a_plain_socket_are_dropped() {
 #[cfg(feature = "security")]
 mod secure {
     use super::*;
+
+    use std::time::SystemTime;
 
     use snow::{HandshakeState, StatelessTransportState};
     use zudp::{Keypair, WIRE_VERSION};
@@ -195,6 +194,7 @@ mod secure {
     }
 }
 
+#[cfg(feature = "security")]
 /// A UDP middlebox between one client and one server that rewrites each datagram into
 /// whatever its hooks return (in order), standing for an attacker who can send from either
 /// side's address.
@@ -202,8 +202,10 @@ struct Middlebox {
     addr: SocketAddr,
 }
 
+#[cfg(feature = "security")]
 type Hook = std::sync::Arc<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
 
+#[cfg(feature = "security")]
 impl Middlebox {
     async fn new(
         server: SocketAddr,
@@ -249,6 +251,7 @@ impl Middlebox {
     }
 }
 
+#[cfg(feature = "security")]
 fn is_handshake_step(d: &[u8], step: u8) -> bool {
     d.len() > 3 && d[d.len() - 1] == 0x09 && d[d.len() - 3] & 0x7f == step
 }
@@ -422,6 +425,118 @@ mod handshakes {
         assert_ne!(
             victim.peer_remote_static_key(PeerAddr::Direct(target_addr)),
             Some(target_key)
+        );
+    }
+}
+
+#[cfg(feature = "security")]
+mod sessions {
+    use super::{secure::*, *};
+    use common::Proxy;
+    use zudp::{DisconnectReason, Keypair, PeerAddr, PeerEvent};
+
+    #[tokio::test]
+    async fn an_ik_initiation_from_a_peers_address_leaves_its_session_alone() {
+        let keys = Keypair::generate();
+        let mut server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
+        let mut events = server.events();
+        let proxy = Proxy::new(server.local_addr().unwrap(), |_, _| true).await;
+        let victim_keys = Keypair::generate();
+        let victim = lo()
+            .port(0)
+            .security(victim_keys.clone())
+            .connect_with_key::<Vec<u8>>(proxy.addr, keys.public)
+            .await
+            .unwrap();
+        let victim_addr = PeerAddr::Direct(proxy.upstream_addr().await);
+        victim.send(b"one".to_vec()).await.unwrap();
+        assert_eq!(server.recv().await.unwrap().msg, b"one");
+        while events.try_recv().is_some() {}
+
+        // One datagram from the victim's address, sealed with someone else's key.
+        let (_, wire) = ik_initiation(&Keypair::generate(), &keys.public, 0x0bad_cafe, now_nanos());
+        proxy.inject_to_server(&wire).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            server.peer_remote_static_key(victim_addr),
+            Some(victim_keys.public)
+        );
+        let disturbed = std::iter::from_fn(|| events.try_recv())
+            .find(|e| matches!(e, PeerEvent::Reset { .. } | PeerEvent::Disconnected { .. }));
+        assert!(disturbed.is_none(), "{disturbed:?}");
+        victim.send(b"two".to_vec()).await.unwrap();
+        let pkt = timeout(Duration::from_secs(1), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((pkt.from, pkt.msg), (victim_addr, b"two".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn one_way_ik_initiations_evict_nobody() {
+        let keys = Keypair::generate();
+        let server: Socket = lo()
+            .port(0)
+            .security(keys.clone())
+            .max_peers(16)
+            .listen()
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut events = server.events();
+        let legit = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .connect_with_key::<Vec<u8>>(addr, keys.public)
+            .await
+            .unwrap();
+        let legit_addr = PeerAddr::Direct(legit.local_addr().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while events.try_recv().is_some() {}
+        // 32 sources (spoofed, on the internet), one datagram each; answers go nowhere.
+        for host in 10..42u8 {
+            let sock = UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 1, host), 0))
+                .await
+                .unwrap();
+            let (_, w) = ik_initiation(&Keypair::generate(), &keys.public, 5, now_nanos());
+            sock.send_to(&w, addr).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let evicted = std::iter::from_fn(|| events.try_recv()).any(|e| {
+            matches!(
+                e,
+                PeerEvent::Disconnected {
+                    reason: DisconnectReason::Evicted,
+                    ..
+                }
+            )
+        });
+        assert!(!evicted, "a peer was evicted");
+        assert!(server.peer_remote_static_key(legit_addr).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_ik_session_becomes_a_peer_with_its_first_frame() {
+        let keys = Keypair::generate();
+        let mut server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut events = server.events();
+        let mut raw = Raw::connect(addr, &keys.public).await;
+        let raw_addr = PeerAddr::Direct(raw.sock.local_addr().unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(events.try_recv().is_none(), "announced before any frame");
+        assert!(server.peer_remote_static_key(raw_addr).is_none());
+        let mut datagram = zudp::Encode::encode_to_bytes(&b"first".to_vec()).unwrap();
+        datagram.push(0x00);
+        raw.send(&datagram).await;
+        let pkt = timeout(Duration::from_secs(1), server.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((pkt.from, pkt.msg), (raw_addr, b"first".to_vec()));
+        assert!(
+            matches!(events.try_recv(), Some(PeerEvent::Connected { addr, .. }) if addr == raw_addr)
         );
     }
 }

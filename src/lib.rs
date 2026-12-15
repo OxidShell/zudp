@@ -64,6 +64,8 @@ mod relay;
 #[cfg(feature = "security")]
 mod security;
 mod socket;
+#[cfg(feature = "security")]
+mod unconfirmed;
 
 /// Stream ID for the default reliable channel.  Pass to `send_stream` / `recv_stream`
 /// or use `send` / `recv` which implicitly target this stream.
@@ -1083,6 +1085,10 @@ impl Inner {
             ),
             #[cfg(feature = "security")]
             by_key: DashMap::new(),
+            #[cfg(feature = "security")]
+            unconfirmed: parking_lot::Mutex::new(unconfirmed::Unconfirmed::with_capacity(
+                config.max_peers,
+            )),
             #[cfg(feature = "security")]
             punched: DashMap::new(),
             dropped_forged: AtomicU64::new(0),

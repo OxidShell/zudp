@@ -145,6 +145,9 @@ pub(crate) struct EngineInner {
     /// Remote static key → direct session, so a relay node finds the client a key names.
     #[cfg(feature = "security")]
     pub by_key: DashMap<[u8; 32], Arc<PeerState>>,
+    /// IK sessions the remote has not used yet; see [`crate::unconfirmed`].
+    #[cfg(feature = "security")]
+    pub unconfirmed: Mutex<crate::unconfirmed::Unconfirmed>,
     /// Punched direct address → the relayed peer whose traffic now arrives from it.
     #[cfg(feature = "security")]
     pub punched: DashMap<SocketAddr, Arc<PeerState>>,
@@ -355,6 +358,9 @@ impl EngineInner {
     #[cfg(feature = "security")]
     pub fn revoke_key(&self, key: &[u8; 32]) {
         crate::handshake::cancel_for_key(self, key);
+        for index in self.unconfirmed.lock().remove_key(key) {
+            self.by_index.remove(&index);
+        }
         let holders: Vec<Arc<PeerState>> = self
             .peers
             .iter()
@@ -1532,7 +1538,13 @@ fn run_background(
         node.prune();
     }
     #[cfg(feature = "security")]
-    crate::handshake::expire(inner);
+    {
+        crate::handshake::expire(inner);
+        // Long enough for an idle initiator's first keepalive to confirm the session.
+        for index in inner.unconfirmed.lock().expire(peer_timeout) {
+            inner.by_index.remove(&index);
+        }
+    }
     #[cfg(feature = "security")]
     {
         inner.hint_limiter.lock().tick_prune();
@@ -1594,13 +1606,30 @@ pub(crate) async fn handle_handshake(
     if let Some((established, waiter)) = done {
         let ik_initiator =
             established.initiator && established.pattern == crate::handshake::Pattern::Ik;
-        let peer = match established.install {
+        let rekeyed = match established.install {
             crate::handshake::Install::Rekey(index) => {
                 rekey_session(inner, from, established, index)
             }
             crate::handshake::Install::Fresh => Err(established),
-        }
-        .unwrap_or_else(|established| install_session(inner, from, established));
+        };
+        let peer = match rekeyed {
+            Ok(peer) => peer,
+            Err(established) => match from {
+                // One datagram proves nothing about where its sender lives: an IK session
+                // opened toward us waits for its first frame before it becomes a peer.
+                PeerAddr::Direct(addr)
+                    if !established.initiator
+                        && established.pattern == crate::handshake::Pattern::Ik =>
+                {
+                    hold_unconfirmed(inner, addr, established, waiter);
+                    if let Some(reply) = reply {
+                        inner.send_handshake(from, reply, "handshake").await;
+                    }
+                    return;
+                }
+                _ => install_session(inner, from, established),
+            },
+        };
         // The key was checked when the handshake revealed it; it may have been revoked
         // since, before this session existed for the revocation to find.
         if !crate::handshake::key_allowed(inner, peer.remote_static_key()) {
@@ -1748,6 +1777,21 @@ fn install_session(
         (true, crate::handshake::Pattern::Ik) => crate::peer::Opened::Ik,
     };
     peer.set_channel(channel.clone(), key, established.finish_wire, opened);
+    index_session(inner, addr, &peer, channel, key, had_session);
+    tracing::debug!(target: "zudp::engine", peer = %addr, initiator = established.initiator, pattern = ?established.pattern, "Noise handshake complete");
+    peer
+}
+
+/// Index a freshly installed session and announce it.
+#[cfg(feature = "security")]
+fn index_session(
+    inner: &Arc<EngineInner>,
+    addr: PeerAddr,
+    peer: &Arc<PeerState>,
+    channel: Arc<crate::security::SecureChannel>,
+    key: Option<[u8; 32]>,
+    had_session: bool,
+) {
     inner.by_index.insert(
         channel.local_index(),
         Session {
@@ -1759,7 +1803,7 @@ fn install_session(
         (PeerAddr::Direct(_), Some(key)) => {
             inner.by_key.insert(key, peer.clone());
         }
-        (PeerAddr::Relayed { .. }, _) => crate::relay::auto_punch(inner, &peer),
+        (PeerAddr::Relayed { .. }, _) => crate::relay::auto_punch(inner, peer),
         (PeerAddr::Direct(_), None) => {}
     }
     peer.announce();
@@ -1768,8 +1812,100 @@ fn install_session(
     } else {
         PeerEvent::Connected { addr, key }
     });
-    tracing::info!(target: "zudp::engine", peer = %addr, initiator = established.initiator, pattern = ?established.pattern, "Noise handshake complete");
-    peer
+}
+
+/// Keep the session of an IK initiation from `addr` aside until its first frame arrives
+/// (see [`crate::unconfirmed`]).  It opens frames from now on; it becomes `addr`'s peer,
+/// replacing whatever session was there, in [`confirm_session`].
+#[cfg(feature = "security")]
+fn hold_unconfirmed(
+    inner: &Arc<EngineInner>,
+    addr: SocketAddr,
+    established: crate::handshake::Established,
+    waiter: Option<tokio::sync::oneshot::Sender<crate::handshake::Outcome>>,
+) {
+    let Some(key) = established
+        .remote_static
+        .filter(|k| crate::handshake::key_allowed(inner, Some(*k)))
+    else {
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(crate::handshake::Outcome::KeyMismatch);
+        }
+        return;
+    };
+    let channel = established.channel;
+    let holder = Arc::new(PeerState::new(PeerAddr::Direct(addr)));
+    holder.set_channel(
+        channel.clone(),
+        Some(key),
+        None,
+        crate::peer::Opened::ByRemote,
+    );
+    inner.by_index.insert(
+        channel.local_index(),
+        Session {
+            peer: holder.clone(),
+            channel: channel.clone(),
+        },
+    );
+    let entry = crate::unconfirmed::Entry::new(addr, channel, key, waiter);
+    for index in inner.unconfirmed.lock().insert(entry) {
+        inner.by_index.remove(&index);
+    }
+}
+
+/// A frame authenticated under `channel` arrived for `peer`, whose session nobody has
+/// used yet: when it is an unconfirmed IK session, it now becomes the peer at the address
+/// its initiation came from.  Returns the peer the frame belongs to, or `None` when the
+/// frame must be dropped (its key was revoked meanwhile).
+#[cfg(feature = "security")]
+fn confirm_session(
+    inner: &Arc<EngineInner>,
+    peer: Arc<PeerState>,
+    channel: &Arc<crate::security::SecureChannel>,
+) -> Option<Arc<PeerState>> {
+    let index = channel.local_index();
+    let Some(entry) = inner.unconfirmed.lock().take(index) else {
+        // Already confirmed by a frame handled earlier: that frame installed the peer.
+        return Some(
+            inner
+                .by_index
+                .get(&index)
+                .filter(|s| Arc::ptr_eq(&s.channel, channel))
+                .map_or(peer, |s| s.peer.clone()),
+        );
+    };
+    if !crate::handshake::key_allowed(inner, Some(entry.key)) {
+        inner.by_index.remove(&index);
+        return None;
+    }
+    let addr = PeerAddr::Direct(entry.addr);
+    let had_session = inner.peers.get(&addr).is_some_and(|p| p.has_channel());
+    if !inner.peers.contains_key(&addr) {
+        limit_sessions(inner, addr);
+    }
+    let fresh = inner.replace_peer(addr);
+    fresh.set_channel(
+        entry.channel.clone(),
+        Some(entry.key),
+        None,
+        crate::peer::Opened::ByRemote,
+    );
+    index_session(
+        inner,
+        addr,
+        &fresh,
+        entry.channel,
+        Some(entry.key),
+        had_session,
+    );
+    tracing::debug!(target: "zudp::engine", peer = %addr, "IK session confirmed by its first frame");
+    if let Some(waiter) = entry.waiter {
+        let _ = waiter.send(crate::handshake::Outcome::Ready {
+            generation: fresh.generation,
+        });
+    }
+    Some(fresh)
 }
 
 /// Bound what one source can make us hold before a new session at `addr` is installed:
@@ -2084,6 +2220,11 @@ async fn authenticated_secure(
     plain: BytesMut,
     recv_states: &mut RecvStates,
 ) -> Option<(Arc<PeerState>, Frame)> {
+    let peer = if peer.is_confirmed() {
+        peer
+    } else {
+        confirm_session(inner, peer, &channel)?
+    };
     let relayed = peer.addr().is_relayed();
     on_authenticated(inner, &peer, &channel);
     let newest = channel.advance(nonce);
