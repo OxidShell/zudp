@@ -915,3 +915,43 @@ mod silence {
         );
     }
 }
+
+mod probes {
+    use super::*;
+
+    async fn answers(to: SocketAddr, datagram: &[u8], times: usize) -> usize {
+        let sock = UdpSocket::bind((LO, 0)).await.unwrap();
+        for _ in 0..times {
+            sock.send_to(datagram, to).await.unwrap();
+        }
+        let mut n = 0;
+        let mut buf = [0u8; 64];
+        while timeout(Duration::from_millis(300), sock.recv_from(&mut buf))
+            .await
+            .is_ok()
+        {
+            n += 1;
+        }
+        n
+    }
+
+    #[tokio::test]
+    async fn mtu_probes_are_answered_within_a_budget() {
+        let server: Socket = lo().port(0).listen().await.unwrap();
+        let got = answers(server.local_addr().unwrap(), &[0, 1, 0x0B], 200).await;
+        assert!((1..=20).contains(&got), "{got} acks for 200 probes");
+    }
+
+    #[cfg(feature = "security")]
+    #[tokio::test]
+    async fn a_secured_socket_ignores_plaintext_mtu_acks() {
+        let server: Socket = lo()
+            .port(0)
+            .security(zudp::Keypair::generate())
+            .listen()
+            .await
+            .unwrap();
+        let _ = answers(server.local_addr().unwrap(), &[0, 1, 0x0C], 1).await;
+        assert_eq!(server.engine_stats().dropped_unauthenticated, 1);
+    }
+}

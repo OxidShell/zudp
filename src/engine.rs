@@ -62,6 +62,10 @@ const HANDSHAKE_PPS_PER_IP: f64 = 20.0;
 /// Back-off unit between retries after a hard receive error.
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(20);
 
+/// `MtuAck`s per second per source network: binary-search probing sends one probe per
+/// 200 ms timeout at most, a few at once.
+pub(crate) const MTU_ACKS_PER_SEC: f64 = 10.0;
+
 /// Smallest per-stream receive window, whatever `sent_buffer_frames` is set to.
 const MIN_RECV_WINDOW: usize = 1_024;
 
@@ -124,6 +128,9 @@ pub(crate) struct EngineInner {
     pub dropped_peer_cap: AtomicU64,
     /// Plaintext data frames dropped because a keypair is configured.
     pub dropped_unauthenticated: AtomicU64,
+    /// `MtuAck` replies per source network, whoever the source is: an ack is never sent
+    /// more often than probing needs, so a forged source gets no stream of them.
+    pub mtu_ack_limiter: Mutex<crate::rate::RateLimiter>,
     /// Set when a reliable stream could not deliver because the inbound channel was full;
     /// the engine then waits for capacity and drains every stream.
     pub delivery_stalled: AtomicBool,
@@ -1081,6 +1088,14 @@ async fn dispatch_frame(
             {
                 return;
             }
+            if let Some(addr) = from.direct()
+                && !inner
+                    .mtu_ack_limiter
+                    .lock()
+                    .allow(crate::rate::network_of(addr.ip()))
+            {
+                return;
+            }
             // Reflect probe_id in a tiny MtuAck — always gets through regardless of path MTU.
             // Plaintext when there is no session: the ack reveals nothing and probes precede it.
             let ack = inner
@@ -1554,6 +1569,7 @@ fn run_background(
     }
 
     rate_limiter.tick_prune();
+    inner.mtu_ack_limiter.lock().tick_prune();
 
     #[cfg(feature = "relay")]
     if let Some(node) = &inner.relay {
@@ -2223,7 +2239,6 @@ fn plaintext_allowed(frame: &Frame) -> bool {
             | Frame::Probe { .. }
             | Frame::Beacon { .. }
             | Frame::MtuProbe { .. }
-            | Frame::MtuAck { .. }
     )
 }
 

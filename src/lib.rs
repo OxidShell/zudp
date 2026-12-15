@@ -1086,6 +1086,10 @@ impl Inner {
             dropped_rate_limited: AtomicU64::new(0),
             dropped_peer_cap: AtomicU64::new(0),
             dropped_unauthenticated: AtomicU64::new(0),
+            mtu_ack_limiter: parking_lot::Mutex::new(rate::RateLimiter::new(
+                engine::MTU_ACKS_PER_SEC,
+                engine::MTU_ACKS_PER_SEC,
+            )),
             delivery_stalled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "security")]
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),

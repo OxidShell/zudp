@@ -1,11 +1,4 @@
-use std::{
-    net::SocketAddr,
-    sync::{
-        Weak,
-        atomic::{AtomicU16, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Weak, time::Duration};
 
 use tokio::sync::oneshot;
 
@@ -34,8 +27,6 @@ const MTU_ABSOLUTE_MAX: usize = 9000;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 /// Maximum outstanding `MtuProbe` frames per peer.  Prevents unbounded `probe_acks` growth.
 const MAX_CONCURRENT_PROBES: usize = 8;
-
-static PROBE_ID: AtomicU16 = AtomicU16::new(1);
 
 /// Discover the path MTU toward `peer_addr` via PLPMTUD binary search.
 ///
@@ -90,7 +81,6 @@ async fn probe_once(inner: &Weak<EngineInner>, peer_addr: SocketAddr, size: usiz
     let Some(inner) = inner.upgrade() else {
         return false;
     };
-    let probe_id = PROBE_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel::<()>();
 
     let Some(peer) = inner
@@ -100,13 +90,25 @@ async fn probe_once(inner: &Weak<EngineInner>, peer_addr: SocketAddr, size: usiz
     else {
         return false;
     };
-    {
+    // Unpredictable, so an ack cannot be forged for a probe nobody saw.
+    let probe_id = {
         let mut acks = peer.probe_acks.lock();
         if acks.len() >= MAX_CONCURRENT_PROBES {
             return false;
         }
+        let probe_id = loop {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "any 16 random bits will do"
+            )]
+            let id = crate::peer::random_u64() as u16;
+            if !acks.contains_key(&id) {
+                break id;
+            }
+        };
         acks.insert(probe_id, tx);
-    }
+        probe_id
+    };
 
     let padding = size - 3;
     let wire = Frame::MtuProbe { probe_id, padding }.encode();
