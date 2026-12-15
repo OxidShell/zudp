@@ -289,6 +289,8 @@ pub(crate) type PendingMap = HashMap<PeerAddr, Slot>;
 /// The latest IK initiation seen from one initiator key, and our answer to it.
 pub(crate) struct SeenInitiation {
     timestamp: u64,
+    /// When it was recorded; a full table forgets the oldest record first.
+    recorded: Instant,
     message: Bytes,
     reply: Bytes,
 }
@@ -320,6 +322,8 @@ pub(crate) struct Established {
     pub install: Install,
     /// XX msg3 wire bytes; the initiator resends them until the responder answers.
     pub finish_wire: Option<Bytes>,
+    /// IK responder: the initiation's timestamp, kept with the session it opened.
+    pub ik_timestamp: Option<u64>,
 }
 
 fn wire(step: u8, payload: impl Into<Bytes>) -> Bytes {
@@ -515,6 +519,7 @@ fn into_established(
             pattern: pending.pattern,
             install,
             finish_wire,
+            ik_timestamp: None,
         },
         pending.waiter,
     ))
@@ -705,6 +710,11 @@ fn respond_ik(
         tracing::debug!(target: "zudp::handshake", peer = %from, "stale IK initiation ignored");
         return (None, None);
     }
+    // The table may have forgotten this key; the live session it opened has not.
+    if live_ik_timestamp(inner, from, &key).is_some_and(|ts| theirs.timestamp <= ts) {
+        tracing::debug!(target: "zudp::handshake", peer = %from, "IK initiation older than the live session ignored");
+        return (None, None);
+    }
     if !loses_tie(pending, from, payload) {
         return (None, None);
     }
@@ -746,7 +756,10 @@ fn respond_ik(
         waiter,
     };
     match into_established(inner, state, install, None) {
-        Ok(done) => (Some(reply), Some(done)),
+        Ok(mut done) => {
+            done.0.ik_timestamp = Some(theirs.timestamp);
+            (Some(reply), Some(done))
+        }
         Err(e) => {
             tracing::error!(target: "zudp::handshake", peer = %from, "IK split: {e}");
             (None, None)
@@ -754,7 +767,26 @@ fn respond_ik(
     }
 }
 
+/// The newest IK timestamp of the live session with `key` that a handshake from `from`
+/// would replace: the direct session authenticated with `key`, or the relayed one at
+/// `from`.
+fn live_ik_timestamp(inner: &EngineInner, from: PeerAddr, key: &[u8; 32]) -> Option<u64> {
+    let peer = match from {
+        PeerAddr::Direct(_) => inner.by_key.get(key).map(|r| r.value().clone()),
+        PeerAddr::Relayed { .. } => inner.peers.get(&from).map(|r| r.value().clone()),
+    }?;
+    peer.remote_static_key()
+        .is_some_and(|k| keys_equal(&k, key))
+        .then(|| peer.ik_timestamp())
+        .flatten()
+}
+
 /// Record the newest IK initiation from `key` and our reply, keeping the table bounded.
+///
+/// A full table forgets the record made longest ago.  Timestamps are the initiators' to
+/// choose, so they never decide what is forgotten; and a session's own timestamp lives on
+/// with the session (see [`live_ik_timestamp`]), so forgetting a record never lets a
+/// replay through to a live session.
 fn remember_initiation(
     inner: &EngineInner,
     key: [u8; 32],
@@ -766,10 +798,7 @@ fn remember_initiation(
     let cap = inner.config.max_peers.saturating_mul(2).max(64);
     if seen.len() >= cap
         && !seen.contains_key(&key)
-        && let Some(oldest) = seen
-            .iter()
-            .min_by_key(|(_, s)| s.timestamp)
-            .map(|(k, _)| *k)
+        && let Some(oldest) = seen.iter().min_by_key(|(_, s)| s.recorded).map(|(k, _)| *k)
     {
         seen.remove(&oldest);
     }
@@ -777,6 +806,7 @@ fn remember_initiation(
         key,
         SeenInitiation {
             timestamp,
+            recorded: Instant::now(),
             message: message.clone(),
             reply: reply.clone(),
         },

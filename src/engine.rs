@@ -1700,6 +1700,9 @@ fn rekey_session(
     }) else {
         return Err(established);
     };
+    if let Some(ts) = established.ik_timestamp {
+        peer.set_ik_timestamp(ts);
+    }
     let channel = established.channel;
     let retired = {
         let mut keys = peer.keys.write();
@@ -1790,6 +1793,9 @@ fn install_session(
         (true, crate::handshake::Pattern::Ik) => crate::peer::Opened::Ik,
     };
     peer.set_channel(channel.clone(), key, established.finish_wire, opened);
+    if let Some(ts) = established.ik_timestamp {
+        peer.set_ik_timestamp(ts);
+    }
     index_session(inner, addr, &peer, channel, key, had_session);
     tracing::debug!(target: "zudp::engine", peer = %addr, initiator = established.initiator, pattern = ?established.pattern, "Noise handshake complete");
     peer
@@ -1861,7 +1867,8 @@ fn hold_unconfirmed(
             channel: channel.clone(),
         },
     );
-    let entry = crate::unconfirmed::Entry::new(addr, channel, key, waiter);
+    let entry =
+        crate::unconfirmed::Entry::new(addr, channel, key, established.ik_timestamp, waiter);
     for index in inner.unconfirmed.lock().insert(entry) {
         inner.by_index.remove(&index);
     }
@@ -1904,6 +1911,9 @@ fn confirm_session(
         None,
         crate::peer::Opened::ByRemote,
     );
+    if let Some(ts) = entry.timestamp {
+        fresh.set_ik_timestamp(ts);
+    }
     index_session(
         inner,
         addr,

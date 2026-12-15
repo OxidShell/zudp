@@ -28,6 +28,8 @@ pub(crate) struct Entry {
     pub addr: SocketAddr,
     pub channel: Arc<SecureChannel>,
     pub key: [u8; 32],
+    /// Timestamp of the initiation that opened it.
+    pub timestamp: Option<u64>,
     /// Our own dial of `addr` that this session settles, if any.
     pub waiter: Option<oneshot::Sender<Outcome>>,
     created: Instant,
@@ -40,12 +42,14 @@ impl Entry {
         addr: SocketAddr,
         channel: Arc<SecureChannel>,
         key: [u8; 32],
+        timestamp: Option<u64>,
         waiter: Option<oneshot::Sender<Outcome>>,
     ) -> Self {
         Self {
             addr,
             channel,
             key,
+            timestamp,
             waiter,
             created: Instant::now(),
             network: network_of(addr.ip()),

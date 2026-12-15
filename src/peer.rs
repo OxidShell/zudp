@@ -116,6 +116,9 @@ pub struct PeerState {
     /// Received payload bytes held for this session: out of order, waiting for the
     /// application, or part of an incomplete message (written by the engine task only).
     recv_held: AtomicUsize,
+    /// Timestamp of the IK initiation that opened or last rekeyed this session; 0 for none.
+    #[cfg(feature = "security")]
+    ik_timestamp: AtomicU64,
     /// Whether `PeerEvent::Connected` (or `Reset`) was emitted for this state.
     announced: std::sync::atomic::AtomicBool,
 }
@@ -171,6 +174,8 @@ impl PeerState {
             tail_probe_armed: Mutex::new(HashSet::new()),
             recv_streams: AtomicUsize::new(0),
             recv_held: AtomicUsize::new(0),
+            #[cfg(feature = "security")]
+            ik_timestamp: AtomicU64::new(0),
             announced: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -357,6 +362,19 @@ impl PeerState {
     #[must_use]
     pub fn remote_static_key(&self) -> Option<[u8; 32]> {
         *self.remote_static_key.read()
+    }
+
+    /// Timestamp of the IK initiation that opened or last rekeyed this session.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn ik_timestamp(&self) -> Option<u64> {
+        Some(self.ik_timestamp.load(Ordering::Relaxed)).filter(|&ts| ts != 0)
+    }
+
+    /// Remember the timestamp of an IK initiation this session accepted.
+    #[cfg(feature = "security")]
+    pub fn set_ik_timestamp(&self, timestamp: u64) {
+        self.ik_timestamp.fetch_max(timestamp, Ordering::Relaxed);
     }
 
     /// Install a freshly negotiated channel.

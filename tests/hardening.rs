@@ -711,3 +711,88 @@ mod receive_budget {
         );
     }
 }
+
+#[cfg(feature = "security")]
+mod ik_replay {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{secure::*, *};
+    use common::{Dir, Proxy};
+    use zudp::{HandshakeMode, Keypair, PeerAddr, PeerEvent};
+
+    #[tokio::test]
+    async fn a_replayed_initiation_stays_unanswered_after_the_table_is_flooded() {
+        let keys = Keypair::generate();
+        let server: Socket = lo()
+            .port(0)
+            .security(keys.clone())
+            .handshake_mode(HandshakeMode::IkOnly)
+            .max_peers(32) // the IK table holds max(2 * max_peers, 64) = 64 keys
+            .listen()
+            .await
+            .unwrap();
+        let mut events = server.events();
+        let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let responses = Arc::new(AtomicUsize::new(0));
+        let proxy = {
+            let (captured, responses) = (captured.clone(), responses.clone());
+            Proxy::new(server.local_addr().unwrap(), move |dir, d| {
+                match dir {
+                    Dir::ToServer if is_handshake_step(d, 4) => {
+                        captured.lock().unwrap().get_or_insert_with(|| d.to_vec());
+                    }
+                    Dir::ToClient if is_handshake_step(d, 5) => {
+                        responses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                true
+            })
+            .await
+        };
+        let victim_keys = Keypair::generate();
+        let victim = lo()
+            .port(0)
+            .security(victim_keys.clone())
+            .connect_with_key::<Vec<u8>>(proxy.addr, keys.public)
+            .await
+            .unwrap();
+        victim.send(b"up".to_vec()).await.unwrap();
+        let victim_addr = PeerAddr::Direct(proxy.upstream_addr().await);
+        let initiation = captured.lock().unwrap().clone().expect("captured");
+
+        // Push the victim's key out of the table with 64 fresh keys from 4 sources.
+        for host in 2..6u8 {
+            let sock = UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 0, host), 0))
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                let (_, w) = ik_initiation(&Keypair::generate(), &keys.public, 9, now_nanos());
+                sock.send_to(&w, server.local_addr().unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while events.try_recv().is_some() {}
+        let answered = responses.load(Ordering::Relaxed);
+
+        proxy.inject_to_server(&initiation).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            responses.load(Ordering::Relaxed),
+            answered,
+            "the replay was answered"
+        );
+        let disturbed = std::iter::from_fn(|| events.try_recv())
+            .find(|e| matches!(e, PeerEvent::Reset { addr, .. } | PeerEvent::Disconnected { addr, .. } if *addr == victim_addr));
+        assert!(disturbed.is_none(), "{disturbed:?}");
+        assert_eq!(
+            server.peer_remote_static_key(victim_addr),
+            Some(victim_keys.public)
+        );
+    }
+}
