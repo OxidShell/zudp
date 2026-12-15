@@ -95,6 +95,12 @@ pub enum Error {
         peer: PeerAddr,
     },
 
+    /// The key allowlist was changed on a socket that accepts any key
+    /// ([`KeyPolicy::AcceptAny`](crate::KeyPolicy)); build it with
+    /// `Zudp::key_policy(KeyPolicy::AllowList)` or `Zudp::pin_remote_key`.
+    #[cfg(feature = "security")]
+    NoAllowlist,
+
     /// Packet dropped — source IP exceeded configured rate limit.
     Throttled,
 
@@ -194,6 +200,10 @@ impl fmt::Display for Error {
                 f,
                 "security: this socket only runs Noise IK; connecting to {peer} needs its static key"
             ),
+            #[cfg(feature = "security")]
+            Self::NoAllowlist => {
+                f.write_str("security: this socket accepts any key and has no allowlist to change")
+            }
             Self::Throttled => f.write_str("packet dropped: rate limit exceeded"),
             #[cfg(feature = "security")]
             Self::Unreachable { key } => {

@@ -308,9 +308,114 @@ fn remote_static(hs: &snow::HandshakeState) -> Option<[u8; 32]> {
     hs.get_remote_static()?.try_into().ok()
 }
 
-fn pinned_key_ok(inner: &EngineInner, key: Option<[u8; 32]>) -> bool {
-    let pinned = &inner.config.pinned_keys;
-    pinned.is_empty() || key.is_some_and(|key| pinned.iter().any(|p| keys_equal(p, &key)))
+/// `true` while a session with `key` may exist on this socket.
+pub(crate) fn key_allowed(inner: &EngineInner, key: Option<[u8; 32]>) -> bool {
+    inner.allowed_keys.admits(key)
+}
+
+/// Whose static keys a socket opens sessions with; see
+/// [`Zudp::key_policy`](crate::Zudp::key_policy).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyPolicy {
+    /// Any key that completes a valid handshake (opportunistic encryption).
+    #[default]
+    AcceptAny,
+    /// Only keys in the socket's allowlist, which may be empty and changes at runtime.
+    AllowList,
+}
+
+/// The static keys a socket accepts, under its [`KeyPolicy`].
+///
+/// Read once per handshake message that reveals a key, written only when the application
+/// changes the list: a lock held for one set lookup or one update.
+pub(crate) struct AllowedKeys {
+    policy: KeyPolicy,
+    keys: parking_lot::RwLock<std::collections::HashSet<[u8; 32]>>,
+}
+
+impl AllowedKeys {
+    pub(crate) fn new(policy: KeyPolicy, keys: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        Self {
+            policy,
+            keys: parking_lot::RwLock::new(keys.into_iter().collect()),
+        }
+    }
+
+    /// May a session with `key` exist?  A handshake that has not revealed a key yet is
+    /// admitted only by a socket that accepts any key.
+    pub(crate) fn admits(&self, key: Option<[u8; 32]>) -> bool {
+        match self.policy {
+            KeyPolicy::AcceptAny => true,
+            KeyPolicy::AllowList => key.is_some_and(|key| self.keys.read().contains(&key)),
+        }
+    }
+
+    /// `true` when `key` is listed explicitly (never on a socket that accepts any key).
+    pub(crate) fn lists(&self, key: &[u8; 32]) -> bool {
+        self.policy == KeyPolicy::AllowList && self.keys.read().contains(key)
+    }
+
+    fn restricted(&self) -> Result<(), Error> {
+        match self.policy {
+            KeyPolicy::AllowList => Ok(()),
+            KeyPolicy::AcceptAny => Err(Error::NoAllowlist),
+        }
+    }
+
+    /// Add `key`; `true` when it was not listed yet.
+    pub(crate) fn insert(&self, key: [u8; 32]) -> Result<bool, Error> {
+        self.restricted()?;
+        Ok(self.keys.write().insert(key))
+    }
+
+    /// Remove `key`; `true` when it was listed.
+    pub(crate) fn remove(&self, key: &[u8; 32]) -> Result<bool, Error> {
+        self.restricted()?;
+        Ok(self.keys.write().remove(key))
+    }
+
+    /// Replace the whole list at once; returns the keys that are no longer listed.
+    pub(crate) fn replace(
+        &self,
+        keys: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Result<Vec<[u8; 32]>, Error> {
+        self.restricted()?;
+        let fresh: std::collections::HashSet<[u8; 32]> = keys.into_iter().collect();
+        let mut keys = self.keys.write();
+        let dropped = keys
+            .iter()
+            .filter(|k| !fresh.contains(*k))
+            .copied()
+            .collect();
+        *keys = fresh;
+        Ok(dropped)
+    }
+
+    /// The listed keys, or `None` when the socket accepts any key.
+    pub(crate) fn snapshot(&self) -> Option<Vec<[u8; 32]>> {
+        (self.policy == KeyPolicy::AllowList).then(|| self.keys.read().iter().copied().collect())
+    }
+}
+
+/// End every handshake in progress with `key`, failing whoever waits for it.
+pub(crate) fn cancel_for_key(inner: &EngineInner, key: &[u8; 32]) {
+    let mut pending = inner.pending.lock();
+    let doomed: Vec<PeerAddr> = pending
+        .iter()
+        .filter(|(addr, p)| {
+            addr.key().is_some_and(|k| keys_equal(&k, key))
+                || remote_static(&p.hs).is_some_and(|k| keys_equal(&k, key))
+        })
+        .map(|(addr, _)| *addr)
+        .collect();
+    for addr in doomed {
+        if let Some(mut gone) = pending.remove(&addr)
+            && let Some(waiter) = gone.waiter.take()
+        {
+            let _ = waiter.send(Outcome::KeyMismatch);
+        }
+    }
 }
 
 /// Compare two static keys in constant time.
@@ -509,7 +614,7 @@ fn respond_ik(
         inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return (None, None);
     }
-    if !pinned_key_ok(inner, key) {
+    if !key_allowed(inner, key) {
         tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
         return (None, None);
     }
@@ -651,7 +756,7 @@ fn finish_as_initiator(
         return (None, None);
     };
     let key = remote_static(&state.hs);
-    if !pinned_key_ok(inner, key) || !claimed_key_ok(from, key) {
+    if !key_allowed(inner, key) || !claimed_key_ok(from, key) {
         tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
         if let Some(mut aborted) = pending.remove(&from)
             && let Some(waiter) = aborted.waiter.take()
@@ -744,7 +849,7 @@ fn finish_as_responder(
         pending.remove(&from);
         return (None, None);
     }
-    if !pinned_key_ok(inner, key) {
+    if !key_allowed(inner, key) {
         tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
         pending.remove(&from);
         return (None, None);
@@ -923,7 +1028,7 @@ pub(crate) async fn initiate(
             return Ok(());
         };
         if let Initiate::Ik(key) | Initiate::Rekey { key, .. } = how
-            && !pinned_key_ok(&inner, Some(key))
+            && !key_allowed(&inner, Some(key))
         {
             return Err(Error::KeyMismatch);
         }

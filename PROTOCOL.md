@@ -530,9 +530,15 @@ On a socket with a keypair, plaintext Datagram, Stream, Fragment, Nack, Ping, Po
 
 The send nonce is a monotonically increasing `u64` starting from 0. A key is never used for nonces at or past 2^64 − 2^13 − 1 (WireGuard's `REJECT_AFTER_MESSAGES`): the sender drops the frame instead of sealing it and the receiver rejects such a nonce, so a counter can never wrap and reuse a nonce. At a million messages per second that limit is ~585 000 years away.
 
-### Remote key pinning *(feature: `security`)*
+### Remote key pinning and the key allowlist *(feature: `security`)*
 
 An endpoint may pin one or more expected X25519 static public keys (`pin_remote_key` is repeatable; any pinned key is accepted, and the pins cover direct and relayed handshakes alike). If provided, the key is checked as soon as the remote's static key becomes available — XX: after reading msg2 on the initiator side and msg3 on the responder side; IK: before sending the initiation on the initiator side (a key outside the pins fails at once with `KeyMismatch`) and after reading it on the responder side. A mismatch aborts the handshake; no error frame is sent. The initiator learns the responder's key from msg2, so `connect()` fails immediately with `Error::KeyMismatch`. A responder that pins a key drops the handshake silently, and the initiator times out.
+
+Pins are the initial contents of the socket's key allowlist. Its policy is chosen when the socket is built and never changes: `KeyPolicy::AcceptAny` (the default, opportunistic encryption) or `KeyPolicy::AllowList` (set by `key_policy`, or implied by pinning a key), which may start empty. At runtime the application allows a key (`allow_key`), revokes one (`revoke_key`), replaces the whole list in one step (`set_allowed_keys`) or reads it (`allowed_keys`); on an accept-any socket these fail with `Error::NoAllowlist`, so allowing a first key never silently restricts it. A key added at runtime is accepted from the next handshake on, at the same checkpoints as pins.
+
+Revoking a key, or replacing the list without it, ends every session authenticated with it at once — direct, relayed, or relayed on a punched path: the peer is sent `Close` with reason *removed*, the state is dropped and `Disconnected { reason: Removed }` is emitted. Handshakes in progress with that key fail (`KeyMismatch` for a waiting `connect`). The list is updated before sessions are searched, and a handshake re-checks its key when its session is installed, so a handshake that completes during the revocation is torn down the same way instead of surviving it. Keys in the list are also the peers approved for hole punching, as pins were.
+
+This is local policy: nothing on the wire changes, and peers need no option. The check runs once per handshake message that reveals a key, under a read lock held for one set lookup; Secure frames never consult it.
 
 ---
 

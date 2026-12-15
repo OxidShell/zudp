@@ -123,6 +123,9 @@ pub(crate) struct EngineInner {
     /// Handshakes in progress, keyed by remote address.
     #[cfg(feature = "security")]
     pub pending: Mutex<crate::handshake::PendingMap>,
+    /// Static keys sessions may be opened with.
+    #[cfg(feature = "security")]
+    pub allowed_keys: crate::handshake::AllowedKeys,
     /// Newest IK initiation per initiator key, to refuse replays.
     #[cfg(feature = "security")]
     pub initiations: Mutex<crate::handshake::InitiationMap>,
@@ -322,6 +325,47 @@ impl EngineInner {
             reason: DisconnectReason::Removed,
         });
         true
+    }
+
+    /// End `peer`'s session because we no longer want it: tell the remote (`Close`,
+    /// [`CloseReason::Removed`](crate::CloseReason::Removed)), drop its state and report
+    /// it as removed.  `false` when `peer` was no longer the live state for its address.
+    #[cfg(feature = "security")]
+    pub fn end_session(&self, peer: &Arc<PeerState>) -> bool {
+        let addr = peer.addr();
+        if self
+            .peers
+            .remove_if(&addr, |_, p| Arc::ptr_eq(p, peer))
+            .is_none()
+        {
+            return false;
+        }
+        self.unindex(peer);
+        self.send_close(peer, crate::CloseReason::Removed);
+        self.emit(PeerEvent::Disconnected {
+            addr,
+            reason: DisconnectReason::Removed,
+        });
+        true
+    }
+
+    /// `key` is no longer allowed: end its handshakes in progress and every session with
+    /// it, direct, relayed or punched.  The caller has already taken it off the list, so
+    /// a handshake finishing meanwhile is refused when it installs.
+    #[cfg(feature = "security")]
+    pub fn revoke_key(&self, key: &[u8; 32]) {
+        crate::handshake::cancel_for_key(self, key);
+        let holders: Vec<Arc<PeerState>> = self
+            .peers
+            .iter()
+            .filter(|r| r.value().remote_static_key().as_ref() == Some(key))
+            .map(|r| r.value().clone())
+            .collect();
+        for peer in holders {
+            if self.end_session(&peer) {
+                tracing::info!(target: "zudp::engine", peer = %peer.addr(), "session ended — key revoked");
+            }
+        }
     }
 
     /// Tell `peer` its session is over, best effort: [`CLOSE_COPIES`] `Close` frames, each
@@ -1557,6 +1601,15 @@ pub(crate) async fn handle_handshake(
             crate::handshake::Install::Fresh => Err(established),
         }
         .unwrap_or_else(|established| install_session(inner, from, established));
+        // The key was checked when the handshake revealed it; it may have been revoked
+        // since, before this session existed for the revocation to find.
+        if !crate::handshake::key_allowed(inner, peer.remote_static_key()) {
+            inner.end_session(&peer);
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(crate::handshake::Outcome::KeyMismatch);
+            }
+            return;
+        }
         if ik_initiator {
             // The reply proved the responder holds the keys; a first frame under them lets
             // it confirm the session (or start sending with a rekeyed key) at once.

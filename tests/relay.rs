@@ -958,3 +958,71 @@ async fn ik_only_clients_relay_as_usual() {
     assert_eq!(got[0].from, relayed(relay_addr, a_key));
     assert_eq!(b.engine_stats().dropped_xx_initiations, 0);
 }
+
+/// Revoking a relayed peer's key ends its session at once, through the relay or over the
+/// punched path, and leaves the relay session alone.
+#[tokio::test]
+async fn revoking_a_relayed_key_closes_its_session() {
+    for punched in [false, true] {
+        let (_relay, relay_addr, relay_key) = relay(RelayLimits::default()).await;
+        let (a, a_key) = client(
+            lo().punching(punched).peer_timeout(Duration::from_secs(30)),
+            relay_addr,
+        )
+        .await;
+        let b_keys = Keypair::generate();
+        let b: Socket = lo()
+            .port(0)
+            .security(b_keys.clone())
+            .key_policy(zudp::KeyPolicy::AllowList)
+            .accept_relayed_from(relay_addr)
+            .punching(punched)
+            .peer_timeout(Duration::from_secs(30))
+            .listen()
+            .await
+            .unwrap();
+        b.set_allowed_keys([relay_key, a_key]).unwrap();
+        b.connect(relay_addr).await.unwrap();
+        let (mut a_events, mut b_events) = (a.events(), b.events());
+        let to_b = a.connect_via(relay_addr, b_keys.public).await.unwrap();
+        let to_a = relayed(relay_addr, a_key);
+        if punched {
+            a.punch(to_b).unwrap();
+            b.punch(to_a).unwrap();
+            wait_for(&mut b_events, Duration::from_secs(3), |e| {
+                matches!(
+                    e,
+                    PeerEvent::PathChanged {
+                        path: Path::Direct(_),
+                        ..
+                    }
+                )
+            })
+            .await;
+        }
+
+        let expected = if punched {
+            Path::Direct(a.local_addr().unwrap())
+        } else {
+            Path::Relayed(relay_addr)
+        };
+        assert_eq!(b.peer_path(to_a), Some(expected));
+        assert!(b.revoke_key(a_key).unwrap());
+        assert_eq!(
+            disconnected(&mut b_events).await,
+            (to_a, zudp::DisconnectReason::Removed)
+        );
+        assert_eq!(
+            disconnected(&mut a_events).await,
+            (
+                to_b,
+                zudp::DisconnectReason::Closed(zudp::CloseReason::Removed)
+            ),
+            "punched: {punched}"
+        );
+        assert!(
+            b.peer_stats(relay_addr).is_some(),
+            "the relay session ended too"
+        );
+    }
+}

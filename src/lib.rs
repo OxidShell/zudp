@@ -82,7 +82,7 @@ pub use error::Error;
 pub use event::{CloseReason, DisconnectReason, PeerEvent, PeerEvents};
 pub use frame::WIRE_VERSION;
 #[cfg(feature = "security")]
-pub use handshake::HandshakeMode;
+pub use handshake::{HandshakeMode, KeyPolicy};
 #[cfg(feature = "relay")]
 #[doc(hidden)]
 pub use relay::node::RelayTap;
@@ -263,6 +263,40 @@ impl ZudpSender {
         self.inner.accept_relayed_from(relay);
     }
 
+    /// Allow sessions with `key`; see [`ZudpSocket::allow_key`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::allow_key`].
+    #[cfg(feature = "security")]
+    pub fn allow_key(&self, key: [u8; 32]) -> Result<bool, Error> {
+        self.inner.allow_key(key)
+    }
+
+    /// Stop allowing `key` and end its sessions; see [`ZudpSocket::revoke_key`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::revoke_key`].
+    #[cfg(feature = "security")]
+    pub fn revoke_key(&self, key: [u8; 32]) -> Result<bool, Error> {
+        self.inner.revoke_key(key)
+    }
+
+    /// Replace the allowlist; see [`ZudpSocket::set_allowed_keys`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::set_allowed_keys`].
+    #[cfg(feature = "security")]
+    pub fn set_allowed_keys(&self, keys: impl IntoIterator<Item = [u8; 32]>) -> Result<(), Error> {
+        self.inner.set_allowed_keys(keys)
+    }
+
+    /// The allowed keys; see [`ZudpSocket::allowed_keys`].
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn allowed_keys(&self) -> Option<Vec<[u8; 32]>> {
+        self.inner.engine.allowed_keys.snapshot()
+    }
+
     /// Approve hole punching to the relayed `peer`; see [`ZudpSocket::punch`].
     ///
     /// # Errors
@@ -426,8 +460,10 @@ pub struct Config {
     /// Noise X25519 keypair; when set, all data frames are encrypted end-to-end.
     #[cfg(feature = "security")]
     pub(crate) security: Option<security::Keypair>,
-    /// Pinned remote static public keys; when non-empty, handshakes presenting any other
-    /// key are aborted.
+    /// Whether sessions need a key from the allowlist.
+    #[cfg(feature = "security")]
+    pub(crate) key_policy: KeyPolicy,
+    /// The allowlist the socket starts with (pinned keys).
     #[cfg(feature = "security")]
     pub(crate) pinned_keys: Vec<[u8; 32]>,
     /// Punch relayed sessions through to a direct path when NAT allows it.
@@ -502,6 +538,8 @@ impl Default for Config {
             fragmentation: Fragmentation::Allowed,
             #[cfg(feature = "security")]
             security: None,
+            #[cfg(feature = "security")]
+            key_policy: KeyPolicy::default(),
             #[cfg(feature = "security")]
             pinned_keys: Vec::new(),
             #[cfg(feature = "security")]
@@ -670,15 +708,34 @@ impl Zudp {
     /// it.  Without any pinned key, any peer that completes a valid Noise XX handshake is
     /// accepted (opportunistic encryption only).
     ///
-    /// The pin covers every handshake on the socket, direct and relayed alike.  As the
-    /// initiator, [`connect`](Self::connect) fails with [`Error::KeyMismatch`]; as the
-    /// responder, the handshake is silently aborted.
+    /// Pinning a key turns on [`KeyPolicy::AllowList`] with the pinned keys as the initial
+    /// list, which [`ZudpSocket::allow_key`] and friends change later.  The list covers
+    /// every handshake on the socket, direct and relayed alike.  As the initiator,
+    /// [`connect`](Self::connect) fails with [`Error::KeyMismatch`]; as the responder, the
+    /// handshake is silently aborted.
     #[cfg(feature = "security")]
     #[must_use]
     pub fn pin_remote_key(mut self, key: [u8; 32]) -> Self {
+        self.config.key_policy = KeyPolicy::AllowList;
         if !self.config.pinned_keys.contains(&key) {
             self.config.pinned_keys.push(key);
         }
+        self
+    }
+
+    /// Whose static keys this socket opens sessions with (default:
+    /// [`KeyPolicy::AcceptAny`], or [`KeyPolicy::AllowList`] once a key is pinned).
+    ///
+    /// [`KeyPolicy::AllowList`] restricts sessions to the keys in the socket's allowlist,
+    /// which may start empty (nobody gets in until a key is allowed) and changes at runtime
+    /// with [`ZudpSocket::allow_key`], [`ZudpSocket::revoke_key`] and
+    /// [`ZudpSocket::set_allowed_keys`].  The policy itself is fixed for the socket's life,
+    /// so allowing the first key never turns an accept-any socket into a restricted one:
+    /// on [`KeyPolicy::AcceptAny`] those methods fail with [`Error::NoAllowlist`].
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn key_policy(mut self, policy: KeyPolicy) -> Self {
+        self.config.key_policy = policy;
         self
     }
 
@@ -1005,6 +1062,11 @@ impl Inner {
             #[cfg(feature = "security")]
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
+            allowed_keys: handshake::AllowedKeys::new(
+                config.key_policy,
+                config.pinned_keys.iter().copied(),
+            ),
+            #[cfg(feature = "security")]
             initiations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
             cookies: parking_lot::Mutex::new(cookie::CookieJar::default()),
@@ -1162,6 +1224,26 @@ impl Inner {
             .get(&handle)
             .map(|p| p.addr_arc())
             .ok_or(Error::HandshakeTimeout { peer: handle })
+    }
+
+    #[cfg(feature = "security")]
+    fn allow_key(&self, key: [u8; 32]) -> Result<bool, Error> {
+        self.engine.allowed_keys.insert(key)
+    }
+
+    #[cfg(feature = "security")]
+    fn revoke_key(&self, key: [u8; 32]) -> Result<bool, Error> {
+        let listed = self.engine.allowed_keys.remove(&key)?;
+        self.engine.revoke_key(&key);
+        Ok(listed)
+    }
+
+    #[cfg(feature = "security")]
+    fn set_allowed_keys(&self, keys: impl IntoIterator<Item = [u8; 32]>) -> Result<(), Error> {
+        for key in self.engine.allowed_keys.replace(keys)? {
+            self.engine.revoke_key(&key);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "security")]
@@ -1675,6 +1757,45 @@ impl<M> ZudpSocket<M> {
         target: [u8; 32],
     ) -> Result<PeerAddr, Error> {
         Ok(*self.inner.connect_via(relay, target).await?.read())
+    }
+
+    /// Allow sessions with the static key `key` from now on; `true` when it was not allowed
+    /// yet.  Handshakes with it succeed from the next one on.
+    ///
+    /// # Errors
+    /// [`Error::NoAllowlist`] on a socket that accepts any key ([`KeyPolicy::AcceptAny`]).
+    #[cfg(feature = "security")]
+    pub fn allow_key(&self, key: [u8; 32]) -> Result<bool, Error> {
+        self.inner.allow_key(key)
+    }
+
+    /// Stop allowing `key`; `true` when it was allowed.  Every session with it ends at
+    /// once, direct, relayed or punched: the peer gets an authenticated `Close`
+    /// ([`CloseReason::Removed`]), its state is dropped and [`PeerEvent::Disconnected`]
+    /// with [`DisconnectReason::Removed`] is emitted.  Handshakes in progress with it fail.
+    ///
+    /// # Errors
+    /// [`Error::NoAllowlist`] on a socket that accepts any key.
+    #[cfg(feature = "security")]
+    pub fn revoke_key(&self, key: [u8; 32]) -> Result<bool, Error> {
+        self.inner.revoke_key(key)
+    }
+
+    /// Replace the whole allowlist at once.  Sessions with keys that are no longer in it
+    /// end as with [`revoke_key`](Self::revoke_key).
+    ///
+    /// # Errors
+    /// [`Error::NoAllowlist`] on a socket that accepts any key.
+    #[cfg(feature = "security")]
+    pub fn set_allowed_keys(&self, keys: impl IntoIterator<Item = [u8; 32]>) -> Result<(), Error> {
+        self.inner.set_allowed_keys(keys)
+    }
+
+    /// The allowed keys, in no particular order; `None` when the socket accepts any key.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn allowed_keys(&self) -> Option<Vec<[u8; 32]>> {
+        self.inner.engine.allowed_keys.snapshot()
     }
 
     /// The path `peer`'s traffic takes right now: [`Path::Direct`] for direct peers and

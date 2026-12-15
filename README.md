@@ -50,6 +50,7 @@ Zudp::default()
     .security(Keypair::generate())           // enable Noise encryption (XX, or IK for known keys)
     .decrypt_threads(NonZeroUsize::new(4).unwrap()) // decrypt large receive batches on 4 threads
     .pin_remote_key(*server_keypair.public_key()) // only accept pinned keys (repeatable)
+    .key_policy(KeyPolicy::AllowList)        // only keys in the runtime allowlist (may start empty)
     .handshake_mode(HandshakeMode::IkOnly)   // answer only peers that know our key (Noise IK)
     .punching(true)                          // allow punching relayed sessions (default on)
     .accept_relayed_from(relay_addr)         // accept inbound relayed sessions from this relay
@@ -242,6 +243,17 @@ The transport AEAD runs on [ring](https://crates.io/crates/ring) by default. The
 Under load, receive batches whose decryption is worth sharing out (about 10 µs of work per thread, estimated from size and cipher) are decrypted on several threads (`decrypt_threads`, default one per core up to 4) before the frames are handled one by one in arrival order: nothing is reordered and the replay window sees every frame exactly once. Cheaper batches are decrypted inline; with 1380-byte frames that means fewer than about 35 frames with ChaCha20-Poly1305 or about 95 with AES-256-GCM.
 
 `pin_remote_key` may be called several times; any pinned key is accepted. Pins apply to every handshake on the socket, direct and relayed alike — a relay client pins the relay node and the peers it reaches through it.
+
+Pins seed a key allowlist that can change while the socket runs. Build the socket with `key_policy(KeyPolicy::AllowList)` (pinning a key implies it; the list may start empty), then:
+
+```rust
+socket.allow_key(peer_key)?;                 // its next handshake succeeds
+socket.revoke_key(peer_key)?;                // its sessions end now: Close sent, state dropped
+socket.set_allowed_keys([key_a, key_b])?;    // replace the list atomically
+let keys = socket.allowed_keys();            // Some(list), or None when any key is accepted
+```
+
+A revoked key's sessions end immediately on both sides, whatever path they take (direct, relayed, punched): the peer gets an authenticated `Close` and reports `Closed(Removed)`, the socket reports `Disconnected { reason: Removed }`, and its handshakes in progress fail. The default stays `KeyPolicy::AcceptAny`; there these methods fail with `Error::NoAllowlist` instead of silently restricting the socket. The same methods exist on `ZudpSender` (for a `ZudpConn`, use `conn.sender()`). Local policy only, nothing changes on the wire.
 
 `handshake_mode(HandshakeMode::IkOnly)` makes a socket silent to anyone who does not already hold its static key, like a WireGuard peer. An XX first message would otherwise be answered with the responder's static key (encrypted only to the scanner's ephemeral key) and hold state until the third message; in IK-only mode it gets no answer, not even a cookie, and is only counted (`dropped_xx_initiations`). Peers connect with `connect_with_key` or through a relay with `connect_via`, pins are still checked on every initiation, and the socket itself fails `connect()` without a key with `Error::KeyRequired`. Nothing changes on the wire. A session opened with IK is re-opened with IK when the responder lost it (it restarted), so an IK-only responder gets its peers back after a restart.
 

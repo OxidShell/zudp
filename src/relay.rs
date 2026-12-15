@@ -269,7 +269,7 @@ fn on_unreachable(engine: &Arc<EngineInner>, handle: PeerAddr) {
 /// `true` when the relayed `peer` may be punched to without the application asking: its
 /// key is pinned, or the application called `punch` for it before.
 fn punch_approved(engine: &EngineInner, key: &[u8; 32]) -> bool {
-    engine.config.pinned_keys.contains(key) || engine.punch_allowed.read().contains(key)
+    engine.allowed_keys.lists(key) || engine.punch_allowed.read().contains(key)
 }
 
 /// Start punching to a freshly installed relayed session when it is approved.  Asking for
