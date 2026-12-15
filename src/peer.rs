@@ -85,7 +85,9 @@ struct StreamTx {
     acked: u64,
     /// Frames the receiver takes from `acked` on.
     window: u64,
-    /// Frames sent and not yet acknowledged.
+    /// Frames sent and not yet acknowledged, and acknowledged ones not released yet: those
+    /// below `acked` are released by the sender or the retransmission timer (see
+    /// [`take_acked`](Self::take_acked)), never by the receive loop that reads the `Ack`.
     frames: BTreeMap<u64, SentPacket>,
     /// A retransmission timer task exists for this stream.
     probing: bool,
@@ -94,6 +96,10 @@ struct StreamTx {
     /// Wakes that task when frames are sent while it is parked, or when the state retires;
     /// one per stream, so a send never wakes the timers of every other stream.
     wake: Arc<tokio::sync::Notify>,
+    /// Wakes senders waiting for room on this stream when an acknowledgement arrives, or
+    /// when the state retires; one per stream, so acknowledgements on one stream never wake
+    /// the senders of every other.
+    room: Arc<tokio::sync::Notify>,
     /// When a frame was last sent or acknowledged.
     last_activity: Instant,
     /// Retransmission timeouts in a row without an acknowledgement.
@@ -110,9 +116,38 @@ impl StreamTx {
             probing: false,
             parked: false,
             wake: Arc::new(tokio::sync::Notify::new()),
+            room: Arc::new(tokio::sync::Notify::new()),
             last_activity: now,
             backoff: 0,
         }
+    }
+
+    /// Take the acknowledged frames out, for the caller to drop once the lock is released.
+    fn take_acked(&mut self) -> BTreeMap<u64, SentPacket> {
+        if self
+            .frames
+            .first_key_value()
+            .is_none_or(|(&seq, _)| seq >= self.acked)
+        {
+            return BTreeMap::new();
+        }
+        let kept = self.frames.split_off(&self.acked);
+        std::mem::replace(&mut self.frames, kept)
+    }
+
+    /// Take out at most `limit` acknowledged frames, oldest first.  A sender releases a
+    /// few per frame it queues: freeing message buffers one by one as new ones are made
+    /// lets the allocator reuse them, where freeing a whole window at once (as an `Ack`
+    /// covers it) costs several times more and stalls whoever does it.
+    fn take_some_acked(&mut self, limit: usize) -> Vec<SentPacket> {
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(entry) = self.frames.first_entry()
+            && *entry.key() < self.acked
+        {
+            out.push(entry.remove());
+        }
+        out
     }
 
     /// Frames that may be queued now with at most `cap` unacknowledged.
@@ -164,8 +199,6 @@ pub struct PeerState {
     /// Send side of each reliable stream: sequence counter, unacknowledged frames and
     /// the receiver's window.
     tx: Mutex<HashMap<u16, StreamTx>>,
-    /// Woken when an acknowledgement makes room on a stream, or when this state retires.
-    tx_notify: tokio::sync::Notify,
     /// Set once this state no longer carries its session.
     retired: AtomicBool,
     /// When we last sent to / heard from the peer; written on every datagram, so a
@@ -276,7 +309,6 @@ impl PeerState {
             generation: next_generation(),
             their_session_id: Mutex::new(None),
             tx: Mutex::new(HashMap::new()),
-            tx_notify: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
             last_sent: Stamp::now(),
             last_seen: Stamp::now(),
@@ -369,8 +401,15 @@ impl PeerState {
         cap: usize,
         mut build: impl FnMut(u64) -> SentFrame,
     ) -> Result<Queued, crate::Error> {
+        let notify = self
+            .tx
+            .lock()
+            .entry(stream_id)
+            .or_insert_with(|| StreamTx::new(Instant::now()))
+            .room
+            .clone();
         loop {
-            let room = self.tx_notify.notified();
+            let room = notify.notified();
             tokio::pin!(room);
             room.as_mut().enable();
             if self.retired.load(Ordering::Acquire) {
@@ -398,6 +437,11 @@ impl PeerState {
             .entry(stream_id)
             .or_insert_with(|| StreamTx::new(now));
         let count = tx.room(cap).min(want);
+        let acked = tx.take_some_acked(
+            usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2),
+        );
         let mut frames = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         let mut bytes = 0u64;
         for seq in tx.next_seq..tx.next_seq + count {
@@ -429,6 +473,7 @@ impl PeerState {
             tx.parked = false;
         }
         drop(streams);
+        drop(acked);
         if count > 0 {
             self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.last_sent.touch();
@@ -440,8 +485,8 @@ impl PeerState {
     }
 
     /// The receiver acknowledged everything on `stream_id` below `next` and takes `window`
-    /// frames from there.  Frees the acknowledged frames and wakes senders waiting for
-    /// room.  An acknowledgement of frames never sent is ignored.
+    /// frames from there.  Marks the acknowledged frames for release and wakes senders
+    /// waiting for room.  An acknowledgement of frames never sent is ignored.
     pub(crate) fn on_ack(&self, stream_id: u16, next: u64, window: u32) {
         let mut streams = self.tx.lock();
         let Some(tx) = streams.get_mut(&stream_id) else {
@@ -452,12 +497,11 @@ impl PeerState {
         }
         if next > tx.acked {
             let now = Instant::now();
-            let kept = tx.frames.split_off(&next);
-            let acked = std::mem::replace(&mut tx.frames, kept);
+            let acked = tx.frames.range(tx.acked..next);
             // Only frames sent once time the path (Karn): the acknowledgement of a frame
             // sent again may answer either transmission.
-            if acked.values().all(|p| p.retransmitted.is_none())
-                && let Some((_, newest)) = acked.last_key_value()
+            if acked.clone().all(|(_, p)| p.retransmitted.is_none())
+                && let Some((_, newest)) = acked.last()
             {
                 self.sample_ack_rtt(now.saturating_duration_since(newest.sent_at));
             }
@@ -466,8 +510,9 @@ impl PeerState {
             tx.last_activity = now;
         }
         tx.window = u64::from(window);
+        let room = tx.room.clone();
         drop(streams);
-        self.tx_notify.notify_waiters();
+        room.notify_waiters();
     }
 
     /// Fold one round trip measured by an acknowledgement into the estimate (α = 1/8).
@@ -509,6 +554,7 @@ impl PeerState {
         };
         let frames: Vec<(u64, SentFrame)> = seqs
             .iter()
+            .filter(|&&seq| seq >= tx.acked)
             .filter_map(|seq| {
                 let packet = tx.frames.get_mut(seq)?;
                 let spacing = interval.max(packet.first_resend.min(max));
@@ -538,17 +584,22 @@ impl PeerState {
         let Some(tx) = streams.get_mut(&stream_id) else {
             return Probe::Idle;
         };
+        let acked = tx.take_acked();
         let (Some(&oldest), Some(&newest)) =
             (tx.frames.keys().next(), tx.frames.keys().next_back())
         else {
             // The task waits for the next send instead of ending, so sending one message
             // after another never starts a task per message.
             tx.parked = true;
+            drop(streams);
+            drop(acked);
             return Probe::Idle;
         };
         let wait = pto.saturating_mul(1 << tx.backoff.min(16)).min(max);
         let since = now.saturating_duration_since(tx.last_activity);
         if since < wait {
+            drop(streams);
+            drop(acked);
             return Probe::Wait(wait - since);
         }
         let mut frames = Vec::with_capacity(2);
@@ -563,6 +614,7 @@ impl PeerState {
         tx.backoff = tx.backoff.saturating_add(1);
         tx.last_activity = now;
         drop(streams);
+        drop(acked);
         self.retransmit_count
             .fetch_add(frames.len() as u64, Ordering::Relaxed);
         Probe::Resend(frames)
@@ -577,8 +629,8 @@ impl PeerState {
     /// waiting for room give up and retransmission timers end.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
-        self.tx_notify.notify_waiters();
         for tx in self.tx.lock().values() {
+            tx.room.notify_waiters();
             tx.wake.notify_one();
         }
     }
