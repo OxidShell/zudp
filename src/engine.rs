@@ -87,7 +87,6 @@ const MIN_RECV_WINDOW: usize = 1_024;
 /// Longest an acknowledgement waits for more frames to cover.
 const ACK_DELAY: Duration = Duration::from_millis(5);
 
-
 /// Receive side of one (peer, stream).
 pub(crate) struct StreamRx {
     /// [`PeerState::generation`] this state belongs to; a mismatch means the peer was reset.
@@ -1311,8 +1310,12 @@ async fn dispatch_frame(
                 );
                 return;
             }
-            let to_retransmit =
-                peer.frames_for_retransmit(stream_id, &seqs, probe_timeout(&peer) / 2);
+            let to_retransmit = peer.frames_for_retransmit(
+                stream_id,
+                &seqs,
+                probe_timeout(&peer) / 2,
+                TAIL_PROBE_MAX,
+            );
             if to_retransmit.is_empty() {
                 return;
             }
@@ -1778,8 +1781,11 @@ pub(crate) fn arm_retransmit(inner: &Arc<EngineInner>, peer: &Arc<PeerState>, st
     });
 }
 
+/// `2 × srtt`, clamped: the longer of the round trip pings measured and the one
+/// acknowledgements measure, since pings only sample an idle session.
 fn probe_timeout(peer: &PeerState) -> Duration {
-    peer.cc.lock().srtt().map_or(TAIL_PROBE_DEFAULT, |srtt| {
+    let ping = peer.cc.lock().srtt();
+    ping.max(peer.ack_rtt()).map_or(TAIL_PROBE_DEFAULT, |srtt| {
         (srtt * 2).clamp(TAIL_PROBE_MIN, TAIL_PROBE_MAX)
     })
 }

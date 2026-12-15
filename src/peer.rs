@@ -52,8 +52,25 @@ impl SentFrame {
 /// A reliable frame kept until the receiver acknowledges it.
 pub(crate) struct SentPacket {
     pub frame: SentFrame,
-    /// When a NACK last had it sent again.
+    /// When it was queued for its first transmission.
+    pub sent_at: Instant,
+    /// When a NACK or the retransmission timer last had it sent again.
     pub retransmitted: Option<Instant>,
+    /// How long after its first transmission it was first sent again.  A frame is NACKed
+    /// a round trip after it left at the earliest, so this is a round trip measured
+    /// before any acknowledgement could measure one: it spaces later retransmissions of
+    /// the frame when the estimate is stale.
+    pub first_resend: Duration,
+}
+
+impl SentPacket {
+    /// Mark it as sent again now.
+    fn resend(&mut self, now: Instant) {
+        if self.retransmitted.is_none() {
+            self.first_resend = now.saturating_duration_since(self.sent_at);
+        }
+        self.retransmitted = Some(now);
+    }
 }
 
 /// Window assumed until the receiver's first acknowledgement: every receiver takes at
@@ -199,6 +216,11 @@ pub struct PeerState {
     /// For a relayed peer: outstanding path challenges per candidate address.
     #[cfg(feature = "security")]
     challenges: Mutex<HashMap<SocketAddr, Challenge>>,
+    /// Smoothed round trip measured by acknowledgements, in microseconds; 0 until the
+    /// first sample (written under the `tx` lock).  Pings only measure the path when the
+    /// session is idle, so during a transfer this is what keeps loss recovery timed by
+    /// the path as it is now rather than as it was.
+    ack_srtt_us: AtomicU64,
     /// Total bytes received from this peer (payload bytes, not wire bytes).
     pub rx_bytes: AtomicU64,
     /// Total bytes sent to this peer (payload bytes, not wire bytes).
@@ -285,6 +307,7 @@ impl PeerState {
             punching: AtomicBool::new(false),
             #[cfg(feature = "security")]
             challenges: Mutex::new(HashMap::new()),
+            ack_srtt_us: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             retransmit_count: AtomicU64::new(0),
@@ -384,7 +407,9 @@ impl PeerState {
                 seq,
                 SentPacket {
                     frame: frame.clone(),
+                    sent_at: now,
                     retransmitted: None,
+                    first_resend: Duration::ZERO,
                 },
             );
             frames.push((seq, frame));
@@ -426,25 +451,56 @@ impl PeerState {
             return;
         }
         if next > tx.acked {
-            tx.frames = tx.frames.split_off(&next);
+            let now = Instant::now();
+            let kept = tx.frames.split_off(&next);
+            let acked = std::mem::replace(&mut tx.frames, kept);
+            // Only frames sent once time the path (Karn): the acknowledgement of a frame
+            // sent again may answer either transmission.
+            if acked.values().all(|p| p.retransmitted.is_none())
+                && let Some((_, newest)) = acked.last_key_value()
+            {
+                self.sample_ack_rtt(now.saturating_duration_since(newest.sent_at));
+            }
             tx.acked = next;
             tx.backoff = 0;
-            tx.last_activity = Instant::now();
+            tx.last_activity = now;
         }
         tx.window = u64::from(window);
         drop(streams);
         self.tx_notify.notify_waiters();
     }
 
+    /// Fold one round trip measured by an acknowledgement into the estimate (α = 1/8).
+    fn sample_ack_rtt(&self, rtt: Duration) {
+        let sample = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX).max(1);
+        let srtt = match self.ack_srtt_us.load(Ordering::Relaxed) {
+            0 => sample,
+            srtt => srtt - (srtt >> 3) + (sample >> 3),
+        };
+        self.ack_srtt_us.store(srtt.max(1), Ordering::Relaxed);
+    }
+
+    /// Smoothed round trip measured by acknowledgements, once one was.  It includes the
+    /// receiver's acknowledgement delay, so it errs long.
+    #[must_use]
+    pub(crate) fn ack_rtt(&self) -> Option<Duration> {
+        Some(self.ack_srtt_us.load(Ordering::Relaxed))
+            .filter(|&us| us != 0)
+            .map(Duration::from_micros)
+    }
+
     /// The unacknowledged frames of `stream_id` a NACK for `seqs` asks for, each at most
-    /// once per `interval`: a receiver repeats its NACKs, and a duplicated or repeated NACK
-    /// must not multiply what is sent.  Only call it when the frames will be sent: they
-    /// are marked as retransmitted now.
+    /// once per `interval`, nor sooner after its last retransmission than its first one
+    /// came after it left (capped at `max`): a receiver repeats its NACKs, and a duplicated
+    /// or repeated NACK must not multiply what is sent, even while the round-trip estimate
+    /// is stale.  Only call it when the frames will be sent: they are marked as
+    /// retransmitted now.
     pub fn frames_for_retransmit(
         &self,
         stream_id: u16,
         seqs: &[u64],
         interval: Duration,
+        max: Duration,
     ) -> Vec<(u64, SentFrame)> {
         let now = Instant::now();
         let mut streams = self.tx.lock();
@@ -455,13 +511,14 @@ impl PeerState {
             .iter()
             .filter_map(|seq| {
                 let packet = tx.frames.get_mut(seq)?;
+                let spacing = interval.max(packet.first_resend.min(max));
                 if packet
                     .retransmitted
-                    .is_some_and(|at| now.duration_since(at) < interval)
+                    .is_some_and(|at| now.saturating_duration_since(at) < spacing)
                 {
                     return None;
                 }
-                packet.retransmitted = Some(now);
+                packet.resend(now);
                 Some((*seq, packet.frame.clone()))
             })
             .collect();
@@ -481,8 +538,8 @@ impl PeerState {
         let Some(tx) = streams.get_mut(&stream_id) else {
             return Probe::Idle;
         };
-        let (Some((&oldest, first)), Some((&newest, last))) =
-            (tx.frames.first_key_value(), tx.frames.last_key_value())
+        let (Some(&oldest), Some(&newest)) =
+            (tx.frames.keys().next(), tx.frames.keys().next_back())
         else {
             // The task waits for the next send instead of ending, so sending one message
             // after another never starts a task per message.
@@ -494,9 +551,14 @@ impl PeerState {
         if since < wait {
             return Probe::Wait(wait - since);
         }
-        let mut frames = vec![(oldest, first.frame.clone())];
-        if newest != oldest {
-            frames.push((newest, last.frame.clone()));
+        let mut frames = Vec::with_capacity(2);
+        for seq in [oldest, newest] {
+            if let Some(packet) = tx.frames.get_mut(&seq)
+                && frames.last().is_none_or(|(last, _)| *last != seq)
+            {
+                packet.resend(now);
+                frames.push((seq, packet.frame.clone()));
+            }
         }
         tx.backoff = tx.backoff.saturating_add(1);
         tx.last_activity = now;
@@ -1458,6 +1520,39 @@ mod tests {
         assert!(
             !peer.try_queue(0, 1, 64, stream_frame).arm_probe,
             "a parked timer is woken, not started again"
+        );
+    }
+
+    #[test]
+    fn retransmissions_are_spaced_by_the_wait_before_the_first() {
+        let peer = PeerState::new(PeerAddr::Direct("127.0.0.1:1".parse().unwrap()));
+        let _ = peer.try_queue(0, 2, 64, stream_frame);
+        let max = Duration::from_secs(1);
+        std::thread::sleep(Duration::from_millis(50));
+        // The NACK came 50 ms after the frame left: a repeat 0 ms later is not honoured
+        // even though the stale estimate would allow it.
+        assert_eq!(
+            peer.frames_for_retransmit(0, &[1], Duration::ZERO, max)
+                .len(),
+            1
+        );
+        assert!(
+            peer.frames_for_retransmit(0, &[1], Duration::ZERO, max)
+                .is_empty()
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            peer.frames_for_retransmit(0, &[1], Duration::ZERO, max)
+                .len(),
+            1
+        );
+        // A frame sent again is not timed by its acknowledgement (Karn); one sent once is.
+        peer.on_ack(0, 2, 1024);
+        assert_eq!(peer.ack_rtt(), None);
+        peer.on_ack(0, 3, 1024);
+        assert!(
+            peer.ack_rtt()
+                .is_some_and(|rtt| rtt >= Duration::from_millis(100))
         );
     }
 
