@@ -273,6 +273,9 @@ pub struct PeerState {
     ik_timestamp: AtomicU64,
     /// Whether `PeerEvent::Connected` (or `Reset`) was emitted for this state.
     announced: std::sync::atomic::AtomicBool,
+    /// When this state was created: a session's state is created when it is installed.
+    #[cfg(feature = "security")]
+    installed: Instant,
 }
 
 /// Why a peer's sessions ended, once they did; shared by every state of one peer for as
@@ -349,6 +352,8 @@ impl PeerState {
             #[cfg(feature = "security")]
             ik_timestamp: AtomicU64::new(0),
             announced: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "security")]
+            installed: Instant::now(),
         }
     }
 
@@ -734,6 +739,13 @@ impl PeerState {
     #[must_use]
     pub fn remote_static_key(&self) -> Option<[u8; 32]> {
         *self.remote_static_key.read()
+    }
+
+    /// When this state was created, which for a session is when it was installed.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn installed_at(&self) -> Instant {
+        self.installed
     }
 
     /// Timestamp of the IK initiation that opened or last rekeyed this session.

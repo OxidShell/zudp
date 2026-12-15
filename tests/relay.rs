@@ -566,43 +566,108 @@ async fn punched_pair() -> (Socket, Socket, Socket, SocketAddr, PeerAddr, PeerAd
     (r, a, b, relay_addr, to_b, to_a)
 }
 
+/// A socket keeps one session per remote key: dialing a key through a relay while a
+/// direct session with it exists (or the other way round) gets that session.
 #[tokio::test]
-async fn direct_and_relayed_session_to_same_peer_coexist() {
+async fn direct_and_relayed_dials_of_one_key_share_one_session() {
     let (_relay, relay_addr, _) = relay(RelayLimits::default()).await;
-    let (a, _) = client(lo().punching(false), relay_addr).await;
+    let (a, a_key) = client(lo().punching(false), relay_addr).await;
     let (mut b, b_key) = client(lo().punching(false), relay_addr).await;
     let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-    let mut a_events = a.events();
-    let direct = a.connect(b_addr).await.unwrap();
-    a.send(b"d0".to_vec(), direct).await.unwrap();
-    assert_eq!(drain(&mut b, Duration::from_millis(300)).await.len(), 1);
-
-    let via = a.connect_via(relay_addr, b_key).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    while let Some(event) = a_events.try_recv() {
-        assert!(
-            !matches!(
-                event,
-                PeerEvent::Migrated { .. }
-                    | PeerEvent::Reset { .. }
-                    | PeerEvent::Disconnected { .. }
-            ),
-            "{event:?}"
-        );
-    }
+    let (mut a_events, mut b_events) = (a.events(), b.events());
+    let direct = a.connect_with_key(b_addr, b_key).await.unwrap();
+    assert_eq!(direct, PeerAddr::Direct(b_addr));
+    assert_eq!(a.connect_via(relay_addr, b_key).await.unwrap(), direct);
+    // The other way round: B holds A's key on the direct session A opened.
+    assert_eq!(
+        b.connect_via(relay_addr, a_key).await.unwrap(),
+        PeerAddr::Direct(a_addr)
+    );
     a.send(b"over-direct".to_vec(), direct).await.unwrap();
-    a.send(b"over-relay".to_vec(), via).await.unwrap();
     let got = drain(&mut b, Duration::from_millis(400)).await;
-    assert!(
-        got.iter()
-            .any(|p| p.msg == b"over-direct" && p.from == a_addr),
-        "direct session broken"
-    );
-    assert!(
-        got.iter()
-            .any(|p| p.msg == b"over-relay" && p.from.is_relayed()),
-        "relayed session broken"
-    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].from, a_addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for events in [&mut a_events, &mut b_events] {
+        let mut connected = 0;
+        while let Some(event) = events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    PeerEvent::Migrated { .. }
+                        | PeerEvent::Reset { .. }
+                        | PeerEvent::Disconnected { .. }
+                ),
+                "{event:?}"
+            );
+            connected += usize::from(matches!(event, PeerEvent::Connected { .. }));
+        }
+        assert_eq!(connected, 1);
+    }
+    assert!(a.peer_stats(relayed(relay_addr, b_key)).is_none());
+}
+
+/// Dialing one key directly and through a relay at once ends in one session on both ends,
+/// carrying data both ways; revoking the key ends it.
+#[tokio::test]
+async fn concurrent_direct_and_relayed_dials_of_one_key_make_one_session() {
+    for round in 0..4 {
+        let (_relay, relay_addr, relay_key) = relay(RelayLimits::default()).await;
+        let (mut a, a_key) = client(lo().punching(false), relay_addr).await;
+        let b_keys = Keypair::generate();
+        let mut b: Socket = lo()
+            .port(0)
+            .security(b_keys.clone())
+            .key_policy(zudp::KeyPolicy::AllowList)
+            .accept_relayed_from(relay_addr)
+            .punching(false)
+            .listen()
+            .await
+            .unwrap();
+        b.set_allowed_keys([relay_key, a_key]).unwrap();
+        b.connect(relay_addr).await.unwrap();
+        let (mut a_events, mut b_events) = (a.events(), b.events());
+        let b_addr = b.local_addr().unwrap();
+        let (direct, via) = tokio::join!(
+            a.connect_with_key(b_addr, b_keys.public),
+            a.connect_via(relay_addr, b_keys.public),
+        );
+        let (direct, via) = (direct.unwrap(), via.unwrap());
+        assert_eq!(direct, via, "round {round}");
+        a.send(b"to-b".to_vec(), direct).await.unwrap();
+        let got = drain(&mut b, Duration::from_millis(400)).await;
+        assert_eq!(got.len(), 1, "round {round}");
+        let to_a = got[0].from;
+        b.send(b"to-a".to_vec(), to_a).await.unwrap();
+        let got = drain(&mut a, Duration::from_millis(400)).await;
+        assert_eq!(got.len(), 1, "round {round}");
+        assert_eq!(got[0].from, direct);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut sessions = 0i32;
+        while let Some(event) = b_events.try_recv() {
+            match event {
+                PeerEvent::Connected { key, .. } if key != Some(relay_key) => sessions += 1,
+                PeerEvent::Disconnected { .. } => sessions -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(sessions, 1, "round {round}");
+        while let Some(event) = a_events.try_recv() {
+            assert!(
+                !matches!(event, PeerEvent::Disconnected { .. }),
+                "round {round}: {event:?}"
+            );
+        }
+        assert_eq!(b.peer_remote_static_key(to_a), Some(a_key));
+        assert!(b.revoke_key(a_key).unwrap());
+        let (addr, reason) = disconnected(&mut a_events).await;
+        assert_eq!(addr, direct, "round {round}");
+        assert_eq!(
+            reason,
+            zudp::DisconnectReason::Closed(zudp::CloseReason::Removed)
+        );
+        assert!(a.peer_remote_static_key(direct).is_none());
+    }
 }
 
 #[tokio::test]
@@ -801,7 +866,7 @@ async fn a_full_relay_makes_room_in_the_heaviest_source() {
 }
 
 #[tokio::test]
-async fn session_unknown_reaches_the_relayed_session_sharing_an_address() {
+async fn session_unknown_reaches_a_punched_relayed_session() {
     let (_relay, relay_addr, _) = relay(RelayLimits::default()).await;
     let (a_keys, b_keys) = (Keypair::generate(), Keypair::generate());
     let a_port = common::free_port();
@@ -817,7 +882,6 @@ async fn session_unknown_reaches_the_relayed_session_sharing_an_address() {
         a
     };
     let a = a_socket().await;
-    let a_addr = a.local_addr().unwrap();
     let b: Socket = lo()
         .port(0)
         .security(b_keys.clone())
@@ -826,9 +890,7 @@ async fn session_unknown_reaches_the_relayed_session_sharing_an_address() {
         .unwrap();
     b.connect(relay_addr).await.unwrap();
     let mut b_events = b.events();
-    // B opens a direct and a relayed session to A and punches the relayed one: both now
-    // answer from A's address.
-    b.connect(a_addr).await.unwrap();
+    // B opens a relayed session to A and punches it: it now answers from A's address.
     let to_a = b.connect_via(relay_addr, a_keys.public).await.unwrap();
     b.punch(to_a).unwrap();
     a.punch(relayed(relay_addr, b_keys.public)).unwrap();

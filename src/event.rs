@@ -61,6 +61,11 @@ pub enum DisconnectReason {
     /// The remote ended the session on purpose and said why.  Only a secure session can be
     /// closed: the notice is authenticated inside it, so nobody else can end it.
     Closed(CloseReason),
+    /// A newer session with the same remote static key took over (a socket keeps one
+    /// session per remote key): the remote restarted, or opened its session at another
+    /// address or path.  The new session is announced with
+    /// [`PeerEvent::Connected`] (or [`PeerEvent::Reset`]) under its own handle.
+    Replaced,
 }
 
 /// Why the remote closed a session; carried by [`DisconnectReason::Closed`].
@@ -72,6 +77,9 @@ pub enum CloseReason {
     Removed,
     /// The remote socket was closed (its last handle was dropped).
     Shutdown,
+    /// The remote keeps another session with us (it holds one per static key): the one
+    /// closed lost to a session opened at the same time over another address or path.
+    Replaced,
     /// A reason this version does not know, by its wire code.
     Other(u8),
 }
@@ -79,6 +87,7 @@ pub enum CloseReason {
 impl CloseReason {
     const REMOVED: u8 = 1;
     const SHUTDOWN: u8 = 2;
+    const REPLACED: u8 = 3;
 
     /// The code this reason travels as in a `Close` frame.
     #[cfg_attr(
@@ -92,6 +101,7 @@ impl CloseReason {
         match self {
             Self::Removed => Self::REMOVED,
             Self::Shutdown => Self::SHUTDOWN,
+            Self::Replaced => Self::REPLACED,
             Self::Other(code) => code,
         }
     }
@@ -102,6 +112,7 @@ impl From<u8> for CloseReason {
         match code {
             Self::REMOVED => Self::Removed,
             Self::SHUTDOWN => Self::Shutdown,
+            Self::REPLACED => Self::Replaced,
             other => Self::Other(other),
         }
     }
@@ -158,6 +169,7 @@ mod tests {
         for reason in [
             CloseReason::Removed,
             CloseReason::Shutdown,
+            CloseReason::Replaced,
             CloseReason::Other(0),
         ] {
             assert_eq!(CloseReason::from(reason.code()), reason);

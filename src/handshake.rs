@@ -210,15 +210,53 @@ pub(crate) enum Pattern {
 }
 
 /// How a handshake that someone is waiting on ended.
-#[derive(Debug)]
 pub(crate) enum Outcome {
-    /// Installed as the peer state with this generation.
-    Ready {
-        generation: u64,
-    },
+    /// The session with the peer: the one this handshake installed, or the one that already
+    /// held the peer's key when it finished (a socket keeps one session per remote key).
+    Ready(Arc<PeerState>),
     KeyMismatch,
     /// The relay could not deliver to the target.
     Unreachable,
+    /// The application removed the peer while we were dialing it.
+    Removed,
+}
+
+/// Whoever waits for a session with one peer.
+pub(crate) type Waiters = Vec<oneshot::Sender<Outcome>>;
+
+/// Tell every waiter in `waiters` how its dial ended.
+pub(crate) fn notify(waiters: Waiters, outcome: impl Fn() -> Outcome) {
+    for waiter in waiters {
+        let _ = waiter.send(outcome());
+    }
+}
+
+/// Dials that wait for a session with a key without a handshake of their own: dials that
+/// lost a simultaneous open to the remote's handshake, and dials that found a session the
+/// remote is opening.  The next session installed with the key settles them.
+#[derive(Default)]
+pub(crate) struct Followers(HashMap<[u8; 32], Waiters>);
+
+impl Followers {
+    /// Wait for the next session with `key`.
+    pub(crate) fn add(&mut self, key: [u8; 32], waiters: Waiters) {
+        if !waiters.is_empty() {
+            self.0.entry(key).or_default().extend(waiters);
+        }
+    }
+
+    /// Everyone waiting for a session with `key`.
+    pub(crate) fn take(&mut self, key: &[u8; 32]) -> Waiters {
+        self.0.remove(key).unwrap_or_default()
+    }
+
+    /// Forget waiters that stopped waiting.
+    fn prune(&mut self) {
+        self.0.retain(|_, waiters| {
+            waiters.retain(|w| !w.is_closed());
+            !waiters.is_empty()
+        });
+    }
 }
 
 /// A handshake in progress with one remote address.
@@ -263,6 +301,13 @@ impl Pending {
         }
     }
 
+    /// `true` for a dial that opens a new session with exactly `key` (not a rekey).
+    fn dials_fresh(&self, key: &[u8; 32]) -> bool {
+        self.role == Role::Initiator
+            && self.rekeys == 0
+            && self.target.is_some_and(|t| keys_equal(&t, key))
+    }
+
     /// `true` when our first message's ephemeral key beats the one `payload` starts with:
     /// both sides initiated at once and ours is the handshake that goes on.
     fn wins_tie(&self, payload: &[u8]) -> bool {
@@ -305,6 +350,26 @@ impl Slot {
     }
 }
 
+/// `true` while we dial a new session with `key` at any address.
+fn dialing_key(pending: &PendingMap, key: &[u8; 32]) -> bool {
+    pending
+        .values()
+        .any(|slot| slot.initiator.as_ref().is_some_and(|p| p.dials_fresh(key)))
+}
+
+/// End every dial of a new session with `key`, wherever it goes: a session with the key
+/// exists or is coming, and the socket keeps one.  Returns their waiters.
+pub(crate) fn settle_dials(pending: &mut PendingMap, key: &[u8; 32]) -> Waiters {
+    let mut waiters = Vec::new();
+    pending.retain(|_, slot| {
+        if slot.initiator.as_ref().is_some_and(|p| p.dials_fresh(key)) {
+            waiters.extend(slot.initiator.take().and_then(|mut p| p.waiter.take()));
+        }
+        !slot.is_empty()
+    });
+    waiters
+}
+
 pub(crate) type PendingMap = HashMap<PeerAddr, Slot>;
 
 /// The latest IK initiation seen from one initiator key, and our answer to it.
@@ -319,7 +384,7 @@ pub(crate) struct SeenInitiation {
 pub(crate) type InitiationMap = HashMap<[u8; 32], SeenInitiation>;
 
 /// A finished handshake and whoever is waiting for it.
-pub(crate) type Done = (Established, Option<oneshot::Sender<Outcome>>);
+pub(crate) type Done = (Established, Waiters);
 
 /// What one handshake message produced: a reply to send, and a finished session.
 pub(crate) type StepResult = (Option<Bytes>, Option<Done>);
@@ -345,6 +410,8 @@ pub(crate) struct Established {
     pub finish_wire: Option<Bytes>,
     /// IK responder: the initiation's timestamp, kept with the session it opened.
     pub ik_timestamp: Option<u64>,
+    /// When the handshake reached us (responder) or we started it (initiator).
+    pub started: Instant,
 }
 
 fn wire(step: u8, payload: impl Into<Bytes>) -> Bytes {
@@ -511,6 +578,7 @@ pub(crate) fn cancel_for_key(inner: &EngineInner, key: &[u8; 32]) {
             || p.target.is_some_and(|k| keys_equal(&k, key))
     };
     let mut pending = inner.pending.lock();
+    notify(inner.followers.lock().take(key), || Outcome::KeyMismatch);
     pending.retain(|addr, slot| {
         if addr.key().is_some_and(|k| keys_equal(&k, key)) {
             slot.fail(|| Outcome::KeyMismatch);
@@ -523,6 +591,14 @@ pub(crate) fn cancel_for_key(inner: &EngineInner, key: &[u8; 32]) {
         slot.responders.retain(|p| !with_key(p));
         !slot.is_empty()
     });
+}
+
+/// The application removed the session with `key`: end the dials of new sessions with
+/// it and the waits for one, so none of them opens it again.
+pub(crate) fn cancel_dials(inner: &EngineInner, key: &[u8; 32]) {
+    let dials = settle_dials(&mut inner.pending.lock(), key);
+    notify(dials, || Outcome::Removed);
+    notify(inner.followers.lock().take(key), || Outcome::Removed);
 }
 
 /// Compare two static keys in constant time.
@@ -564,8 +640,9 @@ fn into_established(
             install,
             finish_wire,
             ik_timestamp: None,
+            started: pending.started,
         },
-        pending.waiter,
+        pending.waiter.into_iter().collect(),
     ))
 }
 
@@ -615,20 +692,18 @@ fn loses_tie(pending: &PendingMap, from: PeerAddr, payload: &[u8]) -> bool {
 /// A session with `key` was just established at `from` by a handshake the remote
 /// started: if it settles our own dial of `from`, that dial is over and its waiter is
 /// handed over.
-fn settle_dial(
-    pending: &mut PendingMap,
-    from: PeerAddr,
-    key: Option<[u8; 32]>,
-) -> Option<oneshot::Sender<Outcome>> {
-    let slot = pending.get_mut(&from)?;
+fn settle_dial(pending: &mut PendingMap, from: PeerAddr, key: Option<[u8; 32]>) -> Waiters {
+    let Some(slot) = pending.get_mut(&from) else {
+        return Vec::new();
+    };
     if !slot.initiator.as_ref().is_some_and(|p| p.settled_by(key)) {
-        return None;
+        return Vec::new();
     }
     let waiter = slot.initiator.take().and_then(|mut p| p.waiter.take());
     if slot.is_empty() {
         pending.remove(&from);
     }
-    waiter
+    waiter.into_iter().collect()
 }
 
 fn respond(
@@ -765,17 +840,32 @@ fn respond_ik(
         return (None, None);
     }
     // The table may have forgotten this key; the live session it opened has not.
-    if live_ik_timestamp(inner, from, &key).is_some_and(|ts| theirs.timestamp <= ts) {
+    if live_ik_timestamp(inner, &key).is_some_and(|ts| theirs.timestamp <= ts) {
         tracing::debug!(target: "zudp::handshake", peer = %from, "IK initiation older than the live session ignored");
         return (None, None);
     }
-    if !loses_tie(pending, from, payload) {
+    // Both ends dialing each other, at whatever addresses: the larger static key keeps
+    // dialing and the other answers, so both settle on the same handshake however many
+    // addresses each tries.
+    let crossing = theirs.rekeys == 0 && dialing_key(pending, &key);
+    if crossing {
+        if kp.public > key {
+            tracing::debug!(target: "zudp::handshake", peer = %from, "simultaneous open — our dial goes on");
+            return (None, None);
+        }
+    } else if !loses_tie(pending, from, payload) {
         return (None, None);
     }
     let Ok(claim) = fresh_index(inner) else {
         return (None, None);
     };
     let waiter = settle_dial(pending, from, Some(key));
+    if crossing {
+        // The remote may confirm a session it opened at another of our addresses: whoever
+        // waited for our dials waits for the next session with its key.
+        let dials = settle_dials(pending, &key);
+        inner.followers.lock().add(key, dials);
+    }
     let ours = Hello {
         index: claim.index,
         caps: local_caps(inner),
@@ -811,12 +901,12 @@ fn respond_ik(
         last_received: Some(payload.clone()),
         our_ephemeral: None,
         target: None,
-        waiter,
+        waiter: None,
     };
     match into_established(inner, state, install, None) {
-        Ok(mut done) => {
-            done.0.ik_timestamp = Some(theirs.timestamp);
-            (Some(reply), Some(done))
+        Ok((mut established, _)) => {
+            established.ik_timestamp = Some(theirs.timestamp);
+            (Some(reply), Some((established, waiter)))
         }
         Err(e) => {
             tracing::error!(target: "zudp::handshake", "IK split: {e}");
@@ -825,14 +915,10 @@ fn respond_ik(
     }
 }
 
-/// The newest IK timestamp of the live session with `key` that a handshake from `from`
-/// would replace: the direct session authenticated with `key`, or the relayed one at
-/// `from`.
-fn live_ik_timestamp(inner: &EngineInner, from: PeerAddr, key: &[u8; 32]) -> Option<u64> {
-    let peer = match from {
-        PeerAddr::Direct(_) => inner.by_key.get(key).map(|r| r.value().clone()),
-        PeerAddr::Relayed { .. } => inner.peers.get(&from).map(|r| r.value().clone()),
-    }?;
+/// The newest IK timestamp of the live session with `key`, wherever it runs (direct or
+/// relayed): a handshake with `key` from any address would replace it.
+fn live_ik_timestamp(inner: &EngineInner, key: &[u8; 32]) -> Option<u64> {
+    let peer = inner.by_key.get(key).map(|r| r.value().clone())?;
     peer.remote_static_key()
         .is_some_and(|k| keys_equal(&k, key))
         .then(|| peer.ik_timestamp())
@@ -1028,11 +1114,12 @@ fn finish_as_responder(
         tracing::debug!(target: "zudp::security", "handshake aborted — remote key not accepted");
         return (None, None);
     }
-    let waiter = settle_dial(pending, from, key);
-    let mut state = state;
-    state.waiter = waiter;
+    let waiters = settle_dial(pending, from, key);
     match into_established(inner, state, Install::Fresh, None) {
-        Ok(done) => (None, Some(done)),
+        Ok((established, mut own)) => {
+            own.extend(waiters);
+            (None, Some((established, own)))
+        }
         Err(e) => {
             tracing::error!(target: "zudp::handshake", "split: {e}");
             (None, None)
@@ -1133,6 +1220,7 @@ pub(crate) fn on_cookie_reply(
 /// Drop half-open handshakes older than the handshake timeout.
 pub(crate) fn expire(inner: &EngineInner) {
     expire_states(&mut inner.pending.lock(), inner.config.handshake_timeout);
+    inner.followers.lock().prune();
 }
 
 /// [`expire`] on a table already locked.
@@ -1236,18 +1324,21 @@ pub(crate) enum Initiate {
 
 /// Run a full handshake with `peer` as initiator.
 ///
-/// Returns once the session is established on both ends: for XX, something authenticated
-/// came back from the remote; for IK, its reply did.  Fails with
-/// [`Error::HandshakeTimeout`] or [`Error::KeyMismatch`].
+/// Returns the session once it is established on both ends: for XX, something
+/// authenticated came back from the remote; for IK, its reply did.  A socket keeps one
+/// session per remote key, so this is the session that already held the key when our
+/// handshake finished, or the one that settled it first (another of our dials of the same
+/// key, or the remote's own), wherever it runs.  Fails with [`Error::HandshakeTimeout`] or
+/// [`Error::KeyMismatch`]; [`Error::NoSession`] on a socket without a keypair.
 pub(crate) async fn initiate(
     engine: &Weak<EngineInner>,
     peer: PeerAddr,
     how: Initiate,
-) -> Result<(), Error> {
+) -> Result<Arc<PeerState>, Error> {
     let (deadline, rx) = {
         let inner = engine.upgrade().ok_or_else(stopped)?;
         let Some(kp) = inner.keypair.as_ref() else {
-            return Ok(());
+            return Err(Error::NoSession { peer });
         };
         if let Initiate::Ik(key) | Initiate::Rekey { key, .. } = how
             && !key_allowed(&inner, Some(key))
@@ -1282,20 +1373,18 @@ pub(crate) async fn initiate(
     })
     .await;
     match outcome {
-        Some(Outcome::Ready { generation }) => match how {
-            Initiate::Xx => confirm(engine, peer, deadline, generation).await,
+        Some(Outcome::Ready(session)) => match how {
+            Initiate::Xx => confirm(engine, session, deadline).await,
             // The reply was sealed by the responder's half of the session: it is up, with
             // the key we dialed or not at all.
             Initiate::Ik(key) | Initiate::Rekey { key, .. } => {
                 let inner = engine.upgrade().ok_or_else(stopped)?;
-                let holds_key = inner
-                    .peers
-                    .get(&peer)
-                    .filter(|p| p.generation == generation)
-                    .and_then(|p| p.remote_static_key())
-                    .is_some_and(|k| keys_equal(&k, &key));
+                let holds_key = inner.is_current(&session)
+                    && session
+                        .remote_static_key()
+                        .is_some_and(|k| keys_equal(&k, &key));
                 if holds_key {
-                    Ok(())
+                    Ok(session)
                 } else {
                     Err(Error::KeyMismatch)
                 }
@@ -1305,6 +1394,7 @@ pub(crate) async fn initiate(
         Some(Outcome::Unreachable) => Err(Error::Unreachable {
             key: peer.key().unwrap_or_default(),
         }),
+        Some(Outcome::Removed) => Err(Error::PeerRemoved { peer }),
         None => {
             if let Some(inner) = engine.upgrade() {
                 let mut pending = inner.pending.lock();
@@ -1317,6 +1407,22 @@ pub(crate) async fn initiate(
             }
             Err(Error::HandshakeTimeout { peer })
         }
+    }
+}
+
+/// Wait until `deadline` for the next session with `key` without dialing: the remote is
+/// opening one (an IK session it initiated waits for its first frame).  `None` when none
+/// came, or the wait was ended (the key was revoked, the peer removed).
+pub(crate) async fn follow(
+    engine: &Weak<EngineInner>,
+    key: [u8; 32],
+    deadline: Instant,
+) -> Option<Arc<PeerState>> {
+    let (tx, rx) = oneshot::channel();
+    engine.upgrade()?.followers.lock().add(key, vec![tx]);
+    match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(Outcome::Ready(session))) => Some(session),
+        _ => None,
     }
 }
 
@@ -1357,31 +1463,25 @@ where
     }
 }
 
-/// Wait for the first authenticated frame from `peer`, resending msg3 and a Ping meanwhile.
+/// Wait for the first authenticated frame of `session`, resending msg3 and a Ping meanwhile.
 async fn confirm(
     engine: &Weak<EngineInner>,
-    peer: PeerAddr,
+    session: Arc<PeerState>,
     deadline: Instant,
-    generation: u64,
-) -> Result<(), Error> {
+) -> Result<Arc<PeerState>, Error> {
     let mut delay = RETRY_MIN;
     loop {
-        let (session, inner) = {
-            let inner = engine.upgrade().ok_or_else(stopped)?;
-            let session = inner
-                .peers
-                .get(&peer)
-                .map(|r| r.value().clone())
-                .filter(|p| p.generation == generation)
-                .ok_or(Error::HandshakeTimeout { peer })?;
-            (session, inner)
-        };
+        let peer = session.addr();
+        let inner = engine.upgrade().ok_or_else(stopped)?;
+        if !inner.is_current(&session) {
+            return Err(Error::HandshakeTimeout { peer });
+        }
         let wait = session.confirmed_notify.notified();
         tokio::pin!(wait);
         wait.as_mut().enable();
         if session.is_confirmed() {
             session.clear_finish_wire();
-            return Ok(());
+            return Ok(session.clone());
         }
         let sock = inner.get_socket();
         let ping =

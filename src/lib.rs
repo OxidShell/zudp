@@ -1201,6 +1201,8 @@ impl Inner {
             #[cfg(feature = "security")]
             pending_indexes: Arc::default(),
             #[cfg(feature = "security")]
+            followers: parking_lot::Mutex::default(),
+            #[cfg(feature = "security")]
             allowed_keys: handshake::AllowedKeys::new(
                 config.key_policy,
                 config.pinned_keys.iter().copied(),
@@ -1304,7 +1306,36 @@ impl Inner {
         {
             return Err(Error::KeyMismatch);
         }
+        if let Some(session) = self.session_with_key(key).await {
+            return Ok(session.live());
+        }
         self.connect_as(peer, handshake::Initiate::Ik(key)).await
+    }
+
+    /// The session with `key` when the socket holds one, wherever it runs: a socket keeps
+    /// one session per remote key, so a dial of a key it already holds gets that session.
+    /// While a session the remote opened with `key` waits for its first frame, the remote
+    /// is about to confirm it: wait for it (up to the handshake timeout) rather than open a
+    /// second one.
+    #[cfg(feature = "security")]
+    async fn session_with_key(&self, key: [u8; 32]) -> Option<Arc<PeerState>> {
+        if !self.engine.secured() || !self.engine.allowed_keys.admits(Some(key)) {
+            return None;
+        }
+        if let Some(session) = self.engine.by_key.get(&key).map(|r| r.value().clone())
+            && self.engine.is_current(&session)
+            && session.has_channel()
+            && session.is_confirmed()
+        {
+            return Some(session);
+        }
+        if !self.engine.unconfirmed.lock().holds_key(&key) {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + self.config.handshake_timeout;
+        handshake::follow(&Arc::downgrade(&self.engine), key, deadline)
+            .await
+            .filter(|p| self.engine.is_current(p))
     }
 
     async fn connect_as(
@@ -1321,10 +1352,28 @@ impl Inner {
         }
         // Pre-create the peer entry so ZudpConn can share the live address and end.
         let peer_state = self.get_or_create_peer(handle);
-        let live = peer_state.live();
+        #[cfg_attr(
+            not(feature = "security"),
+            expect(unused_mut, reason = "only secure dials can settle elsewhere")
+        )]
+        let mut live = peer_state.live();
         #[cfg(feature = "security")]
         if self.engine.secured() {
-            handshake::initiate(&Arc::downgrade(&self.engine), handle, how).await?;
+            let dialed = handshake::initiate(&Arc::downgrade(&self.engine), handle, how).await;
+            let session = match dialed {
+                Ok(session) => session,
+                Err(e) => {
+                    self.forget_placeholder(&peer_state);
+                    return Err(e);
+                }
+            };
+            if !session.addr().direct().is_some_and(|a| a == peer) {
+                // Another session with the same key settled the dial: the socket keeps
+                // that one, wherever it runs.
+                self.forget_placeholder(&peer_state);
+                return Ok(session.live());
+            }
+            live = session.live();
         }
         if !self.engine.secured()
             && let Some(ping) = engine::ping_for(&self.engine, &peer_state)
@@ -1336,6 +1385,21 @@ impl Inner {
         // Probe path MTU in background; sends use config.mtu until discovery completes.
         engine::spawn_mtu_probe(&self.engine, peer);
         Ok(live)
+    }
+
+    /// Drop the state a dial created at its address when no session was installed there.
+    #[cfg(feature = "security")]
+    fn forget_placeholder(&self, placeholder: &Arc<PeerState>) {
+        let addr = placeholder.addr();
+        if !placeholder.has_channel()
+            && self
+                .engine
+                .peers
+                .remove_if(&addr, |_, p| Arc::ptr_eq(p, placeholder))
+                .is_some()
+        {
+            self.engine.unindex(placeholder);
+        }
     }
 
     /// The confirmed secure session with `peer`, if there is one.
@@ -1358,20 +1422,20 @@ impl Inner {
             });
         }
         let handle = PeerAddr::Relayed { relay, key: target };
-        if self.established(handle).is_none() {
-            // The target's key is the handle itself: one round trip through the relay.
-            handshake::initiate(
-                &Arc::downgrade(&self.engine),
-                handle,
-                handshake::Initiate::Ik(target),
-            )
-            .await?;
+        if let Some(existing) = self.established(handle) {
+            return Ok(existing.live());
         }
-        self.engine
-            .peers
-            .get(&handle)
-            .map(|p| p.live())
-            .ok_or(Error::HandshakeTimeout { peer: handle })
+        if let Some(session) = self.session_with_key(target).await {
+            return Ok(session.live());
+        }
+        // The target's key is the handle itself: one round trip through the relay.
+        let session = handshake::initiate(
+            &Arc::downgrade(&self.engine),
+            handle,
+            handshake::Initiate::Ik(target),
+        )
+        .await?;
+        Ok(session.live())
     }
 
     #[cfg(feature = "security")]
@@ -2057,11 +2121,22 @@ impl<M> ZudpSocket<M> {
     }
 
     /// Open a session with the direct peer at `peer` whose static public key is `key`; see
-    /// [`Zudp::connect_with_key`].
+    /// [`Zudp::connect_with_key`].  Returns the handle of the session with `key`.
+    ///
+    /// A socket keeps at most one session per remote static key, direct or relayed.  So a
+    /// key it already holds a session with gets that session, wherever it runs, and dials
+    /// of one key at several addresses at once (a peer with several interfaces) all return
+    /// the session the first answer opened; the other handshakes are dropped before
+    /// anything is sent under their keys, so no message is lost to them.  When both ends
+    /// dial each other at once, the larger static key's handshake goes on and the other
+    /// end's dials return it.  While a session the remote opened with `key` waits for its
+    /// first frame, this waits for it (up to the handshake timeout) instead of opening
+    /// another.
     ///
     /// # Errors
     /// As [`Zudp::connect_with_key`]; [`Error::KeyMismatch`] as well when a session with
-    /// `peer` is already up under another key.
+    /// `peer` is already up under another key, and [`Error::PeerRemoved`] when the
+    /// application removed the peer meanwhile.
     #[cfg(feature = "security")]
     pub async fn connect_with_key(
         &self,
@@ -2073,7 +2148,10 @@ impl<M> ZudpSocket<M> {
 
     /// Open an end-to-end session with the peer whose static public key is `target`,
     /// through the relay node at `relay`, and return its handle
-    /// ([`PeerAddr::Relayed`]).
+    /// ([`PeerAddr::Relayed`]).  A socket keeps one session per remote key: when it already
+    /// holds one with `target` (a direct one, say), or a dial of `target` at another
+    /// address finishes first, that session's handle is returned instead (see
+    /// [`connect_with_key`](Self::connect_with_key)).
     ///
     /// This socket must already hold a session with the relay (see
     /// [`connect`](Self::connect)).  The Noise IK handshake with `target` (one round trip:
@@ -2421,7 +2499,7 @@ impl<M> ZudpConn<M> {
         match reason {
             DisconnectReason::TimedOut => Error::PeerTimeout { peer: addr },
             DisconnectReason::Closed(reason) => Error::PeerClosed { peer: addr, reason },
-            DisconnectReason::Removed | DisconnectReason::Evicted => {
+            DisconnectReason::Removed | DisconnectReason::Evicted | DisconnectReason::Replaced => {
                 Error::PeerRemoved { peer: addr }
             }
             // Only relayed peers become unreachable, and only with `security`.

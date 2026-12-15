@@ -14,9 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::oneshot;
-
-use crate::{handshake::Outcome, rate::network_of, security::SecureChannel};
+use crate::{handshake::Waiters, rate::network_of, security::SecureChannel};
 
 /// Unconfirmed sessions kept per source network (an IPv4 address or IPv6 /64): enough for
 /// a crowd behind one NAT reconnecting at once.
@@ -30,8 +28,8 @@ pub(crate) struct Entry {
     pub key: [u8; 32],
     /// Timestamp of the initiation that opened it.
     pub timestamp: Option<u64>,
-    /// Our own dial of `addr` that this session settles, if any.
-    pub waiter: Option<oneshot::Sender<Outcome>>,
+    /// Our own dials that this session settles.
+    pub waiters: Waiters,
     created: Instant,
     network: IpAddr,
 }
@@ -43,17 +41,23 @@ impl Entry {
         channel: Arc<SecureChannel>,
         key: [u8; 32],
         timestamp: Option<u64>,
-        waiter: Option<oneshot::Sender<Outcome>>,
+        waiters: Waiters,
     ) -> Self {
         Self {
             addr,
             channel,
             key,
             timestamp,
-            waiter,
+            waiters,
             created: Instant::now(),
             network: network_of(addr.ip()),
         }
+    }
+
+    /// When the initiation that opened it arrived.
+    #[must_use]
+    pub(crate) fn created(&self) -> Instant {
+        self.created
     }
 }
 
@@ -106,6 +110,18 @@ impl Unconfirmed {
             .filter(|(_, e)| pred(e))
             .min_by_key(|(_, e)| e.created)
             .map(|(index, _)| *index)
+    }
+
+    /// `true` while `channel` is an unconfirmed session held here.
+    pub(crate) fn holds(&self, channel: &Arc<SecureChannel>) -> bool {
+        self.entries
+            .get(&channel.local_index())
+            .is_some_and(|e| Arc::ptr_eq(&e.channel, channel))
+    }
+
+    /// `true` while a session the remote with `key` opened waits for its first frame.
+    pub(crate) fn holds_key(&self, key: &[u8; 32]) -> bool {
+        self.entries.values().any(|e| &e.key == key)
     }
 
     /// The session with our index `index`, now confirmed.

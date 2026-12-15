@@ -720,7 +720,9 @@ impl RelayNode {
             .by_key
             .get(key)
             .map(|r| r.value().clone())
-            .filter(|p| p.has_channel() && engine.peers.contains_key(&p.addr()))
+            .filter(|p| {
+                !p.addr().is_relayed() && p.has_channel() && engine.peers.contains_key(&p.addr())
+            })
     }
 
     /// Relay `inner` from `client` to the client with key `to`.

@@ -291,6 +291,9 @@ pub(crate) struct EngineInner {
     /// The session indexes those handshakes hold.
     #[cfg(feature = "security")]
     pub pending_indexes: Arc<crate::handshake::PendingIndexes>,
+    /// Dials waiting for a session the remote opens; locked after `pending`, never before.
+    #[cfg(feature = "security")]
+    pub followers: Mutex<crate::handshake::Followers>,
     /// Static keys sessions may be opened with.
     #[cfg(feature = "security")]
     pub allowed_keys: crate::handshake::AllowedKeys,
@@ -313,7 +316,8 @@ pub(crate) struct EngineInner {
     /// Budget for `SessionUnknown` replies per source IP.
     #[cfg(feature = "security")]
     pub hint_limiter: Mutex<crate::rate::RateLimiter<PeerAddr>>,
-    /// Remote static key → direct session, so a relay node finds the client a key names.
+    /// Remote static key → its session, direct or relayed: a socket keeps at most one
+    /// session per remote key.  A relay node finds the client a key names here.
     #[cfg(feature = "security")]
     pub by_key: DashMap<[u8; 32], Arc<PeerState>>,
     /// IK sessions the remote has not used yet; see [`crate::unconfirmed`].
@@ -408,6 +412,17 @@ impl EngineInner {
             self.unindex(&old);
         }
         fresh
+    }
+
+    /// Put `peer` in the table at `addr`, unindexing whatever state it replaces.
+    #[cfg(feature = "security")]
+    pub fn insert_peer(&self, addr: PeerAddr, peer: Arc<PeerState>) {
+        if !self.peers.contains_key(&addr) {
+            self.make_room(addr);
+        }
+        if let Some(old) = self.peers.insert(addr, peer) {
+            self.unindex(&old);
+        }
     }
 
     /// Keep the peer table under `max_peers` before `new` is added: evict the least
@@ -516,7 +531,9 @@ impl EngineInner {
                     .is_some()
             {
                 #[cfg(feature = "relay")]
-                if let Some(node) = &self.relay {
+                if let Some(node) = &self.relay
+                    && !old.addr().is_relayed()
+                {
                     node.forget_client(&key);
                 }
             }
@@ -564,8 +581,55 @@ impl EngineInner {
             return false;
         };
         #[cfg(feature = "security")]
-        self.send_close(&old, crate::CloseReason::Removed);
+        {
+            self.send_close(&old, crate::CloseReason::Removed);
+            // The session was the only one with its key: dials of the key at other
+            // addresses and sessions the remote has started would bring it back.
+            if let Some(key) = old.remote_static_key() {
+                crate::handshake::cancel_dials(self, &key);
+                for index in self.unconfirmed.lock().remove_key(&key) {
+                    self.by_index.remove(&index);
+                }
+            }
+        }
         self.disconnected(&old, addr, DisconnectReason::Removed);
+        true
+    }
+
+    /// The session with remote static key `key`, if one is installed somewhere other than
+    /// `except`.
+    #[cfg(feature = "security")]
+    pub fn session_with_key(&self, key: &[u8; 32], except: PeerAddr) -> Option<Arc<PeerState>> {
+        self.by_key
+            .get(key)
+            .map(|r| r.value().clone())
+            .filter(|p| p.addr() != except && p.has_channel() && self.is_current(p))
+    }
+
+    /// A newer session with the same remote key took over from `old`: tell the remote
+    /// ([`CloseReason::Replaced`](crate::CloseReason::Replaced)), drop its state and report
+    /// it.  With `keep_live`, a [`ZudpConn`](crate::ZudpConn) following `old` moves on to
+    /// the new session instead of ending.  `false` when `old` was no longer current.
+    #[cfg(feature = "security")]
+    pub fn supersede(&self, old: &Arc<PeerState>, keep_live: bool) -> bool {
+        let addr = old.addr();
+        if self
+            .peers
+            .remove_if(&addr, |_, p| Arc::ptr_eq(p, old))
+            .is_none()
+        {
+            return false;
+        }
+        self.unindex(old);
+        self.send_close(old, crate::CloseReason::Replaced);
+        tracing::debug!(target: "zudp::engine", peer = %addr, "session replaced by a newer one with the same key");
+        if !keep_live {
+            old.end(DisconnectReason::Replaced);
+        }
+        self.emit(PeerEvent::Disconnected {
+            addr,
+            reason: DisconnectReason::Replaced,
+        });
         true
     }
 
@@ -1991,61 +2055,151 @@ pub(crate) async fn handle_handshake(
     inner: &Arc<EngineInner>,
 ) {
     let (reply, done) = crate::handshake::on_message(inner, from, step, version, payload);
-    if let Some((established, waiter)) = done {
-        let ik_initiator =
-            established.initiator && established.pattern == crate::handshake::Pattern::Ik;
-        let rekeyed = match established.install {
-            crate::handshake::Install::Rekey(index) => {
-                rekey_session(inner, from, established, index)
+    let Some((established, waiters)) = done else {
+        if let Some(reply) = reply {
+            inner.send_handshake(from, reply, "handshake").await;
+        }
+        return;
+    };
+    // A dial of ours that finished after another session with the same key: that session
+    // stays.  Nothing is ever sent under the new keys (no IK Ping, no XX msg3), so the
+    // remote never takes this one up either.
+    if established.initiator
+        && established.install == crate::handshake::Install::Fresh
+        && let Some(key) = established.remote_static
+        && let Some(existing) = inner.session_with_key(&key, from)
+    {
+        tracing::debug!(target: "zudp::engine", peer = %from, existing = %existing.addr(), "dial finished after another session with the same key — keeping that one");
+        settle_key(inner, &key, &existing, waiters);
+        return;
+    }
+    let ik_initiator =
+        established.initiator && established.pattern == crate::handshake::Pattern::Ik;
+    let rekeyed = match established.install {
+        crate::handshake::Install::Rekey(index) => rekey_session(inner, from, established, index),
+        crate::handshake::Install::Fresh => Err(established),
+    };
+    let peer = match rekeyed {
+        Ok(peer) => peer,
+        Err(established) => match from {
+            // One datagram proves nothing about where its sender lives: an IK session
+            // opened toward us waits for its first frame before it becomes a peer.
+            PeerAddr::Direct(addr)
+                if !established.initiator
+                    && established.pattern == crate::handshake::Pattern::Ik =>
+            {
+                hold_unconfirmed(inner, addr, established, waiters);
+                if let Some(reply) = reply {
+                    inner.send_handshake(from, reply, "handshake").await;
+                }
+                return;
             }
-            crate::handshake::Install::Fresh => Err(established),
-        };
-        let peer = match rekeyed {
-            Ok(peer) => peer,
-            Err(established) => match from {
-                // One datagram proves nothing about where its sender lives: an IK session
-                // opened toward us waits for its first frame before it becomes a peer.
-                PeerAddr::Direct(addr)
-                    if !established.initiator
-                        && established.pattern == crate::handshake::Pattern::Ik =>
-                {
-                    hold_unconfirmed(inner, addr, established, waiter);
-                    if let Some(reply) = reply {
-                        inner.send_handshake(from, reply, "handshake").await;
+            _ => match install_session(inner, from, established) {
+                Ok(peer) => peer,
+                Err(kept) => {
+                    if let Some(key) = kept.remote_static_key() {
+                        settle_key(inner, &key, &kept, waiters);
                     }
                     return;
                 }
-                _ => install_session(inner, from, established),
             },
-        };
-        // The key was checked when the handshake revealed it; it may have been revoked
-        // since, before this session existed for the revocation to find.
-        if !crate::handshake::key_allowed(inner, peer.remote_static_key()) {
-            inner.end_session(&peer);
-            if let Some(waiter) = waiter {
-                let _ = waiter.send(crate::handshake::Outcome::KeyMismatch);
-            }
-            return;
+        },
+    };
+    // The key was checked when the handshake revealed it; it may have been revoked
+    // since, before this session existed for the revocation to find.
+    if !crate::handshake::key_allowed(inner, peer.remote_static_key()) {
+        inner.end_session(&peer);
+        crate::handshake::notify(waiters, || crate::handshake::Outcome::KeyMismatch);
+        return;
+    }
+    if ik_initiator {
+        // The reply proved the responder holds the keys; a first frame under them lets
+        // it confirm the session (or start sending with a rekeyed key) at once.
+        peer.mark_confirmed();
+        if let Some(ping) = ping_for(inner, &peer) {
+            peer.mark_sent();
+            inner
+                .send_to_peer(&peer, ping, "first ping under new keys")
+                .await;
         }
-        if ik_initiator {
-            // The reply proved the responder holds the keys; a first frame under them lets
-            // it confirm the session (or start sending with a rekeyed key) at once.
-            peer.mark_confirmed();
-            if let Some(ping) = ping_for(inner, &peer) {
-                peer.mark_sent();
-                inner
-                    .send_to_peer(&peer, ping, "first ping under new keys")
-                    .await;
-            }
-        }
-        if let Some(waiter) = waiter {
-            let _ = waiter.send(crate::handshake::Outcome::Ready {
-                generation: peer.generation,
-            });
+    }
+    match peer.remote_static_key() {
+        Some(key) => settle_key(inner, &key, &peer, waiters),
+        None => {
+            crate::handshake::notify(waiters, || crate::handshake::Outcome::Ready(peer.clone()))
         }
     }
     if let Some(reply) = reply {
         inner.send_handshake(from, reply, "handshake").await;
+    }
+}
+
+/// `peer` is the session with `key`: hand it to `waiters`, to every dial of a new session
+/// with the key (wherever it goes) and to every dial waiting for the remote's session.
+#[cfg(feature = "security")]
+fn settle_key(
+    inner: &EngineInner,
+    key: &[u8; 32],
+    peer: &Arc<PeerState>,
+    mut waiters: crate::handshake::Waiters,
+) {
+    {
+        let mut pending = inner.pending.lock();
+        waiters.extend(crate::handshake::settle_dials(&mut pending, key));
+        waiters.extend(inner.followers.lock().take(key));
+    }
+    crate::handshake::notify(waiters, || crate::handshake::Outcome::Ready(peer.clone()));
+}
+
+/// What a session the remote opened does to `rival`, the session we already hold with
+/// the same key at another handle.
+#[cfg(feature = "security")]
+enum Rivalry {
+    /// The remote's session takes over: the remote gave `rival` up (it restarted, or
+    /// confirmed this one instead).
+    Replace(Arc<PeerState>),
+    /// We dialed the remote after its handshake reached us and our dial finished first:
+    /// the remote's session is the stale one, and `rival` stays.
+    Stale(Arc<PeerState>),
+}
+
+/// Decide between a session the remote opened with `key` (its handshake reached us at
+/// `started`) and the session we already hold with the key at another handle.
+#[cfg(feature = "security")]
+fn rivalry(
+    inner: &EngineInner,
+    key: Option<[u8; 32]>,
+    addr: PeerAddr,
+    started: Instant,
+) -> Option<Rivalry> {
+    let rival = inner.session_with_key(&key?, addr)?;
+    // Our dial only starts after a session the remote opens has reached us when we gave
+    // up waiting for it, and then only our own session can be in use on both ends.
+    if rival.is_initiator() && rival.installed_at() > started {
+        Some(Rivalry::Stale(rival))
+    } else {
+        Some(Rivalry::Replace(rival))
+    }
+}
+
+/// Tell the remote that the session `channel` keys, which it opened toward us at `to`, is
+/// over: we keep another session with it.
+#[cfg(feature = "security")]
+fn refuse_stale(inner: &EngineInner, channel: &crate::security::SecureChannel, to: PeerAddr) {
+    let plain = Frame::Close {
+        reason: crate::CloseReason::Replaced.code(),
+    }
+    .encode();
+    let sock = inner.get_socket();
+    for _ in 0..CLOSE_COPIES {
+        let mut buf = BytesMut::with_capacity(plain.len() + crate::frame::SEAL_OVERHEAD);
+        buf.extend_from_slice(&plain);
+        if let Some((datagram, dest)) =
+            seal_with(channel, buf).and_then(|w| inner.outbound_to(to, w))
+            && !sock.try_send_to(&datagram, dest)
+        {
+            tracing::debug!(target: "zudp::engine", peer = %to, "close notice not sent");
+        }
     }
 }
 
@@ -2133,18 +2287,30 @@ fn retire_keys(inner: &EngineInner, peer: &PeerState) {
     }
 }
 
-/// Make `established` the live session for `addr`.
+/// Make `established` the live session for `addr`.  A session the remote opened takes
+/// over from the session we held with the same key at another handle; when it is stale
+/// instead (see [`rivalry`]), the remote is told so and the session that stays is the
+/// error.
 #[cfg(feature = "security")]
 fn install_session(
     inner: &Arc<EngineInner>,
     addr: PeerAddr,
     established: crate::handshake::Established,
-) -> Arc<PeerState> {
-    let had_session = inner.peers.get(&addr).is_some_and(|p| p.has_channel());
+) -> Result<Arc<PeerState>, Arc<PeerState>> {
     let key = established.remote_static;
-    if !inner.peers.contains_key(&addr) {
-        limit_sessions(inner, addr);
-    }
+    let replaced = if established.initiator {
+        None
+    } else {
+        match rivalry(inner, key, addr, established.started) {
+            Some(Rivalry::Stale(rival)) => {
+                refuse_stale(inner, &established.channel, addr);
+                return Err(rival);
+            }
+            Some(Rivalry::Replace(rival)) => Some(rival),
+            None => None,
+        }
+    };
+    let had_session = inner.peers.get(&addr).is_some_and(|p| p.has_channel());
     // A new session starts on the relay; a punched path belonged to the old one.
     let was_punched = match addr {
         PeerAddr::Relayed { relay, .. } => inner
@@ -2154,7 +2320,7 @@ fn install_session(
             .map(|_| relay),
         PeerAddr::Direct(_) => None,
     };
-    let peer = inner.replace_peer(addr);
+    let peer = take_over(inner, addr, replaced.as_ref());
     if let Some(relay) = was_punched {
         inner.emit(PeerEvent::PathChanged {
             addr,
@@ -2173,7 +2339,33 @@ fn install_session(
     }
     index_session(inner, addr, &peer, channel, key, had_session);
     tracing::debug!(target: "zudp::engine", peer = %addr, initiator = established.initiator, pattern = ?established.pattern, "Noise handshake complete");
-    peer
+    Ok(peer)
+}
+
+/// A fresh state for the session about to be installed at `addr`, replacing whatever was
+/// there.  `replaced` is the session with the same key it takes over from at another
+/// handle: it ends, and when nothing was at `addr`, a [`ZudpConn`](crate::ZudpConn) that
+/// followed it follows the new session.
+#[cfg(feature = "security")]
+fn take_over(
+    inner: &Arc<EngineInner>,
+    addr: PeerAddr,
+    replaced: Option<&Arc<PeerState>>,
+) -> Arc<PeerState> {
+    let inherit = replaced.filter(|_| !inner.peers.contains_key(&addr));
+    if let Some(old) = replaced {
+        inner.supersede(old, inherit.is_some());
+    }
+    if !inner.peers.contains_key(&addr) {
+        limit_sessions(inner, addr);
+    }
+    let Some(old) = inherit else {
+        return inner.replace_peer(addr);
+    };
+    let fresh = Arc::new(PeerState::replacing(old));
+    fresh.migrate_to(addr);
+    inner.insert_peer(addr, fresh.clone());
+    fresh
 }
 
 /// Index a freshly installed session and announce it.
@@ -2193,16 +2385,19 @@ fn index_session(
             channel,
         },
     );
-    match (addr, key) {
-        (PeerAddr::Direct(_), Some(key)) => {
-            inner.by_key.insert(key, peer.clone());
+    if let Some(key) = key {
+        inner.by_key.insert(key, peer.clone());
+    }
+    match addr {
+        PeerAddr::Direct(_) => {
             #[cfg(feature = "relay")]
-            if let Some(node) = &inner.relay {
+            if key.is_some()
+                && let Some(node) = &inner.relay
+            {
                 node.track_session(addr);
             }
         }
-        (PeerAddr::Relayed { .. }, _) => crate::relay::auto_punch(inner, peer),
-        (PeerAddr::Direct(_), None) => {}
+        PeerAddr::Relayed { .. } => crate::relay::auto_punch(inner, peer),
     }
     peer.announce();
     // The side that did not open the session has no round-trip time yet, and its loss
@@ -2231,15 +2426,13 @@ fn hold_unconfirmed(
     inner: &Arc<EngineInner>,
     addr: SocketAddr,
     established: crate::handshake::Established,
-    waiter: Option<tokio::sync::oneshot::Sender<crate::handshake::Outcome>>,
+    waiters: crate::handshake::Waiters,
 ) {
     let Some(key) = established
         .remote_static
         .filter(|k| crate::handshake::key_allowed(inner, Some(*k)))
     else {
-        if let Some(waiter) = waiter {
-            let _ = waiter.send(crate::handshake::Outcome::KeyMismatch);
-        }
+        crate::handshake::notify(waiters, || crate::handshake::Outcome::KeyMismatch);
         return;
     };
     let channel = established.channel;
@@ -2258,16 +2451,30 @@ fn hold_unconfirmed(
         },
     );
     let entry =
-        crate::unconfirmed::Entry::new(addr, channel, key, established.ik_timestamp, waiter);
+        crate::unconfirmed::Entry::new(addr, channel, key, established.ik_timestamp, waiters);
     for index in inner.unconfirmed.lock().insert(entry) {
         inner.by_index.remove(&index);
+    }
+}
+
+/// The remote closed a session it opened toward us before using it: forget it without
+/// ever making it a peer.
+#[cfg(feature = "security")]
+fn drop_unconfirmed(inner: &EngineInner, channel: &crate::security::SecureChannel) {
+    let index = channel.local_index();
+    let entry = inner.unconfirmed.lock().take(index);
+    if let Some(entry) = entry {
+        inner.by_index.remove(&index);
+        // Whoever waited for it waits for the session the remote keeps.
+        inner.followers.lock().add(entry.key, entry.waiters);
+        tracing::debug!(target: "zudp::engine", peer = %entry.addr, "unconfirmed session closed by the remote");
     }
 }
 
 /// A frame authenticated under `channel` arrived for `peer`, whose session nobody has
 /// used yet: when it is an unconfirmed IK session, it now becomes the peer at the address
 /// its initiation came from.  Returns the peer the frame belongs to, or `None` when the
-/// frame must be dropped (its key was revoked meanwhile).
+/// frame must be dropped (its key was revoked meanwhile, or the session is stale).
 #[cfg(feature = "security")]
 fn confirm_session(
     inner: &Arc<EngineInner>,
@@ -2290,11 +2497,18 @@ fn confirm_session(
         return None;
     }
     let addr = PeerAddr::Direct(entry.addr);
+    let replaced = match rivalry(inner, Some(entry.key), addr, entry.created()) {
+        Some(Rivalry::Stale(rival)) => {
+            inner.by_index.remove(&index);
+            refuse_stale(inner, &entry.channel, addr);
+            settle_key(inner, &entry.key, &rival, entry.waiters);
+            return None;
+        }
+        Some(Rivalry::Replace(rival)) => Some(rival),
+        None => None,
+    };
     let had_session = inner.peers.get(&addr).is_some_and(|p| p.has_channel());
-    if !inner.peers.contains_key(&addr) {
-        limit_sessions(inner, addr);
-    }
-    let fresh = inner.replace_peer(addr);
+    let fresh = take_over(inner, addr, replaced.as_ref());
     fresh.set_channel(
         entry.channel.clone(),
         Some(entry.key),
@@ -2313,11 +2527,7 @@ fn confirm_session(
         had_session,
     );
     tracing::debug!(target: "zudp::engine", peer = %addr, "IK session confirmed by its first frame");
-    if let Some(waiter) = entry.waiter {
-        let _ = waiter.send(crate::handshake::Outcome::Ready {
-            generation: fresh.generation,
-        });
-    }
+    settle_key(inner, &entry.key, &fresh, entry.waiters);
     Some(fresh)
 }
 
@@ -2820,8 +3030,14 @@ async fn authenticated_secure(
     plain: BytesMut,
     recv_states: &mut RecvStates,
 ) -> Option<(Arc<PeerState>, PeerAddr, Frame)> {
+    let (peer, frame) = inner_frame(peer, plain)?;
     let peer = if peer.is_confirmed() {
         peer
+    } else if matches!(frame, Frame::Close { .. }) && inner.unconfirmed.lock().holds(&channel) {
+        // The remote gave up a session it opened toward us before using it (it keeps
+        // another one with us): closing it must not install it first.
+        drop_unconfirmed(inner, &channel);
+        return None;
     } else {
         confirm_session(inner, peer, &channel)?
     };
@@ -2833,11 +3049,9 @@ async fn authenticated_secure(
     peer.mark_seen_at(now);
     peer.mark_confirmed();
     if addr.is_relayed() {
-        let (peer, frame) = inner_frame(peer, plain)?;
         let (peer, frame) = crate::relay::on_direct(inner, peer, addr, from, newest, frame).await?;
         return Some((peer, addr, frame));
     }
-    let (peer, frame) = inner_frame(peer, plain)?;
     if addr == PeerAddr::Direct(from) {
         return match frame {
             Frame::PathChallenge { token } => {
