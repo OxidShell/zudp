@@ -443,7 +443,7 @@ Direct connections work for client→server topologies where the server has a pu
 
 `WIRE_VERSION` is 6; peers on another version ignore each other's handshakes. Changes from 5:
 
-- Reliable streams are acknowledged and flow-controlled: `Ack` (`0x16`: `[next: u64][window: u32][stream_id: u16]`) reports the first sequence number not received and how many frames the receiver takes from there. A sender keeps every frame until it is acknowledged, never has more than the window in flight, and waits for room, so a version 5 receiver, which never acknowledges, would stall it: the version changes. Without security there is no version check, so plain sockets of both versions must not be mixed.
+- Reliable streams are acknowledged and flow-controlled: `Ack` (`0x16`: `[next: u64][window: u32][stream_id: u16]`) reports the first sequence number not received and how many frames the receiver takes from there. A sender keeps every frame until it is acknowledged, never has more than the window in flight, and waits for room, so a version 5 receiver, which never acknowledges, would stall it: the version changes. Without security there is no version check, so plain sockets of both versions must not be mixed. Like every plaintext frame, a plain socket's `Ack` is not authenticated: whoever can send from the peer's address can acknowledge frames that never arrived (they are lost) or close the window (the stream stalls).
 
 Changes from 4 to 5:
 
