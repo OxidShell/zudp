@@ -98,7 +98,10 @@ async fn silent_peer_times_out() {
     let took = started.elapsed();
     assert!(matches!(result, Err(zudp::Error::HandshakeTimeout { .. })));
     assert!(took >= TIMEOUT, "gave up early, after {took:?}");
-    assert!(took < TIMEOUT + Duration::from_millis(1_200), "took {took:?}");
+    assert!(
+        took < TIMEOUT + Duration::from_millis(1_200),
+        "took {took:?}"
+    );
 }
 
 /// A client that died after msg2 must not wedge its address on the server.
