@@ -10,13 +10,13 @@ implementing the wire protocol; that is in `SKILL.md` and `PROTOCOL.md`.
 
 ```toml
 [dependencies]
-zudp = "0.4"                                              # no codec: RawBytes or your own Encode/Decode
-zudp = { version = "0.4", features = ["wincode"] }        # wincode codec (bincode 2 layout)
-zudp = { version = "0.4", features = ["serde"] }          # postcard codec
-zudp = { version = "0.4", features = ["bitcode"] }        # bitcode codec
-zudp = { version = "0.4", features = ["rkyv"] }           # rkyv codec
-zudp = { version = "0.4", features = ["wincode", "security"] }               # + Noise XX encryption
-zudp = { version = "0.4", features = ["wincode", "security", "discovery"] }  # + LAN peer discovery
+zudp = "0.5"                                              # no codec: RawBytes or your own Encode/Decode
+zudp = { version = "0.5", features = ["wincode"] }        # wincode codec (bincode 2 layout)
+zudp = { version = "0.5", features = ["serde"] }          # postcard codec
+zudp = { version = "0.5", features = ["bitcode"] }        # bitcode codec
+zudp = { version = "0.5", features = ["rkyv"] }           # rkyv codec
+zudp = { version = "0.5", features = ["wincode", "security"] }               # + Noise XX encryption
+zudp = { version = "0.5", features = ["wincode", "security", "discovery"] }  # + LAN peer discovery
 ```
 
 ---

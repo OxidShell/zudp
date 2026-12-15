@@ -917,7 +917,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zudp"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",

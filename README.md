@@ -7,7 +7,7 @@ Minimal UDP protocol for real-time applications. NACK-based reliability, automat
 No message codec is on by default. Pick one with a feature (`wincode`, `serde`, `bitcode` or `rkyv`), send `zudp::RawBytes`, or implement `Encode`/`Decode` yourself:
 
 ```toml
-zudp = { version = "0.4", features = ["wincode"] }
+zudp = { version = "0.5", features = ["wincode"] }
 ```
 
 ```rust
