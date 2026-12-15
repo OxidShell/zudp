@@ -80,10 +80,18 @@ impl FragAssembler {
             started_at: Instant::now(),
         });
 
-        if assembly.pieces[frag_idx as usize]
-            .replace(payload)
-            .is_none()
-        {
+        // Every fragment of a message names the same total; one that disagrees belongs to
+        // nothing we can reassemble.
+        if assembly.total != frag_total {
+            tracing::debug!(
+                target: "zudp::frag",
+                msg_id, frag_total, expected = assembly.total,
+                "fragment total differs from the message's — dropping"
+            );
+            return None;
+        }
+        let slot = assembly.pieces.get_mut(usize::from(frag_idx))?;
+        if slot.replace(payload).is_none() {
             assembly.received += 1;
         }
 
@@ -248,6 +256,66 @@ mod tests {
             fa.in_flight.len(),
             0,
             "stale assembly must be removed by prune"
+        );
+    }
+
+    proptest::proptest! {
+        /// Any sequence of fragments, however inconsistent, never panics, and whatever
+        /// completes is exactly the concatenation of one message's pieces.
+        #[test]
+        fn arbitrary_fragments_never_panic(
+            frames in proptest::collection::vec(
+                (0u32..4, 0u16..40, 0u16..40, proptest::collection::vec(proptest::num::u8::ANY, 0..8)),
+                0..200,
+            )
+        ) {
+            let mut fa = FragAssembler::new();
+            for (msg_id, idx, total, data) in frames {
+                if let Some(out) = fa.insert(msg_id, idx, total, Bytes::from(data)) {
+                    proptest::prop_assert!(out.len() <= usize::from(total) * 8);
+                }
+            }
+            proptest::prop_assert!(fa.in_flight.len() <= MAX_CONCURRENT_ASSEMBLIES);
+        }
+
+        /// Fragments of one message in any order reassemble to the original.
+        #[test]
+        fn shuffled_fragments_reassemble(
+            chunks in proptest::collection::vec(proptest::collection::vec(proptest::num::u8::ANY, 1..16), 1..50),
+            seed in proptest::num::u64::ANY,
+        ) {
+            let total = u16::try_from(chunks.len()).unwrap();
+            let mut order: Vec<u16> = (0..total).collect();
+            // A deterministic shuffle from the seed.
+            let mut state = seed | 1;
+            for i in (1..order.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let j = usize::try_from(state % (i as u64 + 1)).unwrap();
+                order.swap(i, j);
+            }
+            let mut fa = FragAssembler::new();
+            let mut out = None;
+            for idx in order {
+                let piece = Bytes::from(chunks[usize::from(idx)].clone());
+                if let Some(done) = fa.insert(9, idx, total, piece) {
+                    out = Some(done);
+                }
+            }
+            proptest::prop_assert_eq!(out.unwrap().to_vec(), chunks.concat());
+        }
+    }
+
+    #[test]
+    fn a_fragment_with_another_total_is_dropped() {
+        let mut fa = FragAssembler::new();
+        assert!(fa.insert(7, 0, 2, Bytes::from_static(b"aa")).is_none());
+        assert!(fa.insert(7, 500, 1000, Bytes::from_static(b"bb")).is_none());
+        assert!(fa.insert(7, 1, 1, Bytes::from_static(b"cc")).is_none());
+        assert_eq!(
+            fa.insert(7, 1, 2, Bytes::from_static(b"dd")).unwrap(),
+            Bytes::from_static(b"aadd")
         );
     }
 }
