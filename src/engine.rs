@@ -136,6 +136,9 @@ pub(crate) struct EngineInner {
     /// Newest IK initiation per initiator key, to refuse replays.
     #[cfg(feature = "security")]
     pub initiations: Mutex<crate::handshake::InitiationMap>,
+    /// Checks the MAC that ends every IK initiation addressed to our key.
+    #[cfg(feature = "security")]
+    pub mac1: Option<crate::cookie::Mac1Key>,
     /// Secrets for the cookies handed out while handshakes arrive faster than allowed.
     #[cfg(feature = "security")]
     pub cookies: Mutex<crate::cookie::CookieJar>,
@@ -731,7 +734,7 @@ async fn handle_incoming(
                 payload,
                 cookie_mac,
             } => {
-                if crate::handshake::refused(inner, step) {
+                if crate::handshake::refused(inner, step, &payload) {
                     return;
                 }
                 if crate::handshake::is_initiation(step)
@@ -1072,6 +1075,12 @@ async fn dispatch_frame(
         }
 
         Frame::MtuProbe { probe_id, .. } => {
+            #[cfg(feature = "security")]
+            if inner.config.handshake_mode == crate::HandshakeMode::IkOnly
+                && !inner.peers.get(&from).is_some_and(|p| p.has_channel())
+            {
+                return;
+            }
             // Reflect probe_id in a tiny MtuAck — always gets through regardless of path MTU.
             // Plaintext when there is no session: the ack reveals nothing and probes precede it.
             let ack = inner
@@ -1592,6 +1601,11 @@ fn initiation_admitted(
 /// smaller than the initiation, so it cannot amplify a spoofed flood.
 #[cfg(feature = "security")]
 async fn send_cookie_reply(inner: &EngineInner, to: SocketAddr, initiation: &[u8]) {
+    // Every genuine first message starts with a 32-byte ephemeral key, which makes the
+    // frame larger than the reply: a cookie never amplifies.
+    if initiation.len() < 32 {
+        return;
+    }
     let Some(echo) = initiation
         .get(..crate::cookie::COOKIE_LEN)
         .and_then(|e| <[u8; 16]>::try_from(e).ok())
@@ -2416,6 +2430,10 @@ fn is_punched(inner: &EngineInner, addr: SocketAddr) -> bool {
 
 #[cfg(feature = "security")]
 pub(crate) async fn send_session_unknown(inner: &Arc<EngineInner>, to: PeerAddr, index: u32) {
+    // An IK-only socket says nothing to whoever does not hold a session with it.
+    if inner.config.handshake_mode == crate::HandshakeMode::IkOnly {
+        return;
+    }
     // Per source network (an IPv6 /64) for direct peers.  Relayed peers get their own budget each, so peers
     // behind one relay do not starve each other, under an aggregate per relay, because the
     // relay chooses the keys.  Port 0 / 1 keep the direct and the aggregate keys apart.

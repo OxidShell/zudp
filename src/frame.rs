@@ -12,7 +12,9 @@ use crate::Error;
 ///    inside Secure frames, with `Unreachable`, `IntroRequest` and `Intro` for hole punching.
 /// 4: 32-bit session indexes; handshakes negotiate the transport cipher (AES-256-GCM when
 ///    both ends have AES instructions, ChaCha20-Poly1305 otherwise).
-pub const WIRE_VERSION: u8 = 4;
+/// 5: the Noise prologue binds the wire version; IK initiations end in a MAC keyed by the
+///    responder's static key; path validation also guards direct sessions moving address.
+pub const WIRE_VERSION: u8 = 5;
 
 /// Maximum number of sequence numbers encoded in a single Nack frame.
 pub const MAX_NACK_SEQS: usize = 128;

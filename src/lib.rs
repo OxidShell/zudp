@@ -1110,6 +1110,11 @@ impl Inner {
                 rate::RateLimiter::<PeerAddr>::new(5.0, 5.0).capped(engine::MAX_HINT_KEYS),
             ),
             #[cfg(feature = "security")]
+            mac1: config
+                .security
+                .as_ref()
+                .map(|kp| cookie::Mac1Key::new(&kp.public)),
+            #[cfg(feature = "security")]
             by_key: DashMap::new(),
             #[cfg(feature = "security")]
             unconfirmed: parking_lot::Mutex::new(unconfirmed::Unconfirmed::with_capacity(

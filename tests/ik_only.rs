@@ -156,10 +156,13 @@ async fn a_restarted_ik_only_responder_is_reached_again_with_ik() {
         .listen()
         .await
         .unwrap();
-    let client = lo()
+    let client_side = lo()
         .port(0)
         .security(Keypair::generate())
-        .connect_with_key::<Vec<u8>>(addr, server_keys.public)
+        .keepalive_interval(Duration::from_millis(200));
+    let client: Socket = client_side.listen().await.unwrap();
+    client
+        .connect_with_key(addr, server_keys.public)
         .await
         .unwrap();
     let mut events = client.events();
@@ -169,19 +172,29 @@ async fn a_restarted_ik_only_responder_is_reached_again_with_ik() {
     while std::net::UdpSocket::bind((LO, port)).is_err() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let mut second: Socket = ik_only(server_keys).port(port).listen().await.unwrap();
-    client.send(b"lost".to_vec()).await.unwrap();
+    let mut second: Socket = ik_only(server_keys.clone())
+        .port(port)
+        .listen()
+        .await
+        .unwrap();
+    client.send(b"lost".to_vec(), addr).await.unwrap();
+    // An IK-only responder tells strangers nothing, not even that their session is gone:
+    // the client finds out by its peer timeout.
     timeout(Duration::from_secs(3), async {
         loop {
-            if let PeerEvent::Reset { addr: a, .. } = events.recv().await.unwrap() {
-                assert_eq!(a, addr);
+            if let PeerEvent::Disconnected { addr: a, .. } = events.recv().await.unwrap() {
+                assert_eq!(a, zudp::PeerAddr::Direct(addr));
                 return;
             }
         }
     })
     .await
-    .expect("the client never re-handshook");
-    client.send(b"again".to_vec()).await.unwrap();
+    .expect("the client never noticed");
+    client
+        .connect_with_key(addr, server_keys.public)
+        .await
+        .unwrap();
+    client.send(b"again".to_vec(), addr).await.unwrap();
     let got = drain(&mut second, Duration::from_millis(500)).await;
     assert!(got.iter().any(|p| p.msg == b"again"));
     assert_eq!(second.engine_stats().dropped_xx_initiations, 0);

@@ -76,6 +76,39 @@ pub(crate) fn mac(cookie: &[u8; COOKIE_LEN], message: &[u8]) -> [u8; COOKIE_LEN]
     ))
 }
 
+/// The key of the MAC that ends every IK initiation: derived from the responder's static
+/// public key, so only a party that already holds that key can make a responder spend a
+/// Diffie-Hellman, a cookie or any answer at all on it (WireGuard's `mac1`).
+pub(crate) struct Mac1Key(hmac::Key);
+
+impl Mac1Key {
+    #[must_use]
+    pub(crate) fn new(responder: &[u8; 32]) -> Self {
+        let mut material = [0u8; MAC1_LABEL.len() + 32];
+        material[..MAC1_LABEL.len()].copy_from_slice(MAC1_LABEL);
+        material[MAC1_LABEL.len()..].copy_from_slice(responder);
+        Self(hmac::Key::new(hmac::HMAC_SHA256, &material))
+    }
+
+    /// The MAC of `message`.
+    #[must_use]
+    pub(crate) fn sign(&self, message: &[u8]) -> [u8; COOKIE_LEN] {
+        truncated(&hmac::sign(&self.0, message))
+    }
+
+    /// `message` followed by its MAC under this key: `Some(message)` when the MAC is right.
+    #[must_use]
+    pub(crate) fn open<'a>(&self, signed: &'a [u8]) -> Option<&'a [u8]> {
+        let at = signed.len().checked_sub(COOKIE_LEN)?;
+        let (message, tag) = signed.split_at(at);
+        let tag: &[u8; COOKIE_LEN] = tag.try_into().ok()?;
+        equal(&self.sign(message), tag).then_some(message)
+    }
+}
+
+/// Domain separation for [`Mac1Key`].
+const MAC1_LABEL: &[u8] = b"zudp/5 mac1";
+
 /// Compare two MACs in constant time.
 fn equal(a: &[u8; COOKIE_LEN], b: &[u8; COOKIE_LEN]) -> bool {
     let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));

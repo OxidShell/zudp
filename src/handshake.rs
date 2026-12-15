@@ -49,7 +49,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     Error, PeerAddr,
-    cookie::{COOKIE_LEN, mac},
+    cookie::{COOKIE_LEN, Mac1Key, mac},
     engine::EngineInner,
     frame::{Frame, WIRE_VERSION},
     peer::{PeerState, random_u64},
@@ -83,16 +83,29 @@ pub enum HandshakeMode {
     IkOnly,
 }
 
-/// `true` when this socket ignores a handshake message with `step` because of its
-/// [`HandshakeMode`]: an XX first message on an IK-only socket.  Counted; nothing is sent
-/// and nothing is kept, so an XX scan learns nothing, not even that a socket is there.
-pub(crate) fn refused(inner: &EngineInner, step: u8) -> bool {
-    let refuse = step == STEP_INIT && inner.config.handshake_mode == HandshakeMode::IkOnly;
-    if refuse {
+/// `true` when this socket ignores a handshake message before any other work: an XX
+/// first message on an IK-only socket ([`HandshakeMode`]), or an IK initiation whose MAC
+/// does not prove its sender holds our static key.  Counted; nothing is sent and nothing
+/// is kept, not even a cookie, so a scan learns nothing, not even that a socket is there.
+pub(crate) fn refused(inner: &EngineInner, step: u8, payload: &[u8]) -> bool {
+    if step == STEP_INIT && inner.config.handshake_mode == HandshakeMode::IkOnly {
         tracing::trace!(target: "zudp::handshake", "XX initiation ignored — IK only");
         inner.dropped_xx_initiations.fetch_add(1, Ordering::Relaxed);
+        return true;
     }
-    refuse
+    if step == STEP_IK_INIT
+        && !inner
+            .mac1
+            .as_ref()
+            .is_some_and(|k| k.open(payload).is_some())
+    {
+        tracing::trace!(target: "zudp::handshake", "IK initiation without a valid MAC ignored");
+        inner
+            .dropped_unauthenticated
+            .fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// First retransmit delay; doubles up to [`RETRY_MAX`].
@@ -679,8 +692,14 @@ fn respond_ik(
         }
     };
     let mut buf = [0u8; MSG_BUF];
+    // `refused` checked the MAC already; this only splits it off.
+    let noise = payload
+        .len()
+        .checked_sub(COOKIE_LEN)
+        .and_then(|at| payload.get(..at))
+        .unwrap_or_default();
     let Some(theirs) = hs
-        .read_message(payload, &mut buf)
+        .read_message(noise, &mut buf)
         .ok()
         .and_then(|n| Initiation::parse(&buf[..n]))
     else {
@@ -1002,6 +1021,8 @@ fn new_ik_initiator(
     let mut out = vec![0u8; MSG_BUF];
     let n = hs.write_message(&ours.to_bytes(), &mut out)?;
     out.truncate(n);
+    let mac1 = Mac1Key::new(remote).sign(&out);
+    out.extend_from_slice(&mac1);
     let mut state = initiator_state(hs, Pattern::Ik, ours.hello.index, rekeys, STEP_IK_INIT, out);
     state.target = Some(*remote);
     Ok(state)

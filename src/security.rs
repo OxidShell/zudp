@@ -41,15 +41,22 @@ impl Keypair {
     }
 }
 
+/// Noise prologue of every handshake: the protocol and its wire version, so peers of two
+/// versions never derive keys from one another's messages, whatever the version byte on
+/// the wire says.
+pub(crate) const PROLOGUE: [u8; 5] = [b'z', b'u', b'd', b'p', crate::frame::WIRE_VERSION];
+
 pub fn build_initiator(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
     snow::Builder::new(NOISE_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
+        .prologue(&PROLOGUE)
         .build_initiator()
 }
 
 pub fn build_responder(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
     snow::Builder::new(NOISE_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
+        .prologue(&PROLOGUE)
         .build_responder()
 }
 
@@ -60,12 +67,14 @@ pub fn build_ik_initiator(
     snow::Builder::new(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
         .remote_public_key(remote_static)
+        .prologue(&PROLOGUE)
         .build_initiator()
 }
 
 pub fn build_ik_responder(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
     snow::Builder::new(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
+        .prologue(&PROLOGUE)
         .build_responder()
 }
 

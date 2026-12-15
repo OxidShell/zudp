@@ -70,6 +70,20 @@ mod secure {
 
     const IK: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
+    /// The Noise prologue every zudp handshake uses.
+    pub(super) const PROLOGUE: [u8; 5] = [b'z', b'u', b'd', b'p', WIRE_VERSION];
+
+    /// The MAC an IK initiation ends with, keyed by the responder's static key.
+    pub(super) fn mac1(responder: &[u8; 32], message: &[u8]) -> [u8; 16] {
+        let mut material = b"zudp/5 mac1".to_vec();
+        material.extend_from_slice(responder);
+        let tag = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &material),
+            message,
+        );
+        tag.as_ref()[..16].try_into().unwrap()
+    }
+
     pub(super) fn now_nanos() -> u64 {
         u64::try_from(
             SystemTime::now()
@@ -90,6 +104,7 @@ mod secure {
         let mut hs = snow::Builder::new(IK.parse().unwrap())
             .local_private_key(&kp.private)
             .remote_public_key(server_key)
+            .prologue(&PROLOGUE)
             .build_initiator()
             .unwrap();
         let mut payload = index.to_be_bytes().to_vec();
@@ -99,6 +114,7 @@ mod secure {
         let mut buf = vec![0u8; 512];
         let n = hs.write_message(&payload, &mut buf).unwrap();
         let mut wire = buf[..n].to_vec();
+        wire.extend_from_slice(&mac1(server_key, &buf[..n]));
         wire.extend_from_slice(&[4, WIRE_VERSION, 0x09]);
         (hs, wire)
     }
@@ -287,6 +303,7 @@ mod handshakes {
     fn xx_msg1() -> Vec<u8> {
         let mut hs = snow::Builder::new(XX.parse().unwrap())
             .local_private_key(&Keypair::generate().private)
+            .prologue(&PROLOGUE)
             .build_initiator()
             .unwrap();
         let mut buf = vec![0u8; 512];
@@ -387,6 +404,7 @@ mod handshakes {
         let (mut hs, msg1) = loop {
             let mut hs = snow::Builder::new(XX.parse().unwrap())
                 .local_private_key(&attacker.private)
+                .prologue(&PROLOGUE)
                 .build_initiator()
                 .unwrap();
             let mut out = vec![0u8; 512];
@@ -793,6 +811,107 @@ mod ik_replay {
         assert_eq!(
             server.peer_remote_static_key(victim_addr),
             Some(victim_keys.public)
+        );
+    }
+}
+
+#[cfg(feature = "security")]
+mod silence {
+    use super::{secure::*, *};
+    use zudp::{HandshakeMode, Keypair, WIRE_VERSION};
+
+    async fn answered(to: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {
+        let sock = UdpSocket::bind((LO, 0)).await.unwrap();
+        sock.send_to(datagram, to).await.unwrap();
+        let mut buf = vec![0u8; 2_048];
+        let (n, _) = timeout(Duration::from_millis(400), sock.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        Some(buf[..n].to_vec())
+    }
+
+    #[tokio::test]
+    async fn ik_initiations_without_a_valid_mac_get_nothing_back_even_under_load() {
+        let keys = Keypair::generate();
+        // A load limit of 0 answers every unproven initiation with a cookie.
+        let server: Socket = lo()
+            .port(0)
+            .security(keys.clone())
+            .handshake_load_limit(0.0)
+            .listen()
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (_, good) = ik_initiation(&Keypair::generate(), &keys.public, 3, now_nanos());
+        let mut bad = good.clone();
+        let at = bad.len() - 4;
+        bad[at] ^= 1;
+        assert!(
+            answered(addr, &bad).await.is_none(),
+            "a wrong MAC was answered"
+        );
+        // A MAC under another key: the sender does not know ours.
+        let (_, other) = ik_initiation(
+            &Keypair::generate(),
+            &Keypair::generate().public,
+            3,
+            now_nanos(),
+        );
+        assert!(answered(addr, &other).await.is_none());
+        let reply = answered(addr, &good)
+            .await
+            .expect("a valid MAC earns a cookie");
+        assert_eq!(reply.last(), Some(&0x14));
+    }
+
+    #[tokio::test]
+    async fn the_prologue_binds_the_wire_version() {
+        let keys = Keypair::generate();
+        let server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
+        // A well-formed IK initiation of a transcript without the prologue.
+        let mut hs = snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+            .local_private_key(&Keypair::generate().private)
+            .remote_public_key(&keys.public)
+            .build_initiator()
+            .unwrap();
+        let mut payload = 3u32.to_be_bytes().to_vec();
+        payload.push(0);
+        payload.extend_from_slice(&now_nanos().to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        let mut buf = vec![0u8; 512];
+        let n = hs.write_message(&payload, &mut buf).unwrap();
+        let mut wire = buf[..n].to_vec();
+        wire.extend_from_slice(&mac1(&keys.public, &buf[..n]));
+        wire.extend_from_slice(&[4, WIRE_VERSION, 0x09]);
+        assert!(
+            answered(server.local_addr().unwrap(), &wire)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ik_only_socket_says_nothing_to_strangers() {
+        let server: Socket = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .handshake_mode(HandshakeMode::IkOnly)
+            .listen()
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        assert!(
+            answered(addr, &[0, 1, 0x0B]).await.is_none(),
+            "MtuProbe answered"
+        );
+        let mut secure = vec![0u8; 32];
+        secure.extend_from_slice(&0u64.to_be_bytes());
+        secure.extend_from_slice(&0xdead_beefu32.to_be_bytes());
+        secure.push(0x0A);
+        assert!(
+            answered(addr, &secure).await.is_none(),
+            "SessionUnknown sent"
         );
     }
 }

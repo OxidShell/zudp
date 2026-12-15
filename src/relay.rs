@@ -180,7 +180,7 @@ async fn open_via_from(
             payload,
             cookie_mac: _,
         }) => {
-            if crate::handshake::refused(engine, step) {
+            if crate::handshake::refused(engine, step, &payload) {
                 return None;
             }
             // Each relayed msg1 costs us key exchanges; bound them per relay.
