@@ -50,10 +50,10 @@ const PUNCH_INTERVAL: Duration = Duration::from_millis(100);
 /// An introduction is only accepted this soon after we asked for it.
 const INTRO_ACCEPT: Duration = Duration::from_secs(10);
 /// A path challenge to the same address is not repeated sooner than this.
-const CHALLENGE_RETRY: Duration = Duration::from_millis(250);
+pub(crate) const CHALLENGE_RETRY: Duration = Duration::from_millis(250);
 /// How long a challenge token is honoured: answers on paths with a round trip up to this
 /// long still validate.
-const CHALLENGE_LIFETIME: Duration = Duration::from_secs(5);
+pub(crate) const CHALLENGE_LIFETIME: Duration = Duration::from_secs(5);
 /// Relayed handshake initiations accepted per second from one relay.
 pub(crate) const RELAYED_HANDSHAKES_PER_SEC: f64 = 20.0;
 
@@ -475,7 +475,12 @@ pub(crate) async fn on_direct(
 }
 
 /// Seal `frame` in `peer`'s session and send it straight to `to`.
-async fn send_direct(engine: &EngineInner, peer: &PeerState, frame: Frame, to: SocketAddr) {
+pub(crate) async fn send_direct(
+    engine: &EngineInner,
+    peer: &PeerState,
+    frame: Frame,
+    to: SocketAddr,
+) {
     let Some(wire) = engine::seal(engine, peer, &frame.encode()) else {
         return;
     };

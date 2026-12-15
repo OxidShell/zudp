@@ -26,6 +26,8 @@ use crate::security::SecureChannel;
 pub struct SentPacket {
     pub frame: Bytes,
     pub sent_at: Instant,
+    /// When a NACK last had it sent again.
+    pub retransmitted: Option<Instant>,
 }
 
 /// Who opened a secure session, and with which Noise pattern.
@@ -220,20 +222,40 @@ impl PeerState {
             SentPacket {
                 frame,
                 sent_at: Instant::now(),
+                retransmitted: None,
             },
         );
         drop(map);
         self.last_sent.touch();
     }
 
-    pub fn frames_for_retransmit(&self, stream_id: u16, seqs: &[u64]) -> Vec<(u64, Bytes)> {
-        let map = self.sent.lock();
-        let Some(stream_buf) = map.get(&stream_id) else {
+    /// The buffered frames of `stream_id` a NACK for `seqs` asks for, each at most once per
+    /// `interval`: a receiver repeats a NACK for every frame that arrives after a gap, and
+    /// a duplicated or repeated NACK must not multiply what is sent.
+    pub fn frames_for_retransmit(
+        &self,
+        stream_id: u16,
+        seqs: &[u64],
+        interval: Duration,
+    ) -> Vec<(u64, Bytes)> {
+        let mut map = self.sent.lock();
+        let Some(stream_buf) = map.get_mut(&stream_id) else {
             return vec![];
         };
+        let now = Instant::now();
         let frames: Vec<(u64, Bytes)> = seqs
             .iter()
-            .filter_map(|seq| stream_buf.get(seq).map(|p| (*seq, p.frame.clone())))
+            .filter_map(|seq| {
+                let packet = stream_buf.get_mut(seq)?;
+                if packet
+                    .retransmitted
+                    .is_some_and(|at| now.duration_since(at) < interval)
+                {
+                    return None;
+                }
+                packet.retransmitted = Some(now);
+                Some((*seq, packet.frame.clone()))
+            })
             .collect();
         self.retransmit_count
             .fetch_add(frames.len() as u64, Ordering::Relaxed);

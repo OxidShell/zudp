@@ -62,7 +62,7 @@ pub enum Error {
         frame: &'static str,
         field: &'static str,
     },
-    /// Nack body length is not a multiple of 8.
+    /// Nack body length is not a multiple of 8, or lists more than 128 sequence numbers.
     NackInvalidLength {
         len: usize,
     },

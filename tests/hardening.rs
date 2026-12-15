@@ -137,7 +137,18 @@ mod secure {
     }
 
     impl Raw {
+        /// The handshake and a first frame under the new keys, as every IK initiator does.
         pub async fn connect(server: SocketAddr, server_key: &[u8; 32]) -> Self {
+            let mut raw = Self::open(server, server_key).await;
+            let mut ping = 1u64.to_be_bytes().to_vec();
+            ping.extend_from_slice(&7u64.to_be_bytes());
+            ping.push(0x03);
+            raw.send(&ping).await;
+            raw
+        }
+
+        /// The handshake alone.
+        pub async fn open(server: SocketAddr, server_key: &[u8; 32]) -> Self {
             let sock = UdpSocket::bind((LO, 0)).await.unwrap();
             let (mut hs, wire) =
                 ik_initiation(&Keypair::generate(), server_key, 0x4141_4141, now_nanos());
@@ -522,7 +533,7 @@ mod sessions {
         let mut server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
         let addr = server.local_addr().unwrap();
         let mut events = server.events();
-        let mut raw = Raw::connect(addr, &keys.public).await;
+        let mut raw = Raw::open(addr, &keys.public).await;
         let raw_addr = PeerAddr::Direct(raw.sock.local_addr().unwrap());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(events.try_recv().is_none(), "announced before any frame");
@@ -538,5 +549,92 @@ mod sessions {
         assert!(
             matches!(events.try_recv(), Some(PeerEvent::Connected { addr, .. }) if addr == raw_addr)
         );
+    }
+}
+
+#[cfg(feature = "security")]
+mod reflection {
+    use super::{secure::*, *};
+    use std::time::Instant;
+    use zudp::Keypair;
+
+    fn ping(echo: u64) -> Vec<u8> {
+        let mut w = echo.to_be_bytes().to_vec();
+        w.extend_from_slice(&7u64.to_be_bytes());
+        w.push(0x03);
+        w
+    }
+
+    fn nack(seqs: &[u64]) -> Vec<u8> {
+        let mut w = Vec::new();
+        for seq in seqs {
+            w.extend_from_slice(&seq.to_be_bytes());
+        }
+        w.extend_from_slice(&0u16.to_be_bytes());
+        w.push(0x02);
+        w
+    }
+
+    async fn count_for(sock: &UdpSocket, wait: Duration) -> (usize, usize) {
+        let (mut datagrams, mut bytes) = (0, 0);
+        let mut buf = vec![0u8; 65_536];
+        let end = Instant::now() + wait;
+        while let Ok(Ok((len, _))) = timeout(
+            end.saturating_duration_since(Instant::now()),
+            sock.recv_from(&mut buf),
+        )
+        .await
+        {
+            datagrams += 1;
+            bytes += len;
+        }
+        (datagrams, bytes)
+    }
+
+    #[tokio::test]
+    async fn a_session_cannot_aim_the_server_at_another_address() {
+        let keys = Keypair::generate();
+        let server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = Raw::connect(addr, &keys.public).await;
+        let peer_addr = peer.sock.local_addr().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server.send(vec![0x55; 1_300], peer_addr).await.unwrap();
+
+        // Frames of the session sent "from" another host (a forged source address).
+        let victim = UdpSocket::bind((LO, 0)).await.unwrap();
+        let p = peer.sealed(&ping(1));
+        victim.send_to(&p, addr).await.unwrap();
+        let n = peer.sealed(&nack(&[1; 128]));
+        victim.send_to(&n, addr).await.unwrap();
+        let (datagrams, bytes) = count_for(&victim, Duration::from_secs(1)).await;
+        // At most a path challenge or two, each smaller than what provoked it.
+        assert!(
+            datagrams <= 2 && bytes <= p.len() + n.len(),
+            "{datagrams} datagrams, {bytes} B sent to an unvalidated address"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_nacks_retransmit_a_frame_once_per_round_trip() {
+        let keys = Keypair::generate();
+        let server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = Raw::connect(addr, &keys.public).await;
+        let peer_addr = peer.sock.local_addr().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut buf = vec![0u8; 65_536];
+        // Drain the confirmation traffic, then get one reliable frame.
+        let _ = count_for(&peer.sock, Duration::from_millis(100)).await;
+        server.send(vec![0x55; 1_300], peer_addr).await.unwrap();
+        let _ = timeout(Duration::from_secs(1), peer.sock.recv_from(&mut buf)).await;
+        // 128 copies of the same seq, oversized NACKs and a burst of repeats.
+        peer.send(&nack(&[1; 128])).await;
+        peer.send(&nack(&[1; 1_000])).await;
+        for _ in 0..20 {
+            peer.send(&nack(&[1])).await;
+        }
+        let (datagrams, _) = count_for(&peer.sock, Duration::from_millis(500)).await;
+        assert!(datagrams <= 8, "{datagrams} datagrams for one lost frame");
     }
 }

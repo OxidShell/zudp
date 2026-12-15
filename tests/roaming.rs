@@ -40,14 +40,26 @@ async fn migrate(secure: bool) {
         client.send(vec![i]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let got: Vec<u8> = drain(&mut server, Duration::from_secs(1))
-        .await
-        .into_iter()
-        .map(|p| {
-            assert_eq!(p.from, new, "delivered under the old address");
-            p.msg[0]
-        })
-        .collect();
+    // With security the session moves once the new address answered a path challenge, a
+    // round trip after its first frame: what arrives before is delivered under the old
+    // handle, never anything after.
+    let packets = drain(&mut server, Duration::from_secs(1)).await;
+    let moved_at = packets
+        .iter()
+        .position(|p| p.from == new)
+        .expect("nothing delivered under the new address");
+    assert!(
+        packets[..moved_at].iter().all(|p| p.from == old),
+        "delivered under an unrelated address"
+    );
+    assert!(
+        packets[moved_at..].iter().all(|p| p.from == new),
+        "delivered under the old address after the move"
+    );
+    if !secure {
+        assert_eq!(moved_at, 0, "plain sessions move with the first frame");
+    }
+    let got: Vec<u8> = packets.iter().map(|p| p.msg[0]).collect();
     assert_eq!(
         got,
         (0..20).collect::<Vec<_>>(),

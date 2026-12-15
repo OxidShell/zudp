@@ -945,7 +945,8 @@ async fn dispatch_frame(
 
         Frame::Nack { stream_id, seqs } => {
             if let Some(peer) = inner.peers.get(&from).map(|r| r.value().clone()) {
-                let to_retransmit = peer.frames_for_retransmit(stream_id, &seqs);
+                let to_retransmit =
+                    peer.frames_for_retransmit(stream_id, &seqs, probe_timeout(&peer) / 2);
                 if !to_retransmit.is_empty() {
                     if retransmit_tasks.len() >= MAX_RETRANSMIT_TASKS {
                         tracing::warn!(
@@ -2234,10 +2235,60 @@ async fn authenticated_secure(
         let (peer, frame) = inner_frame(peer, plain)?;
         return crate::relay::on_direct(inner, peer, from, newest, frame).await;
     }
-    if peer.addr() != from && newest {
-        migrate_peer(inner, &peer, PeerAddr::Direct(from), recv_states);
+    let (peer, frame) = inner_frame(peer, plain)?;
+    if peer.addr() == PeerAddr::Direct(from) {
+        return match frame {
+            Frame::PathChallenge { token } => {
+                crate::relay::send_direct(inner, &peer, Frame::PathResponse { token }, from).await;
+                None
+            }
+            Frame::PathResponse { .. } => None,
+            frame => Some((peer, frame)),
+        };
     }
-    inner_frame(peer, plain)
+    validate_path(inner, peer, from, newest, frame, recv_states).await
+}
+
+/// An authenticated frame of a direct session arrived from `from`, which is not the
+/// session's address.  It is delivered, but the session only moves to `from` once a
+/// challenge sent there comes back from there: a frame proves its sender holds the keys,
+/// not that it lives where the datagram claims (anyone who captured or holds the session
+/// can send one from a forged address).  Until then nothing but the challenge, smaller
+/// than what triggered it, goes to `from`.
+#[cfg(feature = "security")]
+async fn validate_path(
+    inner: &Arc<EngineInner>,
+    peer: Arc<PeerState>,
+    from: SocketAddr,
+    newest: bool,
+    frame: Frame,
+    recv_states: &mut RecvStates,
+) -> Option<(Arc<PeerState>, Frame)> {
+    match frame {
+        Frame::PathResponse { token } => {
+            if peer.answer_challenge(from, token) {
+                migrate_peer(inner, &peer, PeerAddr::Direct(from), recv_states);
+            }
+            None
+        }
+        Frame::PathChallenge { token } => {
+            // Answered where it came from, as the remote asked; one frame for one frame.
+            crate::relay::send_direct(inner, &peer, Frame::PathResponse { token }, from).await;
+            None
+        }
+        frame => {
+            if newest
+                && let Some(token) = peer.begin_challenge(
+                    from,
+                    crate::relay::CHALLENGE_RETRY,
+                    crate::relay::CHALLENGE_LIFETIME,
+                )
+            {
+                crate::relay::send_direct(inner, &peer, Frame::PathChallenge { token }, from).await;
+            }
+            Some((peer, frame))
+        }
+    }
 }
 
 /// Decrypt a Secure frame in `peer`'s session, in place; `None` when it does not

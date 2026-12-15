@@ -474,7 +474,7 @@ impl Frame {
                     frame: "nack",
                     field: "stream_id",
                 })?;
-                if !data.len().is_multiple_of(8) {
+                if !data.len().is_multiple_of(8) || data.len() / 8 > MAX_NACK_SEQS {
                     return Err(Error::NackInvalidLength { len: data.len() });
                 }
                 let seqs = data
@@ -834,6 +834,52 @@ fn pop_key(buf: &mut BytesMut, frame: &'static str) -> Result<[u8; 32], Error> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn nack_with_more_than_max_seqs_is_rejected() {
+        let mut wire = BytesMut::new();
+        for seq in 0..=MAX_NACK_SEQS as u64 {
+            wire.put_u64(seq);
+        }
+        wire.put_u16(0);
+        wire.put_u8(TYPE_NACK);
+        assert!(matches!(
+            Frame::decode(wire),
+            Err(Error::NackInvalidLength { .. })
+        ));
+    }
+
+    proptest::proptest! {
+        /// No byte string panics the decoder.
+        #[test]
+        fn arbitrary_bytes_never_panic(data in proptest::collection::vec(proptest::num::u8::ANY, 0..2_048)) {
+            let _ = Frame::decode(BytesMut::from(&data[..]));
+        }
+
+        /// Nacks of up to MAX_NACK_SEQS round-trip; the tag is always Nack-shaped.
+        #[test]
+        fn nacks_round_trip(stream_id in proptest::num::u16::ANY, seqs in proptest::collection::vec(proptest::num::u64::ANY, 0..=MAX_NACK_SEQS)) {
+            let wire = Frame::Nack { stream_id, seqs: seqs.clone() }.encode();
+            match Frame::decode(BytesMut::from(&wire[..])) {
+                Ok(Frame::Nack { stream_id: s, seqs: got }) => {
+                    proptest::prop_assert_eq!(s, stream_id);
+                    proptest::prop_assert_eq!(got, seqs);
+                }
+                other => proptest::prop_assert!(false, "{other:?}"),
+            }
+        }
+
+        /// Any Nack body decodes to at most MAX_NACK_SEQS seqs or is rejected.
+        #[test]
+        fn nack_bodies_are_bounded(body in proptest::collection::vec(proptest::num::u8::ANY, 0..4_096)) {
+            let mut wire = BytesMut::from(&body[..]);
+            wire.put_u16(3);
+            wire.put_u8(TYPE_NACK);
+            if let Ok(Frame::Nack { seqs, .. }) = Frame::decode(wire) {
+                proptest::prop_assert!(seqs.len() <= MAX_NACK_SEQS);
+            }
+        }
+    }
     use super::*;
 
     fn roundtrip(frame: Frame) -> Frame {
