@@ -2380,9 +2380,12 @@ impl<M> ZudpConn<M> {
     async fn session_end(
         ended: &mut tokio::sync::watch::Receiver<Option<DisconnectReason>>,
     ) -> Option<DisconnectReason> {
+        // Copy the reason out before any further await: the watch `Ref` holds a read
+        // guard that is not `Send`.
+        let reason = ended.wait_for(Option::is_some).await.map(|reason| *reason);
         // A closed channel means the engine went away; `recv` reports that itself.
-        match ended.wait_for(Option::is_some).await {
-            Ok(reason) => *reason,
+        match reason {
+            Ok(reason) => reason,
             Err(_) => std::future::pending().await,
         }
     }
