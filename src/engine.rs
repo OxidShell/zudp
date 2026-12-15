@@ -978,6 +978,7 @@ async fn rebind_socket(inner: &Arc<EngineInner>) -> Result<RawSocket, crate::Err
         SocketAddr::new(old_local.ip(), 0),
         inner.config.fragmentation,
         inner.config.recv_buffers.gro(),
+        inner.config.socket_hook.as_ref(),
     )
     .await?;
     new_sock.adopt_blocklist(&inner.get_socket());
@@ -3035,4 +3036,48 @@ pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index
             tracing::warn!(target: "zudp::engine", "re-handshake failed: {e}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::{Zudp, ZudpSocket};
+
+    /// A socket that replaces its own runs the application's hook on the new one too.
+    #[tokio::test]
+    async fn rebound_sockets_run_the_hook() {
+        let ports = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ports);
+        let socket: ZudpSocket<Vec<u8>> = Zudp::default()
+            .bind_ip(std::net::Ipv4Addr::LOCALHOST.into())
+            .configure_socket(move |socket| {
+                seen.lock().push(socket.local_addr().port());
+                Ok(())
+            })
+            .listen()
+            .await
+            .unwrap();
+        let first = socket.local_addr().unwrap().port();
+        assert_eq!(*ports.lock(), [first]);
+
+        let rebound = super::rebind_socket(&socket.inner.engine).await.unwrap();
+        let second = rebound.local_addr().unwrap().port();
+        assert_ne!(first, second);
+        assert_eq!(*ports.lock(), [first, second]);
+        assert_eq!(socket.local_addr().unwrap().port(), second);
+
+        let calls = AtomicUsize::new(0);
+        let port = socket
+            .configure_socket(|live| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(live.local_addr().port())
+            })
+            .unwrap();
+        assert_eq!(port, second);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 }

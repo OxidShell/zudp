@@ -167,6 +167,64 @@ impl Fragmentation {
     }
 }
 
+/// A data socket handed to the application, to set socket options zudp does not manage.
+///
+/// Borrow its descriptor with `AsFd` on Unix or `AsSocket` on Windows, for instance through
+/// `socket2::SockRef::from(&handle)`.  Given to a [`Zudp::configure_socket`] hook and to
+/// [`ZudpSocket::configure_socket`](crate::ZudpSocket::configure_socket).
+///
+/// [`Zudp::configure_socket`]: crate::Zudp::configure_socket
+#[derive(Debug)]
+pub struct SocketHandle<'a> {
+    socket: &'a socket2::Socket,
+    local: SocketAddr,
+}
+
+impl SocketHandle<'_> {
+    /// The address the socket is bound to.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for SocketHandle<'_> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsSocket for SocketHandle<'_> {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        self.socket.as_socket()
+    }
+}
+
+/// What [`Zudp::configure_socket`](crate::Zudp::configure_socket) runs on every data
+/// socket.
+#[derive(Clone)]
+pub(crate) struct SocketHook(Arc<HookFn>);
+
+type HookFn = dyn Fn(&SocketHandle<'_>) -> std::io::Result<()> + Send + Sync;
+
+impl SocketHook {
+    pub(crate) fn new(
+        hook: impl Fn(&SocketHandle<'_>) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(hook))
+    }
+
+    fn run(&self, socket: &socket2::Socket) -> std::io::Result<()> {
+        let local = socket
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))?;
+        (self.0)(&SocketHandle { socket, local })
+    }
+}
+
 /// Thin wrapper around a tokio [`UdpSocket`] with OS-level buffer tuning applied at bind time.
 ///
 /// Cloning is cheap: both copies share the same underlying file descriptor via [`Arc`].
@@ -266,10 +324,13 @@ impl RawSocket {
     #[allow(clippy::unused_async)]
     ///
     /// `fragmentation` decides whether IP may fragment datagrams larger than the path.
+    /// `hook` runs last, once the socket is bound and zudp's own options are set, so the
+    /// options it sets win.
     pub async fn bind(
         addr: SocketAddr,
         fragmentation: Fragmentation,
         gro: bool,
+        hook: Option<&SocketHook>,
     ) -> Result<Self, crate::Error> {
         let sock = socket2::Socket::new(
             socket2::Domain::for_address(addr),
@@ -297,6 +358,9 @@ impl RawSocket {
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = gro;
+            if let Some(hook) = hook {
+                hook.run(&sock)?;
+            }
             std::net::UdpSocket::from(sock)
         };
         Ok(Self {
@@ -478,6 +542,19 @@ impl RawSocket {
 
     pub fn local_addr(&self) -> Result<SocketAddr, crate::Error> {
         Ok(self.inner.local_addr()?)
+    }
+
+    /// Run `f` on this socket, to set options on it after the fact.
+    pub fn configure<R>(
+        &self,
+        f: impl FnOnce(&SocketHandle<'_>) -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
+        let socket = socket2::SockRef::from(&*self.inner);
+        let local = self.inner.local_addr()?;
+        f(&SocketHandle {
+            socket: &socket,
+            local,
+        })
     }
 }
 
@@ -673,7 +750,9 @@ mod tests {
 
     async fn bound(ip: &str, fragmentation: Fragmentation) -> RawSocket {
         let addr: SocketAddr = format!("{ip}:0").parse().unwrap();
-        RawSocket::bind(addr, fragmentation, true).await.unwrap()
+        RawSocket::bind(addr, fragmentation, true, None)
+            .await
+            .unwrap()
     }
 
     fn option(sock: &RawSocket, level: libc::c_int, name: libc::c_int) -> libc::c_int {
@@ -739,6 +818,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             Fragmentation::default(),
             sizes.gro(),
+            None,
         )
         .await
         .unwrap();

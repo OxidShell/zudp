@@ -92,7 +92,7 @@ pub use relay::node::RelayTap;
 pub use relay::node::{RelayLimits, RelayPolicy};
 #[cfg(feature = "security")]
 pub use security::{Cipher, Keypair, ReplayWindow};
-pub use socket::{Fragmentation, RecvBufferSizes};
+pub use socket::{Fragmentation, RecvBufferSizes, SocketHandle};
 
 /// Raw byte passthrough codec: zudp treats the payload as opaque bytes.
 ///
@@ -473,6 +473,8 @@ pub struct Config {
     pub(crate) max_mtu: usize,
     /// Whether IP may fragment datagrams larger than the path (see [`Zudp::fragmentation`]).
     pub(crate) fragmentation: Fragmentation,
+    /// Runs on every data socket once it is bound (see [`Zudp::configure_socket`]).
+    pub(crate) socket_hook: Option<socket::SocketHook>,
     /// Noise X25519 keypair; when set, all data frames are encrypted end-to-end.
     #[cfg(feature = "security")]
     pub(crate) security: Option<security::Keypair>,
@@ -559,6 +561,7 @@ impl Default for Config {
             mtu: 1400,
             max_mtu: mtu::DEFAULT_MTU_CEILING,
             fragmentation: Fragmentation::Allowed,
+            socket_hook: None,
             #[cfg(feature = "security")]
             security: None,
             #[cfg(feature = "security")]
@@ -709,6 +712,40 @@ impl Zudp {
     #[must_use]
     pub fn fragmentation(mut self, fragmentation: Fragmentation) -> Self {
         self.config.fragmentation = fragmentation;
+        self
+    }
+
+    /// Set socket options of your own on every data socket this builder creates: the one
+    /// [`listen`](Self::listen) or [`connect`](Self::connect) binds, and each one that
+    /// replaces it after the network changed under it.
+    ///
+    /// `hook` runs once the socket is bound and zudp's own options are set (buffer sizes,
+    /// fragmentation, GRO), before any datagram is sent or received, so what it sets
+    /// wins.  Its error fails the bind ([`Error::Io`]).  For a socket that already exists,
+    /// see [`ZudpSocket::configure_socket`].
+    ///
+    /// This is how a VPN keeps its own encrypted traffic out of its tunnel: mark the
+    /// socket (`SO_MARK` on Linux) or bind it to the physical interface (`IP_BOUND_IF` on
+    /// macOS, `IP_UNICAST_IF` on Windows), independently of where peers are.
+    ///
+    /// ```rust,no_run
+    /// # #[derive(zudp::wincode::SchemaWrite, zudp::wincode::SchemaRead)] #[wincode(crate = "zudp::wincode")] enum Msg { Hi }
+    /// # async fn f() -> Result<(), zudp::Error> {
+    /// let socket = zudp::Zudp::default()
+    ///     .configure_socket(|socket| {
+    ///         tracing::debug!(local = %socket.local_addr(), "data socket bound");
+    ///         Ok(())
+    ///     })
+    ///     .listen::<Msg>()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn configure_socket(
+        mut self,
+        hook: impl Fn(&SocketHandle<'_>) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.config.socket_hook = Some(socket::SocketHook::new(hook));
         self
     }
 
@@ -1133,7 +1170,13 @@ impl Drop for Inner {
 impl Inner {
     async fn new(config: Config) -> Result<(Arc<Self>, mpsc::Receiver<Inbound>), Error> {
         let addr = SocketAddr::new(config.bind_ip, config.port);
-        let socket = RawSocket::bind(addr, config.fragmentation, config.recv_buffers.gro()).await?;
+        let socket = RawSocket::bind(
+            addr,
+            config.fragmentation,
+            config.recv_buffers.gro(),
+            config.socket_hook.as_ref(),
+        )
+        .await?;
         let config = Arc::new(config);
         let engine = Arc::new(EngineInner {
             socket: RwLock::new(socket),
@@ -1882,6 +1925,22 @@ impl<M> ZudpSocket<M> {
         self.inner.engine.get_socket().local_addr()
     }
 
+    /// Run `f` on the current data socket, to set or read socket options on it.
+    ///
+    /// The socket can be replaced later (after the network changed under an ephemeral
+    /// port); options that must hold for every socket belong in a
+    /// [`Zudp::configure_socket`] hook, and this method is for changing them on the live
+    /// one, such as binding it to another interface after the default route moved.
+    ///
+    /// # Errors
+    /// [`Error::Io`] with what `f` returned, or when the socket's address cannot be read.
+    pub fn configure_socket<R>(
+        &self,
+        f: impl FnOnce(&SocketHandle<'_>) -> std::io::Result<R>,
+    ) -> Result<R, Error> {
+        Ok(self.inner.engine.get_socket().configure(f)?)
+    }
+
     /// Smoothed RTT to `peer`.  `None` until the first Pong from that peer.
     #[must_use]
     pub fn peer_srtt(&self, peer: impl Into<PeerAddr>) -> Option<Duration> {
@@ -2440,6 +2499,17 @@ impl<M> ZudpConn<M> {
     #[must_use = "the address is returned, not printed"]
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         self.socket.local_addr()
+    }
+
+    /// Run `f` on the current data socket; see [`ZudpSocket::configure_socket`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::configure_socket`].
+    pub fn configure_socket<R>(
+        &self,
+        f: impl FnOnce(&SocketHandle<'_>) -> std::io::Result<R>,
+    ) -> Result<R, Error> {
+        self.socket.configure_socket(f)
     }
 
     /// Path MTU discovered by PLPMTUD.  `None` until the background probe completes

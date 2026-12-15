@@ -57,6 +57,7 @@ Zudp::default()
     .relay_node(RelayLimits::default(), policy) // act as a relay node (`relay` feature)
     .max_peers(1024)                         // LRU-evict oldest peer at cap
     .rate_limit(1000.0)                      // per-IP token-bucket PPS (0.0 = off)
+    .configure_socket(|socket| Ok(()))       // your own options on every data socket (incl. rebinds)
     .listen::<Msg>()                         // ZudpSocket<Msg>  — multi-peer
     .connect::<Msg>(peer)                    // ZudpConn<Msg>    — single-peer
     .connect_via::<Msg>(relay, peer_key)     // ZudpConn<Msg>    — single peer through a relay
@@ -160,6 +161,22 @@ lost tail or lost NACKs never stall a stream. Through a path losing 10% of its d
 1 MB message arrives in about 0.1 s on loopback and 20 000 messages of 1.2 kB in about 0.4 s
 (`tests/loss.rs`). New reliable frames are not paced; bulk transfers still belong on
 unreliable datagrams with their own congestion control.
+
+A VPN whose tunnel takes the default route has to keep its own encrypted datagrams out of
+that tunnel. Do it per socket, not per destination (a host route per peer endpoint lets a
+peer that reports a victim's address pull that victim's traffic out of the tunnel):
+`configure_socket` runs a hook on every data socket once it is bound, rebinds included,
+after zudp's own options, and `ZudpSocket::configure_socket` / `ZudpConn::configure_socket`
+reach the live one. The hook gets a `SocketHandle` (`AsFd` / `AsSocket`, so
+`socket2::SockRef::from(socket)` works) to set `SO_MARK` on Linux, `IP_BOUND_IF` on macOS or
+`IP_UNICAST_IF` on Windows.
+
+```rust
+let socket = Zudp::default()
+    .configure_socket(|socket| socket2::SockRef::from(socket).set_mark(0x6973))
+    .listen::<Msg>()
+    .await?;
+```
 
 ## Congestion control
 
