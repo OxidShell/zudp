@@ -922,6 +922,7 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "dashmap",
+ "getrandom 0.4.4",
  "libc",
  "parking_lot",
  "quinn-udp",
