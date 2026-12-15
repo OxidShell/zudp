@@ -244,7 +244,7 @@ impl PeerState {
         Self {
             addr,
             ending,
-            generation: random_u64(),
+            generation: next_generation(),
             their_session_id: Mutex::new(None),
             tx: Mutex::new(HashMap::new()),
             tx_notify: tokio::sync::Notify::new(),
@@ -778,7 +778,7 @@ impl PeerState {
             return None;
         }
         let now = Instant::now();
-        let token = random_u64();
+        let token = random_u64().ok()?;
         challenges.insert(
             addr,
             Challenge {
@@ -949,14 +949,21 @@ struct Challenge {
 }
 
 /// A random `u64` from the operating system's cryptographic generator: session ids,
-/// session indexes, path challenge tokens and probe ids must not be predictable.
+/// session indexes, path challenge tokens and probe ids must not be predictable.  A
+/// failing generator is asked again a few times before the failure is reported.
 ///
-/// # Panics
-/// Only when the operating system has no random generator, which no supported platform
-/// lacks.
-#[must_use]
-pub fn random_u64() -> u64 {
-    getrandom::u64().expect("invariant: the OS random generator is available")
+/// # Errors
+/// [`Error::Random`](crate::Error::Random) when the generator keeps failing.
+pub fn random_u64() -> Result<u64, crate::Error> {
+    (0..3)
+        .find_map(|_| getrandom::u64().ok())
+        .ok_or(crate::Error::Random)
+}
+
+/// A number no other [`PeerState`] of this process carries.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// An in-order payload element delivered by [`RecvState::ingest`].

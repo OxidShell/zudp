@@ -28,21 +28,24 @@ pub(crate) struct CookieJar {
     rng: SystemRandom,
 }
 
-impl Default for CookieJar {
-    fn default() -> Self {
+impl CookieJar {
+    /// A jar with a fresh secret.
+    ///
+    /// # Errors
+    /// [`Error::Random`](crate::Error::Random) when no secret can be drawn.
+    pub(crate) fn new() -> Result<Self, crate::Error> {
         let rng = SystemRandom::new();
-        Self {
-            current: fresh_key(&rng),
+        Ok(Self {
+            current: fresh_key(&rng).ok_or(crate::Error::Random)?,
             previous: None,
             rotated: Instant::now(),
             rng,
-        }
+        })
     }
 }
 
-fn fresh_key(rng: &SystemRandom) -> hmac::Key {
-    hmac::Key::generate(hmac::HMAC_SHA256, rng)
-        .expect("invariant: the OS random generator is available")
+fn fresh_key(rng: &SystemRandom) -> Option<hmac::Key> {
+    hmac::Key::generate(hmac::HMAC_SHA256, rng).ok()
 }
 
 /// `addr` as the bytes a cookie covers: the IP address, then the port.
@@ -118,7 +121,11 @@ fn equal(a: &[u8; COOKIE_LEN], b: &[u8; COOKIE_LEN]) -> bool {
 impl CookieJar {
     fn rotate_if_due(&mut self) {
         if self.rotated.elapsed() >= SECRET_LIFETIME {
-            let next = fresh_key(&self.rng);
+            // Should the generator fail, the current secret keeps minting until it works.
+            let Some(next) = fresh_key(&self.rng) else {
+                tracing::warn!(target: "zudp::cookie", "no fresh cookie secret — keeping the current one");
+                return;
+            };
             self.previous = Some(std::mem::replace(&mut self.current, next));
             self.rotated = Instant::now();
         }
@@ -157,7 +164,7 @@ mod tests {
 
     #[test]
     fn a_cookie_only_vouches_for_its_address_and_message() {
-        let mut jar = CookieJar::default();
+        let mut jar = CookieJar::new().unwrap();
         let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
         let b: SocketAddr = "192.0.2.1:4001".parse().unwrap();
         let cookie = jar.cookie_for(a);
@@ -171,7 +178,7 @@ mod tests {
 
     #[test]
     fn cookies_of_the_previous_secret_still_count() {
-        let mut jar = CookieJar::default();
+        let mut jar = CookieJar::new().unwrap();
         let a: SocketAddr = "192.0.2.1:4000".parse().unwrap();
         let tag = mac(&jar.cookie_for(a), b"m");
         jar.rotated -= SECRET_LIFETIME;

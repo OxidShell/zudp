@@ -36,7 +36,7 @@
 //! - Half-open states expire after the handshake timeout.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
@@ -45,6 +45,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::{
@@ -68,6 +69,11 @@ const STEP_IK_RESPONSE: u8 = 5;
 /// `true` for the first message of a handshake, the one that costs the responder work.
 pub(crate) fn is_initiation(step: u8) -> bool {
     step == STEP_INIT || step == STEP_IK_INIT
+}
+
+/// `true` for an XX first message, which leaves half-open state with the responder.
+pub(crate) fn is_xx_initiation(step: u8) -> bool {
+    step == STEP_INIT
 }
 
 /// Which Noise handshakes a socket runs; see [`Zudp::handshake_mode`](crate::Zudp::handshake_mode).
@@ -222,6 +228,8 @@ pub(crate) struct Pending {
     pattern: Pattern,
     /// Session index we told the remote to put on Secure frames addressed to us.
     pub(crate) local_index: u32,
+    /// Holds `local_index` for this handshake until it is dropped.
+    _claim: IndexClaim,
     /// Remote's session index, learned from its hello.
     remote_index: u32,
     /// What the remote advertised, learned with its index.
@@ -353,23 +361,46 @@ fn framed(step: u8, payload: Bytes, cookie_mac: Option<[u8; COOKIE_LEN]>) -> Byt
     .encode()
 }
 
+/// The session indexes of handshakes in progress, so a Secure frame for one of them is
+/// recognised in constant time however many handshakes are in progress.
+#[derive(Default)]
+pub(crate) struct PendingIndexes(Mutex<HashSet<u32>>);
+
+impl PendingIndexes {
+    fn contains(&self, index: u32) -> bool {
+        self.0.lock().contains(&index)
+    }
+}
+
+/// A session index held by one handshake in progress; released when it is dropped.
+pub(crate) struct IndexClaim {
+    index: u32,
+    indexes: Arc<PendingIndexes>,
+}
+
+impl Drop for IndexClaim {
+    fn drop(&mut self) {
+        self.indexes.0.lock().remove(&self.index);
+    }
+}
+
 /// A session index nobody uses: not 0, not an installed session's, not a pending one's.
-fn fresh_index(inner: &EngineInner, pending: &PendingMap) -> u32 {
+fn fresh_index(inner: &EngineInner) -> Result<IndexClaim, Error> {
     loop {
         // Truncation keeps 32 of 64 random bits.
         #[allow(
             clippy::cast_possible_truncation,
             reason = "any 32 random bits will do"
         )]
-        let index = random_u64() as u32;
-        if index != 0
-            && !inner.by_index.contains_key(&index)
-            && !pending
-                .values()
-                .flat_map(Slot::states)
-                .any(|p| p.local_index == index)
-        {
-            return index;
+        let index = random_u64()? as u32;
+        if index == 0 || inner.by_index.contains_key(&index) {
+            continue;
+        }
+        if inner.pending_indexes.0.lock().insert(index) {
+            return Ok(IndexClaim {
+                index,
+                indexes: inner.pending_indexes.clone(),
+            });
         }
     }
 }
@@ -618,7 +649,7 @@ fn respond(
         return (None, None);
     }
     if !pending_budget(inner, pending, from) {
-        tracing::warn!(target: "zudp::handshake", "too many handshakes in progress — dropping msg1");
+        tracing::debug!(target: "zudp::handshake", "too many handshakes in progress — dropping msg1");
         return (None, None);
     }
 
@@ -638,8 +669,11 @@ fn respond(
         tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg1");
         return (None, None);
     };
+    let Ok(claim) = fresh_index(inner) else {
+        return (None, None);
+    };
     let ours = Hello {
-        index: fresh_index(inner, pending),
+        index: claim.index,
         caps: local_caps(inner),
     };
     let mut out = vec![0u8; MSG_BUF];
@@ -662,6 +696,7 @@ fn respond(
         role: Role::Responder,
         pattern: Pattern::Xx,
         local_index: ours.index,
+        _claim: claim,
         remote_index: theirs.index,
         remote_caps: theirs.caps,
         rekeys: 0,
@@ -737,9 +772,12 @@ fn respond_ik(
     if !loses_tie(pending, from, payload) {
         return (None, None);
     }
+    let Ok(claim) = fresh_index(inner) else {
+        return (None, None);
+    };
     let waiter = settle_dial(pending, from, Some(key));
     let ours = Hello {
-        index: fresh_index(inner, pending),
+        index: claim.index,
         caps: local_caps(inner),
     };
     let mut out = vec![0u8; MSG_BUF];
@@ -763,6 +801,7 @@ fn respond_ik(
         role: Role::Responder,
         pattern: Pattern::Ik,
         local_index: ours.index,
+        _claim: claim,
         remote_index: theirs.hello.index,
         remote_caps: theirs.hello.caps,
         rekeys: 0,
@@ -832,23 +871,43 @@ fn remember_initiation(
     );
 }
 
+/// Half-open XX responder states one source network (an IPv4 address or IPv6 /64) may
+/// hold: enough for a crowd behind one NAT, while filling the table takes many networks.
+const HALF_OPEN_PER_NETWORK: usize = 16;
+
 /// Room for one more half-open handshake with `from`?  Each relay gets its own budget, a
 /// quarter of `max_peers`, so a relay feeding fake msg1s cannot crowd out direct handshakes
-/// or another relay's; direct handshakes share the full `max_peers`.
-fn pending_budget(inner: &EngineInner, pending: &PendingMap, from: PeerAddr) -> bool {
+/// or another relay's; direct handshakes share the full `max_peers`, at most
+/// [`HALF_OPEN_PER_NETWORK`] per source network.  States past the handshake timeout are
+/// dropped first, so a full table frees its stale entries at once rather than at the next
+/// background tick.
+fn pending_budget(inner: &EngineInner, pending: &mut PendingMap, from: PeerAddr) -> bool {
     let max = inner.config.max_peers;
-    let count = |pred: &dyn Fn(&PeerAddr) -> bool| {
+    let count = |pending: &PendingMap, pred: &dyn Fn(&PeerAddr) -> bool| {
         pending
             .iter()
             .filter(|(addr, _)| pred(addr))
             .map(|(_, slot)| slot.states().count())
             .sum::<usize>()
     };
+    let direct = |k: &PeerAddr| !k.is_relayed();
+    if matches!(from, PeerAddr::Direct(_)) && count(pending, &direct) >= max {
+        expire_states(pending, inner.config.handshake_timeout);
+    }
     match from {
-        PeerAddr::Direct(_) => count(&|k| !k.is_relayed()) < max,
+        PeerAddr::Direct(addr) => {
+            let network = crate::rate::network_of(addr.ip());
+            let same_network = |k: &PeerAddr| {
+                k.direct()
+                    .is_some_and(|a| crate::rate::network_of(a.ip()) == network)
+            };
+            count(pending, &direct) < max && count(pending, &same_network) < HALF_OPEN_PER_NETWORK
+        }
         PeerAddr::Relayed { relay, .. } => {
-            count(&|k| matches!(k, PeerAddr::Relayed { relay: r, .. } if *r == relay))
-                < (max / 4).max(8)
+            count(
+                pending,
+                &|k| matches!(k, PeerAddr::Relayed { relay: r, .. } if *r == relay),
+            ) < (max / 4).max(8)
         }
     }
 }
@@ -979,40 +1038,30 @@ fn finish_as_responder(
     }
 }
 
-fn new_initiator(
-    inner: &EngineInner,
-    kp: &Keypair,
-    pending: &PendingMap,
-) -> Result<Pending, Error> {
+fn new_initiator(inner: &EngineInner, kp: &Keypair) -> Result<Pending, Error> {
     let mut hs = build_initiator(kp)?;
+    let claim = fresh_index(inner)?;
     let ours = Hello {
-        index: fresh_index(inner, pending),
+        index: claim.index,
         caps: local_caps(inner),
     };
     let mut out = vec![0u8; MSG_BUF];
     let n = hs.write_message(&ours.to_bytes(), &mut out)?;
     out.truncate(n);
-    Ok(initiator_state(
-        hs,
-        Pattern::Xx,
-        ours.index,
-        0,
-        STEP_INIT,
-        out,
-    ))
+    Ok(initiator_state(hs, Pattern::Xx, claim, 0, STEP_INIT, out))
 }
 
 fn new_ik_initiator(
     inner: &EngineInner,
     kp: &Keypair,
-    pending: &PendingMap,
     remote: &[u8; 32],
     rekeys: u32,
 ) -> Result<Pending, Error> {
     let mut hs = build_ik_initiator(kp, remote)?;
+    let claim = fresh_index(inner)?;
     let ours = Initiation {
         hello: Hello {
-            index: fresh_index(inner, pending),
+            index: claim.index,
             caps: local_caps(inner),
         },
         timestamp: initiation_timestamp(),
@@ -1023,7 +1072,7 @@ fn new_ik_initiator(
     out.truncate(n);
     let mac1 = Mac1Key::new(remote).sign(&out);
     out.extend_from_slice(&mac1);
-    let mut state = initiator_state(hs, Pattern::Ik, ours.hello.index, rekeys, STEP_IK_INIT, out);
+    let mut state = initiator_state(hs, Pattern::Ik, claim, rekeys, STEP_IK_INIT, out);
     state.target = Some(*remote);
     Ok(state)
 }
@@ -1031,7 +1080,7 @@ fn new_ik_initiator(
 fn initiator_state(
     hs: snow::HandshakeState,
     pattern: Pattern,
-    local_index: u32,
+    claim: IndexClaim,
     rekeys: u32,
     step: u8,
     noise: Vec<u8>,
@@ -1043,7 +1092,8 @@ fn initiator_state(
         hs,
         role: Role::Initiator,
         pattern,
-        local_index,
+        local_index: claim.index,
+        _claim: claim,
         remote_index: 0,
         remote_caps: Capabilities::default(),
         rekeys,
@@ -1080,9 +1130,13 @@ pub(crate) fn on_cookie_reply(
 
 /// Drop half-open handshakes older than the handshake timeout.
 pub(crate) fn expire(inner: &EngineInner) {
-    let timeout = inner.config.handshake_timeout;
+    expire_states(&mut inner.pending.lock(), inner.config.handshake_timeout);
+}
+
+/// [`expire`] on a table already locked.
+fn expire_states(pending: &mut PendingMap, timeout: Duration) {
     let live = |p: &Pending| p.started.elapsed() < timeout;
-    inner.pending.lock().retain(|addr, slot| {
+    pending.retain(|addr, slot| {
         if slot.initiator.as_ref().is_some_and(|p| !live(p)) {
             tracing::debug!(target: "zudp::handshake", peer = %addr, "dial expired");
             slot.initiator = None;
@@ -1103,14 +1157,22 @@ pub(crate) fn fail_unreachable(inner: &EngineInner, peer: PeerAddr) -> bool {
     true
 }
 
-/// `true` when `index` belongs to a handshake that has not finished on our side yet.
-pub(crate) fn is_pending_index(inner: &EngineInner, index: u32) -> bool {
-    inner
+/// `true` when half-open XX responder states fill at least half of what direct handshakes
+/// may hold: then every XX first message must prove its address with a cookie.
+pub(crate) fn half_open_crowded(inner: &EngineInner) -> bool {
+    let held: usize = inner
         .pending
         .lock()
-        .values()
-        .flat_map(Slot::states)
-        .any(|p| p.local_index == index)
+        .iter()
+        .filter(|(addr, _)| !addr.is_relayed())
+        .map(|(_, slot)| slot.responders.len())
+        .sum();
+    held >= inner.config.max_peers / 2
+}
+
+/// `true` when `index` belongs to a handshake that has not finished on our side yet.
+pub(crate) fn is_pending_index(inner: &EngineInner, index: u32) -> bool {
+    inner.pending_indexes.contains(index)
 }
 
 /// How to open a session with a peer.
@@ -1149,11 +1211,9 @@ pub(crate) async fn initiate(
         }
         let mut pending = inner.pending.lock();
         let mut state = match how {
-            Initiate::Xx => new_initiator(&inner, kp, &pending)?,
-            Initiate::Ik(key) => new_ik_initiator(&inner, kp, &pending, &key, 0)?,
-            Initiate::Rekey { key, rekeys } => {
-                new_ik_initiator(&inner, kp, &pending, &key, rekeys)?
-            }
+            Initiate::Xx => new_initiator(&inner, kp)?,
+            Initiate::Ik(key) => new_ik_initiator(&inner, kp, &key, 0)?,
+            Initiate::Rekey { key, rekeys } => new_ik_initiator(&inner, kp, &key, rekeys)?,
         };
         let (tx, rx) = oneshot::channel();
         state.waiter = Some(tx);

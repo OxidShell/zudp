@@ -4,7 +4,10 @@
 
 mod common;
 
-use std::{net::SocketAddr, time::{Duration, SystemTime}};
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime},
+};
 
 use common::{LO, lo};
 use snow::{HandshakeState, StatelessTransportState};
@@ -39,7 +42,12 @@ fn now_nanos() -> u64 {
     .unwrap()
 }
 
-fn ik_initiation(kp: &Keypair, server_key: &[u8; 32], index: u32, ts: u64) -> (HandshakeState, Vec<u8>) {
+fn ik_initiation(
+    kp: &Keypair,
+    server_key: &[u8; 32],
+    index: u32,
+    ts: u64,
+) -> (HandshakeState, Vec<u8>) {
     let mut hs = snow::Builder::new(IK.parse().unwrap())
         .local_private_key(&kp.private)
         .remote_public_key(server_key)
@@ -79,7 +87,8 @@ struct Raw {
 impl Raw {
     async fn connect(server: SocketAddr, server_key: &[u8; 32]) -> Self {
         let sock = UdpSocket::bind((LO, 0)).await.unwrap();
-        let (mut hs, wire) = ik_initiation(&Keypair::generate(), server_key, 0x4141_4141, now_nanos());
+        let (mut hs, wire) =
+            ik_initiation(&Keypair::generate(), server_key, 0x4141_4141, now_nanos());
         sock.send_to(&wire, server).await.unwrap();
         let mut buf = vec![0u8; 65_536];
         let reply = loop {
@@ -144,7 +153,6 @@ fn stream_frame(payload: &[u8], seq: u64, stream_id: u16) -> Vec<u8> {
     w.push(0x01);
     w
 }
-
 
 /// Send `frames` in a session, pacing so the receiver's socket buffer never overflows.
 async fn flood(peer: &mut Raw, frames: impl Iterator<Item = Vec<u8>>) -> u64 {
@@ -241,5 +249,8 @@ async fn many_sessions_stay_within_the_socket_budget() {
     }
     let grown = rss_kib().saturating_sub(before);
     eprintln!("8 sessions x 2 MB behind holes: +{grown} KiB");
-    assert!(grown < 12 << 10, "{grown} KiB held past a 4 MiB socket budget");
+    assert!(
+        grown < 12 << 10,
+        "{grown} KiB held past a 4 MiB socket budget"
+    );
 }

@@ -285,6 +285,9 @@ pub(crate) struct EngineInner {
     /// Handshakes in progress, keyed by remote address.
     #[cfg(feature = "security")]
     pub pending: Mutex<crate::handshake::PendingMap>,
+    /// The session indexes those handshakes hold.
+    #[cfg(feature = "security")]
+    pub pending_indexes: Arc<crate::handshake::PendingIndexes>,
     /// Static keys sessions may be opened with.
     #[cfg(feature = "security")]
     pub allowed_keys: crate::handshake::AllowedKeys,
@@ -753,7 +756,10 @@ async fn run(
     // to prevent unbounded task accumulation under heavy loss or adversarial NACKs.
     // Handshakes get their own budget so a data flood from an IP cannot starve that IP's
     // reconnect, while a handshake flood still cannot exhaust the engine.
-    let mut handshake_limiter = HandshakeBudget::default();
+    #[cfg(feature = "security")]
+    let mut handshake_limiter = HandshakeBudget::new(inner.config.handshake_load_limit);
+    #[cfg(not(feature = "security"))]
+    let mut handshake_limiter = HandshakeBudget::new(0.0);
 
     let mut retransmit_tasks: JoinSet<()> = JoinSet::new();
 
@@ -817,7 +823,7 @@ async fn run(
                             match received {
                                 Received::Raw(data) => {
                                     if inner.config.max_pps_per_ip > 0.0
-                                        && !admit(&inner, &data, from, &mut rate_limiter, &mut handshake_limiter)
+                                        && !admit(&inner, &data, from, &mut rate_limiter)
                                     {
                                         tracing::trace!(target: "zudp::engine", %from, "rate limited");
                                         inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -827,6 +833,7 @@ async fn run(
                                         data, from, now, &inner, &inbound_tx,
                                         &mut recv_states,
                                         &mut retransmit_tasks,
+                                        &mut handshake_limiter,
                                     ).await;
                                 }
                                 // Secure frames are never rate limited.
@@ -951,6 +958,11 @@ async fn handle_incoming(
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
     recv_states: &mut RecvStates,
     retransmit_tasks: &mut JoinSet<()>,
+    #[cfg_attr(
+        not(feature = "security"),
+        expect(unused_variables, reason = "handshakes need the security feature")
+    )]
+    handshake_budget: &mut HandshakeBudget,
 ) {
     let frame = match Frame::decode(data) {
         Ok(f) => f,
@@ -983,8 +995,13 @@ async fn handle_incoming(
                 if crate::handshake::refused(inner, step, &payload) {
                     return;
                 }
+                if inner.config.max_pps_per_ip > 0.0 && !handshake_budget.allow(inner, from) {
+                    tracing::trace!(target: "zudp::engine", %from, "handshake rate limited");
+                    inner.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 if crate::handshake::is_initiation(step)
-                    && !initiation_admitted(inner, from, &payload, cookie_mac)
+                    && !initiation_admitted(inner, from, step, &payload, cookie_mac)
                 {
                     send_cookie_reply(inner, from, &payload).await;
                     return;
@@ -1836,6 +1853,7 @@ fn now_micros() -> u64 {
 fn initiation_admitted(
     inner: &EngineInner,
     from: SocketAddr,
+    step: u8,
     payload: &[u8],
     cookie_mac: Option<[u8; crate::cookie::COOKIE_LEN]>,
 ) -> bool {
@@ -1843,6 +1861,11 @@ fn initiation_admitted(
         && inner.cookies.lock().verify(from, payload, &mac)
     {
         return true;
+    }
+    // An XX first message leaves half-open state behind: once that state fills half its
+    // table, only senders that prove their address get more of it.
+    if crate::handshake::is_xx_initiation(step) && crate::handshake::half_open_crowded(inner) {
+        return false;
     }
     inner.initiation_budget.lock().allow(())
 }
@@ -2288,13 +2311,13 @@ fn admit(
     data: &[u8],
     from: SocketAddr,
     data_limiter: &mut crate::rate::RateLimiter,
-    handshake_limiter: &mut HandshakeBudget,
 ) -> bool {
     if is_secure(data) {
         return true;
     }
     if is_handshake(data) {
-        return handshake_limiter.allow(inner, from);
+        // Charged once decoded and past the cheap checks: see `HandshakeBudget`.
+        return true;
     }
     let established = inner.peers.get(&PeerAddr::Direct(from)).is_some_and(|p| {
         if inner.secured() {
@@ -2308,28 +2331,43 @@ fn admit(
 
 /// What handshake frames may cost us, per source.
 ///
-/// A source network (an IPv4 address or IPv6 /64) gets [`HANDSHAKE_PPS_PER_IP`] frames
-/// per second.  The address of a session already installed gets that budget of its own
-/// instead: every session rekeys every couple of minutes, and thousands of sessions behind
-/// one NAT address must not use up their network's budget with rekeys alone.  A forged
-/// source gains no more than one more such budget per live session address, and an
-/// initiation still needs the responder's key for its MAC and a cookie under load.
-struct HandshakeBudget {
+/// Charged only for frames that decoded and passed the checks that cost nothing (an IK
+/// initiation's `mac1`), so junk that merely ends in the handshake type byte costs no
+/// budget, and nobody can use up a source's budget with it.  While handshake frames
+/// arrive within the load budget (twice `handshake_load_limit` per second, across all
+/// sources) none is charged per source, as WireGuard does: a spoofer cannot starve the
+/// rekeys of a session whose address it knows.  Above it (under load), a source network
+/// (an IPv4 address or IPv6 /64) gets [`HANDSHAKE_PPS_PER_IP`] frames per second, the
+/// address of an installed session that budget of its own (thousands of sessions behind
+/// one NAT address must not starve each other's rekeys), and initiations need a cookie.
+#[cfg_attr(
+    not(feature = "security"),
+    expect(dead_code, reason = "handshakes need the security feature")
+)]
+pub(crate) struct HandshakeBudget {
+    load: crate::rate::RateLimiter<()>,
     per_network: crate::rate::RateLimiter,
     per_session: crate::rate::RateLimiter<SocketAddr>,
 }
 
-impl Default for HandshakeBudget {
-    fn default() -> Self {
+#[cfg_attr(
+    not(feature = "security"),
+    expect(dead_code, reason = "handshakes need the security feature")
+)]
+impl HandshakeBudget {
+    fn new(load_limit: f64) -> Self {
+        let load = (load_limit * 2.0).max(0.0);
         Self {
+            load: crate::rate::RateLimiter::new(load, load),
             per_network: crate::rate::RateLimiter::new(HANDSHAKE_PPS_PER_IP, HANDSHAKE_PPS_PER_IP),
             per_session: crate::rate::RateLimiter::new(HANDSHAKE_PPS_PER_IP, HANDSHAKE_PPS_PER_IP),
         }
     }
-}
 
-impl HandshakeBudget {
     fn allow(&mut self, inner: &EngineInner, from: SocketAddr) -> bool {
+        if self.load.allow(()) {
+            return true;
+        }
         let session = inner.secured()
             && inner
                 .peers

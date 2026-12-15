@@ -1138,7 +1138,7 @@ impl Inner {
             socket: RwLock::new(socket),
             peers: DashMap::new(),
             sessions: DashMap::new(),
-            instance_id: peer::random_u64(),
+            instance_id: peer::random_u64()?,
             events: tokio::sync::broadcast::channel(event::EVENT_CAPACITY).0,
             config: config.clone(),
             #[cfg(feature = "security")]
@@ -1155,6 +1155,8 @@ impl Inner {
             #[cfg(feature = "security")]
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
+            pending_indexes: Arc::default(),
+            #[cfg(feature = "security")]
             allowed_keys: handshake::AllowedKeys::new(
                 config.key_policy,
                 config.pinned_keys.iter().copied(),
@@ -1162,7 +1164,7 @@ impl Inner {
             #[cfg(feature = "security")]
             initiations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
-            cookies: parking_lot::Mutex::new(cookie::CookieJar::default()),
+            cookies: parking_lot::Mutex::new(cookie::CookieJar::new()?),
             #[cfg(feature = "security")]
             initiation_budget: parking_lot::Mutex::new(rate::RateLimiter::new(
                 config.handshake_load_limit,

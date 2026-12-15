@@ -134,6 +134,10 @@ pub enum Error {
     NoSession {
         peer: PeerAddr,
     },
+
+    /// The operating system's random generator failed, so no unpredictable value (session
+    /// index, engine id, token) could be drawn.
+    Random,
 }
 
 impl fmt::Display for Error {
@@ -218,6 +222,7 @@ impl fmt::Display for Error {
                 f.write_str("…")
             }
             Self::NoSession { peer } => write!(f, "no secure session with {peer}"),
+            Self::Random => f.write_str("the operating system's random generator failed"),
             Self::PeerTimeout { peer } => write!(f, "peer {peer} timed out"),
             Self::PeerRemoved { peer } => write!(f, "session with peer {peer} was removed"),
             Self::PeerClosed { peer, reason } => {

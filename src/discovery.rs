@@ -547,7 +547,7 @@ impl Discovery {
             Advertised {
                 app_id: cfg.app_id.raw(),
                 data_port: cfg.data_port,
-                instance: crate::peer::random_u64(),
+                instance: crate::peer::random_u64()?,
                 answer_public: cfg.answer_public,
             },
             meta_arc,

@@ -97,11 +97,12 @@ async fn probe_once(inner: &Weak<EngineInner>, peer_addr: SocketAddr, size: usiz
             return false;
         }
         let probe_id = loop {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "any 16 random bits will do"
-            )]
-            let id = crate::peer::random_u64() as u16;
+            let Ok(random) = crate::peer::random_u64() else {
+                return false;
+            };
+            // Any 16 of the random bits will do.
+            let [a, b, ..] = random.to_le_bytes();
+            let id = u16::from_le_bytes([a, b]);
             if !acks.contains_key(&id) {
                 break id;
             }
