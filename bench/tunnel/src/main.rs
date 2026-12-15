@@ -61,7 +61,9 @@ impl Tun {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(AsyncFd::new(file)?))
+        // SAFETY: `file` owns the open /dev/net/tun descriptor; the AsyncFd takes
+        // ownership of it and nothing else closes or replaces it.
+        Ok(Self(unsafe { AsyncFd::register(file) }?))
     }
 
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -153,7 +155,7 @@ async fn run_raw(mut queues: Vec<Tun>, role: Role) -> Result<(), BoxError> {
     }
 }
 
-async fn run_zudp(mut queues: Vec<Tun>, role: Role, mode: ZudpMode) -> Result<(), BoxError> {
+async fn run_zudp(queues: Vec<Tun>, role: Role, mode: ZudpMode) -> Result<(), BoxError> {
     let mut builder = Zudp::default().mtu(ZUDP_MTU);
     if mode.secure {
         builder = builder.security(Keypair::generate());
