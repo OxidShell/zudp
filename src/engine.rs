@@ -787,13 +787,14 @@ async fn handle_incoming(
                 nonce,
                 ciphertext,
             } => {
-                let Some((peer, inner_frame)) =
+                let Some((peer, addr, inner_frame)) =
                     open_secure(inner, from, index, nonce, ciphertext, recv_states).await
                 else {
                     return;
                 };
                 if !deliver_secure(
                     peer,
+                    addr,
                     inner_frame,
                     inner,
                     inbound_tx,
@@ -819,7 +820,9 @@ async fn handle_incoming(
                 dispatch_frame(
                     frame,
                     PeerAddr::Direct(from),
-                    known_peer.as_ref(),
+                    known_peer
+                        .as_ref()
+                        .filter(|p| p.addr() == PeerAddr::Direct(from)),
                     inner,
                     inbound_tx,
                     recv_states,
@@ -835,7 +838,9 @@ async fn handle_incoming(
     dispatch_frame(
         frame,
         PeerAddr::Direct(from),
-        known_peer.as_ref(),
+        known_peer
+            .as_ref()
+            .filter(|p| p.addr() == PeerAddr::Direct(from)),
         inner,
         inbound_tx,
         recv_states,
@@ -887,13 +892,14 @@ async fn handle_opened(
         tracing::debug!(target: "zudp::engine", peer = %session.peer.addr(), "secure frame was replayed");
         return;
     }
-    let Some((peer, inner_frame)) =
+    let Some((peer, addr, inner_frame)) =
         authenticated_secure(inner, from, session, nonce, plain, recv_states).await
     else {
         return;
     };
     if deliver_secure(
         peer,
+        addr,
         inner_frame,
         inner,
         inbound_tx,
@@ -911,13 +917,15 @@ async fn handle_opened(
 #[cfg(feature = "security")]
 async fn deliver_secure(
     peer: Arc<PeerState>,
+    addr: PeerAddr,
     inner_frame: Frame,
     inner: &Arc<EngineInner>,
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
     recv_states: &mut RecvStates,
     retransmit_tasks: &mut JoinSet<()>,
 ) -> bool {
-    let Some((peer, inner_frame)) = crate::relay::open(inner, peer, inner_frame).await else {
+    let Some((peer, addr, inner_frame)) = crate::relay::open(inner, peer, addr, inner_frame).await
+    else {
         return false;
     };
     if let Frame::Close { reason } = inner_frame {
@@ -928,7 +936,7 @@ async fn deliver_secure(
     // from the old address does not split its state.
     dispatch_frame(
         inner_frame,
-        peer.addr(),
+        addr,
         Some(&peer),
         inner,
         inbound_tx,
@@ -939,6 +947,8 @@ async fn deliver_secure(
     true
 }
 
+/// Act on one frame from `from`.  `known`, when given, is the session whose address is
+/// `from`: callers read the address once per frame and pass both down.
 // All parameters are genuinely distinct state that the frame dispatch needs to mutate or read;
 // grouping them into a context struct would add complexity without architectural benefit.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -953,7 +963,7 @@ async fn dispatch_frame(
 ) {
     match frame {
         Frame::Datagram(payload) => {
-            let peer = match known.filter(|p| p.addr() == from) {
+            let peer = match known {
                 Some(peer) => peer.clone(),
                 None => data_peer(inner, from).await,
             };
@@ -2324,7 +2334,7 @@ async fn open_secure(
     nonce: u64,
     ciphertext: BytesMut,
     recv_states: &mut RecvStates,
-) -> Option<(Arc<PeerState>, Frame)> {
+) -> Option<(Arc<PeerState>, PeerAddr, Frame)> {
     let Some(session) = inner.by_index.get(&index).map(|r| r.value().clone()) else {
         if !crate::handshake::is_pending_index(inner, index) {
             send_session_unknown(inner, PeerAddr::Direct(from), index).await;
@@ -2332,7 +2342,7 @@ async fn open_secure(
         return None;
     };
     // A relayed session only moves onto a direct path when punching is on.
-    if session.peer.addr().is_relayed() && !inner.config.punching {
+    if !inner.config.punching && session.peer.addr().is_relayed() {
         return None;
     }
     let plain = decrypt(&session.channel, &session.peer, nonce, ciphertext)?;
@@ -2349,33 +2359,37 @@ async fn authenticated_secure(
     nonce: u64,
     plain: BytesMut,
     recv_states: &mut RecvStates,
-) -> Option<(Arc<PeerState>, Frame)> {
+) -> Option<(Arc<PeerState>, PeerAddr, Frame)> {
     let peer = if peer.is_confirmed() {
         peer
     } else {
         confirm_session(inner, peer, &channel)?
     };
-    let relayed = peer.addr().is_relayed();
+    // Read once: the address only changes below (a validated path), never under a frame
+    // that goes on to be delivered.
+    let addr = peer.addr();
     on_authenticated(inner, &peer, &channel);
     let newest = channel.advance(nonce);
     peer.mark_seen();
     peer.mark_confirmed();
-    if relayed {
+    if addr.is_relayed() {
         let (peer, frame) = inner_frame(peer, plain)?;
-        return crate::relay::on_direct(inner, peer, from, newest, frame).await;
+        let (peer, frame) = crate::relay::on_direct(inner, peer, addr, from, newest, frame).await?;
+        return Some((peer, addr, frame));
     }
     let (peer, frame) = inner_frame(peer, plain)?;
-    if peer.addr() == PeerAddr::Direct(from) {
+    if addr == PeerAddr::Direct(from) {
         return match frame {
             Frame::PathChallenge { token } => {
                 crate::relay::send_direct(inner, &peer, Frame::PathResponse { token }, from).await;
                 None
             }
             Frame::PathResponse { .. } => None,
-            frame => Some((peer, frame)),
+            frame => Some((peer, addr, frame)),
         };
     }
-    validate_path(inner, peer, from, newest, frame, recv_states).await
+    let (peer, frame) = validate_path(inner, peer, from, newest, frame, recv_states).await?;
+    Some((peer, addr, frame))
 }
 
 /// An authenticated frame of a direct session arrived from `from`, which is not the

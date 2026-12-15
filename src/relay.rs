@@ -97,12 +97,15 @@ pub(crate) fn via(
 pub(crate) async fn open(
     engine: &Arc<EngineInner>,
     peer: Arc<PeerState>,
+    addr: PeerAddr,
     frame: Frame,
-) -> Option<(Arc<PeerState>, Frame)> {
-    let relay = match peer.addr() {
-        PeerAddr::Direct(addr) => addr,
+) -> Option<(Arc<PeerState>, PeerAddr, Frame)> {
+    let relay = match addr {
+        PeerAddr::Direct(relay) => relay,
         // Relaying inside an end-to-end session is not a thing; drop rather than nest.
-        PeerAddr::Relayed { .. } => return (!is_relay_frame(&frame)).then_some((peer, frame)),
+        PeerAddr::Relayed { .. } => {
+            return (!is_relay_frame(&frame)).then_some((peer, addr, frame));
+        }
     };
     match frame {
         Frame::ViaFrom { from, inner } => {
@@ -114,7 +117,9 @@ pub(crate) async fn open(
                     .fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            open_via_from(engine, handle, &inner).await
+            let (peer, frame) = open_via_from(engine, handle, &inner).await?;
+            let addr = peer.addr();
+            Some((peer, addr, frame))
         }
         Frame::Unreachable { to } => {
             on_unreachable(engine, PeerAddr::Relayed { relay, key: to });
@@ -137,7 +142,7 @@ pub(crate) async fn open(
             let _ = key;
             None
         }
-        frame => Some((peer, frame)),
+        frame => Some((peer, addr, frame)),
     }
 }
 
@@ -437,11 +442,12 @@ fn on_intro(engine: &Arc<EngineInner>, handle: PeerAddr, addr: SocketAddr) {
 pub(crate) async fn on_direct(
     engine: &Arc<EngineInner>,
     peer: Arc<PeerState>,
+    addr: PeerAddr,
     from: SocketAddr,
     newest: bool,
     frame: Frame,
 ) -> Option<(Arc<PeerState>, Frame)> {
-    let PeerAddr::Relayed { relay, .. } = peer.addr() else {
+    let PeerAddr::Relayed { relay, .. } = addr else {
         return Some((peer, frame));
     };
     if from == relay {

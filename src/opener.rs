@@ -160,7 +160,7 @@ fn open_one(inner: &EngineInner, received: &mut Received) -> bool {
         return false;
     };
     // The receive loop drops these without opening them; leave that to it.
-    if session.peer.addr().is_relayed() && !inner.config.punching {
+    if !inner.config.punching && session.peer.addr().is_relayed() {
         return false;
     }
     let mut sealed = std::mem::take(data);
