@@ -202,6 +202,7 @@ if tokens < 0: suggest_sleep = min(−tokens / pacing_rate, 10 ms)
 ### Inbound channel backpressure
 - The engine delivers decoded payloads to the application via a bounded channel (`INBOUND_CAP = 1 024` slots, about 1 ms at 10 Gbit/s; a deeper queue only adds latency under load).
 - Use non-blocking send (`try_send` / `offer`) at every delivery site.  If the channel is full, log a warning and drop the frame — **never block the recv loop waiting for the application to consume**.  A slow consumer should drop frames, not stall the engine.
+- Stop reading the socket while the channel is low on room (below half of it), for at most `MAX_READ_PAUSE` (1 ms) per time it runs low: the kernel holds, or drops for free, what arrives meanwhile, instead of the engine decrypting datagrams only to drop them at a full channel.  Without the pause an unpaced sender collapses goodput (measured on loopback: 34 Gbit/s offered, 0.5 Gbit/s delivered); with it the receiver delivers what the application consumes (31 Gbit/s).  Past the pause the loop reads again, so acks, keepalives and handshakes keep flowing when the application stops reading.
 
 ### Relayed sessions (wire v3, security required)
 - Peers behind NAT keep a secure session with a relay node and reach each other **by static key**: the end-to-end Noise handshake and Secure frames travel as opaque `inner` bytes in `Via { to }` (client → relay) and `ViaFrom { from }` (relay → client), each sealed in that client's session with the relay.  See PROTOCOL.md *Relayed sessions*.

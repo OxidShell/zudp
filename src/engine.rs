@@ -54,6 +54,17 @@ const TAIL_PROBE_DEFAULT: Duration = Duration::from_millis(100);
 /// loop is never stalled.
 const INBOUND_CAP: usize = 1_024;
 
+/// Free inbound slots below which the receive loop stops reading the socket for a while:
+/// one more receive batch may hold several hundred datagrams, and those would be decrypted
+/// only to be dropped at a full queue.
+const INBOUND_LOW_WATER: usize = INBOUND_CAP / 2;
+
+/// Longest the receive loop leaves the socket unread while the application catches up.
+/// The kernel buffers (and past its buffer drops, for free) what arrives meanwhile; after
+/// this the loop reads again, so control frames (acks, keepalives, handshakes) keep flowing
+/// even when the application stops reading altogether.
+const MAX_READ_PAUSE: Duration = Duration::from_millis(1);
+
 /// Consecutive hard receive errors before an ephemeral-port socket is replaced.
 const REBIND_AFTER_ERRORS: u32 = 10;
 /// Handshake frames accepted per second per source IP, separate from the data budget.
@@ -585,9 +596,21 @@ async fn run(
     let tick = keepalive_interval / 4;
     let mut ticker = time::interval(tick.max(Duration::from_millis(10)));
 
+    // When the inbound queue ran low on room; reading pauses until it drains back above
+    // `INBOUND_LOW_WATER` or `MAX_READ_PAUSE` passes, once per time it runs low.
+    let mut queue_low_since: Option<time::Instant> = None;
+
     loop {
         // Reap completed retransmit tasks without blocking.
         while retransmit_tasks.try_join_next().is_some() {}
+
+        let read_resumes = if inbound_tx.capacity() < INBOUND_LOW_WATER {
+            *queue_low_since.get_or_insert_with(time::Instant::now) + MAX_READ_PAUSE
+        } else {
+            queue_low_since = None;
+            time::Instant::now()
+        };
+        let paused = queue_low_since.is_some() && time::Instant::now() < read_resumes;
 
         tokio::select! {
             biased;
@@ -598,7 +621,12 @@ async fn run(
                 break;
             }
 
-            result = recv_sock.recv_batch(&mut recv_bufs, &mut datagrams) => {
+            // Room in the queue again, or the pause is over: read on.  A queue that stays
+            // low past the pause is read as before, dropping what does not fit.
+            _ = inbound_tx.reserve_many(INBOUND_LOW_WATER), if paused => {}
+            () = time::sleep_until(read_resumes), if paused => {}
+
+            result = recv_sock.recv_batch(&mut recv_bufs, &mut datagrams), if !paused => {
                 match result {
                     Ok(()) => {
                         recv_errors = 0;
