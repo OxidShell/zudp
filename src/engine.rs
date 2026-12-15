@@ -565,8 +565,7 @@ async fn run(
     // to prevent unbounded task accumulation under heavy loss or adversarial NACKs.
     // Handshakes get their own budget so a data flood from an IP cannot starve that IP's
     // reconnect, while a handshake flood still cannot exhaust the engine.
-    let mut handshake_limiter =
-        crate::rate::RateLimiter::new(HANDSHAKE_PPS_PER_IP, HANDSHAKE_PPS_PER_IP);
+    let mut handshake_limiter = HandshakeBudget::default();
 
     let mut retransmit_tasks: JoinSet<()> = JoinSet::new();
 
@@ -2056,13 +2055,13 @@ fn admit(
     data: &[u8],
     from: SocketAddr,
     data_limiter: &mut crate::rate::RateLimiter,
-    handshake_limiter: &mut crate::rate::RateLimiter,
+    handshake_limiter: &mut HandshakeBudget,
 ) -> bool {
     if is_secure(data) {
         return true;
     }
     if is_handshake(data) {
-        return handshake_limiter.allow(crate::rate::network_of(from.ip()));
+        return handshake_limiter.allow(inner, from);
     }
     let established = inner.peers.get(&PeerAddr::Direct(from)).is_some_and(|p| {
         if inner.secured() {
@@ -2072,6 +2071,48 @@ fn admit(
         }
     }) || is_punched(inner, from);
     established || data_limiter.allow(from.ip())
+}
+
+/// What handshake frames may cost us, per source.
+///
+/// A source network (an IPv4 address or IPv6 /64) gets [`HANDSHAKE_PPS_PER_IP`] frames
+/// per second.  The address of a session already installed gets that budget of its own
+/// instead: every session rekeys every couple of minutes, and thousands of sessions behind
+/// one NAT address must not use up their network's budget with rekeys alone.  A forged
+/// source gains no more than one more such budget per live session address, and an
+/// initiation still needs the responder's key for its MAC and a cookie under load.
+struct HandshakeBudget {
+    per_network: crate::rate::RateLimiter,
+    per_session: crate::rate::RateLimiter<SocketAddr>,
+}
+
+impl Default for HandshakeBudget {
+    fn default() -> Self {
+        Self {
+            per_network: crate::rate::RateLimiter::new(HANDSHAKE_PPS_PER_IP, HANDSHAKE_PPS_PER_IP),
+            per_session: crate::rate::RateLimiter::new(HANDSHAKE_PPS_PER_IP, HANDSHAKE_PPS_PER_IP),
+        }
+    }
+}
+
+impl HandshakeBudget {
+    fn allow(&mut self, inner: &EngineInner, from: SocketAddr) -> bool {
+        let session = inner.secured()
+            && inner
+                .peers
+                .get(&PeerAddr::Direct(from))
+                .is_some_and(|p| p.has_channel());
+        if session {
+            self.per_session.allow(from)
+        } else {
+            self.per_network.allow(crate::rate::network_of(from.ip()))
+        }
+    }
+
+    fn tick_prune(&mut self) {
+        self.per_network.tick_prune();
+        self.per_session.tick_prune();
+    }
 }
 
 /// `true` when the datagram is a `Secure` frame (type byte is last on the wire).

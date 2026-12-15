@@ -1014,3 +1014,39 @@ async fn an_advertiser_answers_one_source_within_a_budget() {
         "{beacons} beacons for 200 probes"
     );
 }
+
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn many_sessions_behind_one_address_keep_rekeying() {
+    let keys = zudp::Keypair::generate();
+    let mut server: Socket = lo()
+        .port(0)
+        .security(keys.clone())
+        .rekey_after(Duration::from_millis(400))
+        .listen()
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    // 20 sessions from one IPv4 address: the whole handshake budget of that network.
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        clients.push(
+            lo().port(0)
+                .security(zudp::Keypair::generate())
+                .rekey_after(Duration::from_millis(400))
+                .connect_with_key::<Vec<u8>>(addr, keys.public)
+                .await
+                .unwrap(),
+        );
+    }
+    // Several rekeys each, far beyond 20 handshakes per second from that address.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (i, client) in clients.iter().enumerate() {
+        client.send(vec![u8::try_from(i).unwrap()]).await.unwrap();
+    }
+    let mut got = std::collections::HashSet::new();
+    while let Ok(Ok(p)) = timeout(Duration::from_millis(500), server.recv()).await {
+        got.insert(p.msg[0]);
+    }
+    assert_eq!(got.len(), 20, "sessions lost while rekeying: {got:?}");
+}
