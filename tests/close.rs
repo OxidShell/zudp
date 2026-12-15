@@ -275,3 +275,58 @@ async fn plain_sockets_send_no_close() {
         None
     );
 }
+
+#[tokio::test]
+async fn closing_the_socket_ends_every_session_on_both_sides() {
+    let server = secure().await;
+    let mut server_events = server.events();
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let client = secure().await;
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        connected(&mut server_events).await;
+        clients.push(client);
+    }
+    let mut client_events: Vec<PeerEvents> = clients.iter().map(Socket::events).collect();
+
+    server.close().await;
+    for _ in 0..3 {
+        assert!(matches!(
+            disconnected(&mut server_events, PROMPTLY).await,
+            Some((_, DisconnectReason::Removed))
+        ));
+    }
+    for events in &mut client_events {
+        assert!(matches!(
+            disconnected(events, PROMPTLY).await,
+            Some((_, DisconnectReason::Closed(CloseReason::Shutdown)))
+        ));
+    }
+    // Nothing is left for the drop to tell.
+    drop(server);
+    for events in &mut client_events {
+        assert_eq!(disconnected(events, PROMPTLY).await, None);
+    }
+}
+
+#[test]
+fn dropping_the_socket_outside_a_runtime_closes_its_sessions() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (server, client, mut client_events) = runtime.block_on(async {
+        let server = secure().await;
+        let mut server_events = server.events();
+        let client = secure().await;
+        let client_events = client.events();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        connected(&mut server_events).await;
+        (server, client, client_events)
+    });
+    // Dropped on this thread, outside the runtime: the notices go out at once.
+    drop(server);
+    let ended = runtime.block_on(disconnected(&mut client_events, PROMPTLY));
+    assert!(matches!(
+        ended,
+        Some((_, DisconnectReason::Closed(CloseReason::Shutdown)))
+    ));
+    drop(client);
+}

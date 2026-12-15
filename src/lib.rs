@@ -1091,12 +1091,28 @@ struct Inner {
     _shutdown: tokio::sync::oneshot::Sender<()>,
 }
 
+/// Sessions a socket dropped outside a tokio runtime still tells it is closing; the rest
+/// find out by their peer timeout.  Bounds the work done inside `drop`.
+#[cfg(feature = "security")]
+const DROP_CLOSE_LIMIT: usize = 64;
+
 impl Drop for Inner {
     /// The last handle is gone: tell every secure peer its session is over, so it does not
-    /// wait for its peer timeout.
+    /// wait for its peer timeout.  Inside a tokio runtime the notices go out from a task of
+    /// their own, so dropping never waits on the socket; outside one, only the first
+    /// [`DROP_CLOSE_LIMIT`] sessions are told.  [`ZudpSocket::close`] is the way to end
+    /// every session for certain.
     fn drop(&mut self) {
         #[cfg(feature = "security")]
-        self.engine.close_all(CloseReason::Shutdown);
+        if !self.engine.peers.is_empty() {
+            let engine = self.engine.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(async move { engine.close_all(CloseReason::Shutdown).await });
+                }
+                Err(_) => engine.close_all_now(CloseReason::Shutdown, DROP_CLOSE_LIMIT),
+            }
+        }
     }
 }
 
@@ -1878,6 +1894,19 @@ impl<M> ZudpSocket<M> {
         self.inner.engine.remove_peer(peer.into())
     }
 
+    /// End every session of this socket: tell each secure peer (authenticated `Close`
+    /// frames, [`CloseReason::Shutdown`], waiting for the socket to take every one), then
+    /// drop its state and emit [`PeerEvent::Disconnected`] with
+    /// [`DisconnectReason::Removed`].
+    ///
+    /// Call it before dropping a socket that should leave cleanly.  Dropping the last
+    /// handle without it still tells the peers, but best effort: from a spawned task
+    /// inside a tokio runtime, and only the first few sessions outside one.  The socket
+    /// stays bound; new sessions may open afterwards.
+    pub async fn close(&self) {
+        self.inner.engine.close_all(CloseReason::Shutdown).await;
+    }
+
     /// Open a session with the direct peer at `peer` from this socket and return its handle.
     ///
     /// Same as [`Zudp::connect`] without binding a new socket: with security on, the
@@ -2310,6 +2339,11 @@ impl<M> ZudpConn<M> {
     #[must_use]
     pub fn peer(&self) -> PeerAddr {
         *self.peer.read()
+    }
+
+    /// End every session of the underlying socket; see [`ZudpSocket::close`].
+    pub async fn close(&self) {
+        self.socket.close().await;
     }
 
     /// Clonable send handle that shares this connection's underlying socket.

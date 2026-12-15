@@ -430,35 +430,76 @@ impl EngineInner {
     /// key: a `Close` is never valid in plaintext.
     #[cfg(feature = "security")]
     pub fn send_close(&self, peer: &PeerState, reason: crate::CloseReason) {
-        let Some(key) = peer.sending_key() else {
-            return;
-        };
-        let plain = Frame::Close {
-            reason: reason.code(),
-        }
-        .encode();
         let sock = self.get_socket();
-        for _ in 0..CLOSE_COPIES {
-            let mut buf = BytesMut::with_capacity(plain.len() + crate::frame::SEAL_OVERHEAD);
-            buf.extend_from_slice(&plain);
-            let Some((datagram, dest)) =
-                seal_with(&key, buf).and_then(|wire| self.outbound(peer, wire))
-            else {
-                return;
-            };
+        for (datagram, dest) in self.close_notices(peer, reason) {
             if !sock.try_send_to(&datagram, dest) {
                 tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "close notice not sent");
             }
         }
     }
 
-    /// Close every secure session, as when the socket goes away.  Relayed sessions go
-    /// first, while the relay sessions that carry their notices still exist.
+    /// The [`CLOSE_COPIES`] sealed `Close` datagrams that end `peer`'s session, and where
+    /// they go; none without a session key, as a `Close` is never valid in plaintext.
     #[cfg(feature = "security")]
-    pub fn close_all(&self, reason: crate::CloseReason) {
+    fn close_notices(
+        &self,
+        peer: &PeerState,
+        reason: crate::CloseReason,
+    ) -> Vec<(Bytes, SocketAddr)> {
+        let Some(key) = peer.sending_key() else {
+            return Vec::new();
+        };
+        let plain = Frame::Close {
+            reason: reason.code(),
+        }
+        .encode();
+        (0..CLOSE_COPIES)
+            .map_while(|_| {
+                let mut buf = BytesMut::with_capacity(plain.len() + crate::frame::SEAL_OVERHEAD);
+                buf.extend_from_slice(&plain);
+                seal_with(&key, buf).and_then(|wire| self.outbound(peer, wire))
+            })
+            .collect()
+    }
+
+    /// Every session, relayed ones first: their notices travel over relay sessions that
+    /// must still exist when they are sent.
+    fn sessions_for_close(&self) -> Vec<Arc<PeerState>> {
         let mut peers: Vec<Arc<PeerState>> = self.peers.iter().map(|r| r.value().clone()).collect();
         peers.sort_by_key(|p| !p.addr().is_relayed());
-        for peer in &peers {
+        peers
+    }
+
+    /// End every session for `reason`: send each secure peer its `Close` notices, waiting
+    /// for the socket to take every one, then drop the session and report it removed.
+    pub async fn close_all(&self, reason: crate::CloseReason) {
+        let sock = self.get_socket();
+        for peer in self.sessions_for_close() {
+            #[cfg(feature = "security")]
+            for (datagram, dest) in self.close_notices(&peer, reason) {
+                if let Err(e) = sock.send_to(&datagram, dest).await {
+                    tracing::debug!(target: "zudp::engine", "close notice not sent: {e}");
+                }
+            }
+            #[cfg(not(feature = "security"))]
+            let _ = (&sock, reason);
+            let addr = peer.addr();
+            if self
+                .peers
+                .remove_if(&addr, |_, p| Arc::ptr_eq(p, &peer))
+                .is_some()
+            {
+                self.unindex(&peer);
+                self.disconnected(&peer, addr, DisconnectReason::Removed);
+            }
+        }
+    }
+
+    /// [`close_all`](Self::close_all) where nothing can be awaited: the notices of at most
+    /// `limit` sessions, each sent only if the socket takes it at once.
+    #[cfg(feature = "security")]
+    pub fn close_all_now(&self, reason: crate::CloseReason, limit: usize) {
+        for peer in self.sessions_for_close().iter().take(limit) {
             self.send_close(peer, reason);
         }
     }
