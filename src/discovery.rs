@@ -19,6 +19,16 @@ const PROTO_VER: u16 = 2;
 
 const RECV_BUF: usize = 65_536;
 
+/// Peers a scanner keeps in view; beacons from further data addresses are ignored until
+/// some are lost.
+pub const MAX_SCANNED_PEERS: usize = 1_024;
+/// Data addresses one source IP may announce to a scanner.
+const MAX_PEERS_PER_SOURCE: usize = 16;
+/// Largest beacon metadata a scanner keeps.
+pub const MAX_BEACON_META: usize = 4_096;
+/// Beacons a scanner takes from one source IP per second.
+const SCANNED_BEACONS_PER_SEC: f64 = 50.0;
+
 /// Pause after a hard receive error on the advertise socket before trying again.
 const ADVERTISE_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -326,6 +336,8 @@ pub struct ScanStream<M> {
     /// answers loopback and broadcast probes from different source addresses;
     /// it is still one peer.
     instances: HashMap<u64, SocketAddr>,
+    /// Beacons per source IP, so one source cannot keep the scanner busy.
+    beacons: crate::rate::RateLimiter,
     lost: VecDeque<SocketAddr>,
     /// Targets whose last probe failed, so a failure is reported once.
     failing: HashSet<SocketAddr>,
@@ -457,10 +469,28 @@ impl<M: Decode> ScanStream<M> {
         else {
             return None;
         };
-        if app_id != self.app_id || proto_ver != PROTO_VER {
+        if app_id != self.app_id
+            || proto_ver != PROTO_VER
+            || meta.len() > MAX_BEACON_META
+            || !self.beacons.allow(from.ip())
+        {
             return None;
         }
+        let decoded = match M::decode_from_bytes(&meta) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                tracing::debug!(target: "zudp::discovery", %from, "beacon meta decode failed: {e}");
+                return None;
+            }
+        };
         let data_addr = SocketAddr::new(from.ip(), data_port);
+        if !self.seen.contains_key(&data_addr)
+            && (self.seen.len() >= MAX_SCANNED_PEERS
+                || self.seen.keys().filter(|a| a.ip() == from.ip()).count() >= MAX_PEERS_PER_SOURCE)
+        {
+            tracing::debug!(target: "zudp::discovery", %from, "scanner full — beacon ignored");
+            return None;
+        }
         let now = Instant::now();
         // The same advertiser answering through another probe target (loopback
         // and a LAN broadcast reach one local app from two addresses).
@@ -495,13 +525,7 @@ impl<M: Decode> ScanStream<M> {
             );
             true
         };
-        let meta = match M::decode_from_bytes(&meta) {
-            Ok(meta) => meta,
-            Err(e) => {
-                tracing::debug!(target: "zudp::discovery", %from, "beacon meta decode failed: {e}");
-                return None;
-            }
-        };
+        let meta = decoded;
         let peer = DiscoveredPeer {
             from,
             data_addr,
@@ -596,6 +620,10 @@ impl Discovery {
             peer_ttl: cfg.peer_ttl.unwrap_or(cfg.probe_interval * 3),
             seen: HashMap::new(),
             instances: HashMap::new(),
+            beacons: crate::rate::RateLimiter::new(
+                SCANNED_BEACONS_PER_SEC,
+                SCANNED_BEACONS_PER_SEC,
+            ),
             lost: VecDeque::new(),
             failing: HashSet::new(),
             failed: VecDeque::new(),
@@ -663,7 +691,9 @@ fn bind_discovery_socket(port: u16) -> Result<UdpSocket, Error> {
 async fn recv_datagram(socket: &UdpSocket) -> std::io::Result<(BytesMut, SocketAddr)> {
     let mut buf = BytesMut::with_capacity(RECV_BUF);
     let (_, addr) = socket.recv_buf_from(&mut buf).await?;
-    Ok((buf, addr))
+    // A copy the size of the datagram: what is kept of it (beacon metadata) must not pin
+    // the whole receive buffer.
+    Ok((BytesMut::from(&buf[..]), addr))
 }
 
 /// Beacons an advertiser sends one source address per second at most.
@@ -790,5 +820,55 @@ mod tests {
         for public in ["8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:1.1.1.1"] {
             assert!(!lan_source(public.parse().unwrap()), "{public}");
         }
+    }
+
+    /// A flood of forged beacons from one source stays within a few entries, and what is
+    /// kept does not pin the receive buffer.
+    #[tokio::test]
+    async fn forged_beacons_stay_bounded() {
+        let app = AppId::from("bounded-scan");
+        let mut scan = Discovery::scan_stream::<crate::RawBytes>(
+            DiscoveryConfig::new(app, 1)
+                .discovery_port(1)
+                .probe_loopback(false)
+                .probe_interfaces(false)
+                .probe_interval(Duration::from_secs(3600)),
+        )
+        .await
+        .unwrap();
+        let target = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            scan.socket.local_addr().unwrap().port(),
+        );
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for port in 1..=2_000u16 {
+            let wire = Frame::Beacon {
+                app_id: app.raw(),
+                proto_ver: PROTO_VER,
+                data_port: port,
+                instance: u64::from(port),
+                meta: Bytes::from_static(b"x"),
+            }
+            .encode();
+            attacker.send_to(&wire, target).await.unwrap();
+        }
+        while let Ok(Ok(_)) = time::timeout(Duration::from_millis(200), scan.next_event()).await {}
+        assert!(
+            scan.seen.len() <= MAX_PEERS_PER_SOURCE,
+            "{}",
+            scan.seen.len()
+        );
+        let meta = &scan.seen.values().next().unwrap().meta;
+        assert!(meta.len() == 1);
+    }
+
+    #[tokio::test]
+    async fn received_datagrams_are_sized_to_fit() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.send_to(b"tiny", rx.local_addr().unwrap()).await.unwrap();
+        let (buf, _) = recv_datagram(&rx).await.unwrap();
+        assert_eq!(&buf[..], b"tiny");
+        assert!(buf.capacity() < 1_024, "{}", buf.capacity());
     }
 }
