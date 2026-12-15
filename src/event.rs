@@ -56,6 +56,53 @@ pub enum DisconnectReason {
     /// The relay node reported the relayed peer unreachable (it left the relay, or the
     /// relay no longer lets us reach it) and there was no direct path to fall back on.
     Unreachable,
+    /// The remote ended the session on purpose and said why.  Only a secure session can be
+    /// closed: the notice is authenticated inside it, so nobody else can end it.
+    Closed(CloseReason),
+}
+
+/// Why the remote closed a session; carried by [`DisconnectReason::Closed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// The remote application removed us
+    /// ([`remove_peer`](crate::ZudpSocket::remove_peer)).
+    Removed,
+    /// The remote socket was closed (its last handle was dropped).
+    Shutdown,
+    /// A reason this version does not know, by its wire code.
+    Other(u8),
+}
+
+impl CloseReason {
+    const REMOVED: u8 = 1;
+    const SHUTDOWN: u8 = 2;
+
+    /// The code this reason travels as in a `Close` frame.
+    #[cfg_attr(
+        not(feature = "security"),
+        allow(
+            dead_code,
+            reason = "only secure sessions are closed; tests use it anyway"
+        )
+    )]
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Removed => Self::REMOVED,
+            Self::Shutdown => Self::SHUTDOWN,
+            Self::Other(code) => code,
+        }
+    }
+}
+
+impl From<u8> for CloseReason {
+    fn from(code: u8) -> Self {
+        match code {
+            Self::REMOVED => Self::Removed,
+            Self::SHUTDOWN => Self::Shutdown,
+            other => Self::Other(other),
+        }
+    }
 }
 
 /// A subscription to [`PeerEvent`]s.
@@ -97,5 +144,22 @@ impl PeerEvents {
                 Err(_) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CloseReason;
+
+    #[test]
+    fn close_reasons_keep_their_codes() {
+        for reason in [
+            CloseReason::Removed,
+            CloseReason::Shutdown,
+            CloseReason::Other(0),
+        ] {
+            assert_eq!(CloseReason::from(reason.code()), reason);
+        }
+        assert_eq!(CloseReason::from(200), CloseReason::Other(200));
     }
 }

@@ -146,6 +146,12 @@ impl Proxy {
     pub fn server(&self) -> SocketAddr {
         self.server
     }
+
+    /// Send `datagram` to the server from the address it knows the client by.
+    pub async fn inject_to_server(&self, datagram: &[u8]) {
+        let back = self.back.read().await.clone();
+        back.send_to(datagram, self.server).await.unwrap();
+    }
 }
 
 fn spawn_back(

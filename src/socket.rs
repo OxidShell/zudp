@@ -256,6 +256,28 @@ impl RawSocket {
         self.send_segments(data, data.len().max(1), addr).await
     }
 
+    /// Send one datagram now if the socket can take it, without waiting: for best-effort
+    /// notices sent where nothing can be awaited (a handle being dropped).  `false` when it
+    /// was not sent.
+    #[cfg(feature = "security")]
+    pub fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> bool {
+        if self.blocked.drops(addr, true) {
+            return true;
+        }
+        let transmit = Transmit {
+            destination: addr,
+            ecn: None,
+            contents: data,
+            segment_size: None,
+            src_ip: None,
+        };
+        self.inner
+            .try_io(Interest::WRITABLE, || {
+                self.state.try_send((&*self.inner).into(), &transmit)
+            })
+            .is_ok()
+    }
+
     /// Send `contents` to `addr` as datagrams of `segment_size` bytes each (the last one may
     /// be shorter), in as few system calls as the platform allows: one per up to 64
     /// segments with UDP GSO, one per datagram without.

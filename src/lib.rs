@@ -79,7 +79,7 @@ pub use discovery::{
     DiscoveryEvent, ScanStream,
 };
 pub use error::Error;
-pub use event::{DisconnectReason, PeerEvent, PeerEvents};
+pub use event::{CloseReason, DisconnectReason, PeerEvent, PeerEvents};
 pub use frame::WIRE_VERSION;
 #[cfg(feature = "relay")]
 #[doc(hidden)]
@@ -155,6 +155,11 @@ impl ZudpSender {
     /// Forget `peer` now: drop its session, buffers and receive state and emit
     /// [`PeerEvent::Disconnected`] with [`DisconnectReason::Removed`].  Returns `false` when
     /// the peer was unknown.
+    ///
+    /// A peer with a secure session is told (best effort, a few authenticated `Close`
+    /// frames): it drops the session at once and reports
+    /// [`DisconnectReason::Closed`]`(`[`CloseReason::Removed`]`)` instead of waiting for its
+    /// peer timeout.
     #[must_use = "false means the peer was not known"]
     pub fn remove_peer(&self, peer: impl Into<PeerAddr>) -> bool {
         self.inner.engine.remove_peer(peer.into())
@@ -939,6 +944,15 @@ struct Inner {
     _shutdown: tokio::sync::oneshot::Sender<()>,
 }
 
+impl Drop for Inner {
+    /// The last handle is gone: tell every secure peer its session is over, so it does not
+    /// wait for its peer timeout.
+    fn drop(&mut self) {
+        #[cfg(feature = "security")]
+        self.engine.close_all(CloseReason::Shutdown);
+    }
+}
+
 impl Inner {
     async fn new(config: Config) -> Result<(Arc<Self>, mpsc::Receiver<Inbound>), Error> {
         let addr = SocketAddr::new(config.bind_ip, config.port);
@@ -1550,6 +1564,11 @@ impl<M> ZudpSocket<M> {
     /// Forget `peer` now: drop its session, buffers and receive state and emit
     /// [`PeerEvent::Disconnected`] with [`DisconnectReason::Removed`].  Returns `false` when
     /// the peer was unknown.
+    ///
+    /// A peer with a secure session is told (best effort, a few authenticated `Close`
+    /// frames): it drops the session at once and reports
+    /// [`DisconnectReason::Closed`]`(`[`CloseReason::Removed`]`)` instead of waiting for its
+    /// peer timeout.
     #[must_use = "false means the peer was not known"]
     pub fn remove_peer(&self, peer: impl Into<PeerAddr>) -> bool {
         self.inner.engine.remove_peer(peer.into())
@@ -1866,6 +1885,23 @@ pub struct ZudpConn<M> {
 }
 
 impl<M> ZudpConn<M> {
+    /// The error `recv` ends with when `event` says the session with `peer` is over.
+    fn ended(event: Result<PeerEvent, Error>, peer: PeerAddr) -> Option<Error> {
+        let Ok(PeerEvent::Disconnected { addr, reason }) = event else {
+            return None;
+        };
+        if addr != peer {
+            return None;
+        }
+        match reason {
+            DisconnectReason::TimedOut => Some(Error::PeerTimeout { peer: addr }),
+            DisconnectReason::Closed(reason) => Some(Error::PeerClosed { peer: addr, reason }),
+            DisconnectReason::Removed
+            | DisconnectReason::Evicted
+            | DisconnectReason::Unreachable => None,
+        }
+    }
+
     fn new(socket: ZudpSocket<M>, peer: Arc<RwLock<PeerAddr>>) -> Self {
         let events = socket.events();
         Self {
@@ -2032,10 +2068,8 @@ impl<M> ZudpConn<M> {
                 biased;
                 taken = self.socket.recv_many(out, limit) => { taken?; }
                 event = self.events.recv() => {
-                    if let Ok(PeerEvent::Disconnected { addr, reason: DisconnectReason::TimedOut }) = event
-                        && addr == *self.peer.read()
-                    {
-                        return Err(Error::PeerTimeout { peer: addr });
+                    if let Some(e) = Self::ended(event, *self.peer.read()) {
+                        return Err(e);
                     }
                     continue;
                 }
@@ -2063,6 +2097,7 @@ impl<M> ZudpConn<M> {
     /// # Errors
     /// - [`Error::PeerTimeout`] once nothing was heard from the peer for the peer timeout
     ///   (messages that arrived before are still returned first).
+    /// - [`Error::PeerClosed`] once the peer closed the session.
     /// - [`Error::EngineStopped`] if the engine task has stopped.
     pub async fn recv(&mut self) -> Result<Packet<M>, Error>
     where
@@ -2073,10 +2108,8 @@ impl<M> ZudpConn<M> {
                 biased;
                 pkt = self.socket.recv() => pkt?,
                 event = self.events.recv() => {
-                    if let Ok(PeerEvent::Disconnected { addr, reason: DisconnectReason::TimedOut }) = event
-                        && addr == *self.peer.read()
-                    {
-                        return Err(Error::PeerTimeout { peer: addr });
+                    if let Some(e) = Self::ended(event, *self.peer.read()) {
+                        return Err(e);
                     }
                     continue;
                 }

@@ -144,13 +144,17 @@ async fn secure_sessions_report_connected_and_reset_with_the_key() {
     let port = common::free_port();
     let addr = std::net::SocketAddr::new(LO, port);
     let first = Keypair::generate();
-    drop(
-        lo().port(port)
+    {
+        let crashed: zudp::ZudpSocket<Vec<u8>> = lo()
+            .port(port)
             .security(first.clone())
-            .connect::<Vec<u8>>(server_addr)
+            .listen()
             .await
-            .unwrap(),
-    );
+            .unwrap();
+        crashed.connect(server_addr).await.unwrap();
+        // A crash, not a close: the server never hears that the session ended.
+        crashed.debug_block_addr(server_addr, true);
+    }
     assert_eq!(
         next_event(&mut events, Duration::from_secs(1)).await,
         PeerEvent::Connected {

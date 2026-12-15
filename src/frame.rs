@@ -57,6 +57,12 @@ pub const MAX_NACK_SEQS: usize = 128;
 /// PathResponse  : [token: u64 BE][0x13]                                           (9 bytes)
 /// ```
 ///
+/// Session teardown, only ever sent inside a `Secure` frame (a plaintext one is dropped):
+///
+/// ```text
+/// Close         : [reason: u8][0x15]                                               (2 bytes)
+/// ```
+///
 /// The frame type byte is always last, making parsing O(1) from the tail.
 pub(crate) const TYPE_DATAGRAM: u8 = 0x00;
 const TYPE_STREAM: u8 = 0x01;
@@ -90,6 +96,8 @@ const TYPE_PATH_CHALLENGE: u8 = 0x12;
 const TYPE_PATH_RESPONSE: u8 = 0x13;
 #[cfg(feature = "security")]
 const TYPE_COOKIE_REPLY: u8 = 0x14;
+#[cfg(feature = "security")]
+const TYPE_CLOSE: u8 = 0x15;
 
 /// Set on a Handshake frame's step byte when a cookie MAC precedes it.
 #[cfg(feature = "security")]
@@ -244,6 +252,10 @@ pub enum Frame {
     /// Echo of a `PathChallenge`, sent back to the address the challenge came from.
     #[cfg(feature = "security")]
     PathResponse { token: u64 },
+    /// "This session is over": the sender dropped it, for `reason` (a
+    /// [`CloseReason`](crate::CloseReason) code).  Only valid inside the session it ends.
+    #[cfg(feature = "security")]
+    Close { reason: u8 },
     /// PLPMTUD path-MTU probe.  `padding` zero bytes are prepended so the total
     /// datagram is `padding + 3` bytes — the size being probed.
     MtuProbe { probe_id: u16, padding: usize },
@@ -414,6 +426,8 @@ impl Frame {
             Frame::PathChallenge { token } => token_frame(token, TYPE_PATH_CHALLENGE),
             #[cfg(feature = "security")]
             Frame::PathResponse { token } => token_frame(token, TYPE_PATH_RESPONSE),
+            #[cfg(feature = "security")]
+            Frame::Close { reason } => Bytes::copy_from_slice(&[reason, TYPE_CLOSE]),
             Frame::MtuProbe { probe_id, padding } => {
                 let total = padding + 3;
                 let mut buf = BytesMut::zeroed(total);
@@ -697,6 +711,14 @@ impl Frame {
                 token: pop_u64(&mut data).ok_or(Error::FrameTruncated {
                     frame: "path_response",
                     field: "token",
+                })?,
+            }),
+
+            #[cfg(feature = "security")]
+            TYPE_CLOSE => Ok(Frame::Close {
+                reason: pop_u8(&mut data).ok_or(Error::FrameTruncated {
+                    frame: "close",
+                    field: "reason",
                 })?,
             }),
 
@@ -1084,6 +1106,21 @@ mod tests {
         assert!(matches!(
             Frame::decode(short),
             Err(Error::FrameTruncated { .. })
+        ));
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn close_roundtrip() {
+        let wire = Frame::Close { reason: 2 }.encode();
+        assert_eq!(&wire[..], &[2, TYPE_CLOSE]);
+        let Frame::Close { reason } = roundtrip(Frame::Close { reason: 2 }) else {
+            panic!("wrong variant");
+        };
+        assert_eq!(reason, 2);
+        assert!(matches!(
+            Frame::decode(BytesMut::from(&[TYPE_CLOSE][..])),
+            Err(Error::FrameTruncated { frame: "close", .. })
         ));
     }
 

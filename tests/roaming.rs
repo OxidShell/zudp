@@ -106,6 +106,8 @@ async fn client_rehandshakes_after_the_server_restarts() {
         .await
         .unwrap();
     let mut events = client.events();
+    // A crash: the client never hears that the session ended.
+    first.debug_block_addr(client.local_addr().unwrap(), true);
     drop(first);
     while std::net::UdpSocket::bind((LO, port)).is_err() {
         tokio::time::sleep(Duration::from_millis(10)).await;

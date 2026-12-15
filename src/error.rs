@@ -103,6 +103,12 @@ pub enum Error {
         peer: PeerAddr,
     },
 
+    /// `peer` closed the session for `reason`; its state was dropped.
+    PeerClosed {
+        peer: PeerAddr,
+        reason: crate::CloseReason,
+    },
+
     /// Security is configured but there is no established session with `peer` (never
     /// connected, timed out, removed, or being re-established), so nothing was sent.
     NoSession {
@@ -184,6 +190,9 @@ impl fmt::Display for Error {
             }
             Self::NoSession { peer } => write!(f, "no secure session with {peer}"),
             Self::PeerTimeout { peer } => write!(f, "peer {peer} timed out"),
+            Self::PeerClosed { peer, reason } => {
+                write!(f, "peer {peer} closed the session ({reason:?})")
+            }
         }
     }
 }

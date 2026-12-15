@@ -27,6 +27,11 @@ use crate::{
 #[cfg(feature = "security")]
 pub(crate) const MAX_HINT_KEYS: usize = 4_096;
 
+/// Copies of a `Close` frame sent when a session ends, so one lost datagram does not
+/// leave the remote waiting for its peer timeout.
+#[cfg(feature = "security")]
+const CLOSE_COPIES: usize = 3;
+
 /// Maximum concurrent NACK retransmit tasks across the engine.
 ///
 /// Each task handles one NACK batch (one peer, one burst of missing seqs).  Capping
@@ -298,18 +303,62 @@ impl EngineInner {
         let _ = self.events.send(event);
     }
 
-    /// Drop `addr` on request.  Returns `false` when there was no such peer.
+    /// Drop `addr` on request, telling it so when a secure session existed.  Returns
+    /// `false` when there was no such peer.
     pub fn remove_peer(&self, addr: PeerAddr) -> bool {
         #[cfg(feature = "security")]
         self.pending.lock().remove(&addr);
-        if self.forget_peer(addr).is_none() {
+        let Some(old) = self.forget_peer(addr) else {
             return false;
-        }
+        };
+        #[cfg(feature = "security")]
+        self.send_close(&old, crate::CloseReason::Removed);
+        #[cfg(not(feature = "security"))]
+        drop(old);
         self.emit(PeerEvent::Disconnected {
             addr,
             reason: DisconnectReason::Removed,
         });
         true
+    }
+
+    /// Tell `peer` its session is over, best effort: [`CLOSE_COPIES`] `Close` frames, each
+    /// sealed under its own nonce, sent at once without waiting (this runs where nothing
+    /// can be awaited, such as a socket being dropped).  Nothing is sent without a session
+    /// key: a `Close` is never valid in plaintext.
+    #[cfg(feature = "security")]
+    pub fn send_close(&self, peer: &PeerState, reason: crate::CloseReason) {
+        let Some(key) = peer.sending_key() else {
+            return;
+        };
+        let plain = Frame::Close {
+            reason: reason.code(),
+        }
+        .encode();
+        let sock = self.get_socket();
+        for _ in 0..CLOSE_COPIES {
+            let mut buf = BytesMut::with_capacity(plain.len() + crate::frame::SEAL_OVERHEAD);
+            buf.extend_from_slice(&plain);
+            let Some((datagram, dest)) =
+                seal_with(&key, peer, buf).and_then(|wire| self.outbound(peer, wire))
+            else {
+                return;
+            };
+            if !sock.try_send_to(&datagram, dest) {
+                tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "close notice not sent");
+            }
+        }
+    }
+
+    /// Close every secure session, as when the socket goes away.  Relayed sessions go
+    /// first, while the relay sessions that carry their notices still exist.
+    #[cfg(feature = "security")]
+    pub fn close_all(&self, reason: crate::CloseReason) {
+        let mut peers: Vec<Arc<PeerState>> = self.peers.iter().map(|r| r.value().clone()).collect();
+        peers.sort_by_key(|p| !p.addr().is_relayed());
+        for peer in &peers {
+            self.send_close(peer, reason);
+        }
     }
 
     /// `true` while `peer` is still the live state for its address.
@@ -776,6 +825,10 @@ async fn deliver_secure(
     let Some((peer, inner_frame)) = crate::relay::open(inner, peer, inner_frame).await else {
         return false;
     };
+    if let Frame::Close { reason } = inner_frame {
+        on_close(inner, &peer, reason.into());
+        return false;
+    }
     // Dispatch under the session's (possibly just migrated) address so a late datagram
     // from the old address does not split its state.
     dispatch_frame(
@@ -986,6 +1039,10 @@ async fn dispatch_frame(
         | Frame::Intro { .. }
         | Frame::PathChallenge { .. }
         | Frame::PathResponse { .. } => {}
+
+        // Only means something inside the session it ends, where `deliver_secure` took it.
+        #[cfg(feature = "security")]
+        Frame::Close { .. } => {}
 
         // Handshake and Secure are handled before dispatch_frame is called.
         #[cfg(feature = "security")]
@@ -2021,6 +2078,31 @@ pub(crate) fn inner_frame(
             None
         }
     }
+}
+
+/// The remote closed the session `peer` belongs to: drop it with everything it held.
+///
+/// Only an authenticated, fresh `Close` gets here, opened by a key indexed for `peer`, so
+/// it can only end the session it was sealed in: a later session with the same remote has
+/// other keys and other indexes, and a replay is stopped by the anti-replay window.
+#[cfg(feature = "security")]
+fn on_close(inner: &EngineInner, peer: &Arc<PeerState>, reason: crate::CloseReason) {
+    let addr = peer.addr();
+    if inner
+        .peers
+        .remove_if(&addr, |_, p| Arc::ptr_eq(p, peer))
+        .is_none()
+    {
+        return;
+    }
+    inner.unindex(peer);
+    // A rekey or re-handshake still in flight would open the session again.
+    inner.pending.lock().remove(&addr);
+    tracing::info!(target: "zudp::engine", peer = %addr, ?reason, "remote closed the session");
+    inner.emit(PeerEvent::Disconnected {
+        addr,
+        reason: DisconnectReason::Closed(reason),
+    });
 }
 
 /// `true` when `addr` is the punched direct path of a relayed session.

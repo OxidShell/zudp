@@ -711,7 +711,10 @@ async fn a_relayed_reset_reports_the_path_back_on_the_relay() {
     })
     .await;
 
-    // A restarts with the same key and opens a fresh session through the relay.
+    // A crashes (nobody hears that its sessions ended), restarts with the same key and
+    // opens a fresh session through the relay.
+    a.debug_block_addr(relay_addr, true);
+    a.debug_block_addr(b.local_addr().unwrap(), true);
     drop(a);
     let a = a_client().await;
     a.connect_via(relay_addr, b_key).await.unwrap();
@@ -836,7 +839,9 @@ async fn session_unknown_reaches_the_relayed_session_sharing_an_address() {
     )
     .await;
 
-    // A restarts on the same port: B's relayed session is unknown to it now.
+    // A crashes and restarts on the same port: B's relayed session is unknown to it now.
+    a.debug_block_addr(relay_addr, true);
+    a.debug_block_addr(b.local_addr().unwrap(), true);
     drop(a);
     while std::net::UdpSocket::bind((common::LO, a_port)).is_err() {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -879,4 +884,48 @@ async fn a_late_path_response_that_is_the_newest_frame_still_validates() {
     };
     wait_for(&mut a_events, Duration::from_secs(8), direct).await;
     wait_for(&mut b_events, Duration::from_secs(8), direct).await;
+}
+
+async fn disconnected(events: &mut PeerEvents) -> (PeerAddr, zudp::DisconnectReason) {
+    match wait_for(events, Duration::from_millis(500), |e| {
+        matches!(e, PeerEvent::Disconnected { .. })
+    })
+    .await
+    {
+        PeerEvent::Disconnected { addr, reason } => (addr, reason),
+        other => unreachable!("{other:?}"),
+    }
+}
+
+/// A relayed peer that removes us, or goes away, closes the end-to-end session through
+/// the relay: the other end learns it at once, not after its peer timeout.
+#[tokio::test]
+async fn relayed_sessions_are_closed_through_the_relay() {
+    let (_relay, relay_addr, _) = relay(RelayLimits::default()).await;
+    let slow = || lo().punching(false).peer_timeout(Duration::from_secs(30));
+    let (a, a_key) = client(slow(), relay_addr).await;
+    let (b, b_key) = client(slow(), relay_addr).await;
+    let mut b_events = b.events();
+
+    let to_b = a.connect_via(relay_addr, b_key).await.unwrap();
+    assert!(a.remove_peer(to_b));
+    assert_eq!(
+        disconnected(&mut b_events).await,
+        (
+            relayed(relay_addr, a_key),
+            zudp::DisconnectReason::Closed(zudp::CloseReason::Removed)
+        )
+    );
+
+    a.connect_via(relay_addr, b_key).await.unwrap();
+    drop(a);
+    assert_eq!(
+        disconnected(&mut b_events).await,
+        (
+            relayed(relay_addr, a_key),
+            zudp::DisconnectReason::Closed(zudp::CloseReason::Shutdown)
+        )
+    );
+    // The relay session of B is untouched.
+    assert!(b.peer_stats(relay_addr).is_some());
 }

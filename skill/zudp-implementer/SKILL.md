@@ -80,6 +80,7 @@ Unreach.  (0x0F): [to:32B]                                                      
 IntroReq  (0x10): [peer:32B]                                                                + [0x10]  ← inside Secure only
 PathChal. (0x12): [token:u64]                                                              + [0x12]  ← inside Secure only
 PathResp. (0x13): [token:u64]                                                              + [0x13]  ← inside Secure only
+Close     (0x15): [reason:u8]                                                               + [0x15]  ← inside Secure only (1 removed, 2 shutdown)
 SessUnkn. (0x0D): [index:u32]                                                               + [0x0D]  ← security feature (wire v4)
 Intro     (0x11): [port:u16] [ip:4B|16B] [0x00 v4|0x01 v6] [peer:32B]                       + [0x11]  ← inside Secure only
 ```
@@ -322,6 +323,7 @@ Do not mark the implementation done until every item passes.
 - [ ] Key pinning (correct key): `connect()` succeeds when the pinned key matches the remote's static key.
 - [ ] Key pinning (wrong key): `connect()` never returns (or times out) when the pinned key does not match.
 - [ ] Key pinning (no pin): any valid peer is accepted when no key is pinned.
+- [ ] Close: removing a peer or closing the socket sends a few `Close` frames sealed in the session; the receiver drops the session at once. A plaintext or unauthenticated `Close` is ignored, and one captured from an old session ends nothing in a later session with the same peer. An unknown inner frame type is dropped without touching the session.
 
 ### Access control and hardening (if implemented)
 - [ ] Rate limiting: sending N packets in a burst from one IP lets at most `burst` through initially; subsequent packets are dropped until tokens refill.

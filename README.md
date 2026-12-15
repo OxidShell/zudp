@@ -359,7 +359,7 @@ while let Ok(event) = events.recv().await {
         zudp::PeerEvent::Reset { addr, key } => { /* remote restarted: resend state */ }
         zudp::PeerEvent::Migrated { from, to } => { /* same session, new address */ }
         zudp::PeerEvent::PathChanged { addr, path } => { /* relayed session punched / fell back */ }
-        zudp::PeerEvent::Disconnected { addr, reason } => { /* timed out / removed */ }
+        zudp::PeerEvent::Disconnected { addr, reason } => { /* timed out / removed / closed */ }
         _ => {}
     }
 }
@@ -369,6 +369,7 @@ while let Ok(event) = events.recv().await {
 - A remote that restarts on the same address gets a fresh session (`Reset`) instead of having its frames discarded as stale.
 - If a secure server restarts, a connected client re-handshakes automatically and emits `Reset`.
 - `remove_peer(addr)` drops a peer immediately.
+- Secure sessions end gracefully: `remove_peer` and dropping the socket send the peer a few authenticated `Close` frames (best effort, no retransmission), so it drops the session at once with `DisconnectReason::Closed(CloseReason::Removed | Shutdown)` instead of waiting for `peer_timeout`, and `ZudpConn::recv()` fails with `Error::PeerClosed`. A `Close` is only accepted inside the session it ends: a plaintext or forged one is dropped, and one replayed against a later session with the same peer ends nothing. Plain sockets have no close.
 
 Direct connections work for client→server topologies where the server has a public IP. Peers that are both behind NAT connect through a relay node (see [Relay and NAT traversal](#relay-and-nat-traversal)).
 
@@ -379,6 +380,7 @@ Direct connections work for client→server topologies where the server has a pu
 - Session indexes are 32 bits: a `Secure` frame carries 13 bytes of trailer plus the 16-byte tag, so a sealed datagram is 30 bytes larger than its payload (WireGuard: 32).
 - Handshake hellos carry a capability byte; sessions run AES-256-GCM when both ends have AES instructions and ChaCha20-Poly1305 otherwise (`Zudp::aes_gcm(false)` opts out, `peer_cipher` tells which one a session uses).
 - Noise IK (handshake steps 4 and 5) for `connect_with_key`, relayed sessions (`connect_via`) and rekeys; sessions rekey every `rekey_after` (default 120 s).
+- `Close` (`0x15`, inside `Secure` only) ends a session on purpose. Added without a version bump: a receiver that does not know it drops the inner frame and falls back to its peer timeout.
 
 Changes from 2 to 3: the plaintext, socket-wide `Relay` frame is gone; relayed sessions use `Via` (`0x06`), `ViaFrom` (`0x0E`) and `Unreachable` (`0x0F`), hole punching uses `IntroRequest` (`0x10`) and `Intro` (`0x11`), direct paths are validated with `PathChallenge` (`0x12`) / `PathResponse` (`0x13`), all only inside a `Secure` frame; Secure frames are checked against an anti-replay window; peers are addressed by `PeerAddr` (see [Addressing peers](#addressing-peers)).
 

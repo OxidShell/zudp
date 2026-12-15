@@ -49,10 +49,13 @@ All multi-byte integers are **big-endian**.
 | `0x12` | PathChallenge *(inside Secure only)* | 9 B |
 | `0x13` | PathResponse *(inside Secure only)* | 9 B |
 | `0x14` | CookieReply | 33 B |
+| `0x15` | Close *(inside Secure only)* | 2 B |
 
 ### Wire version
 
 The session protocol is versioned by `WIRE_VERSION` (currently **4**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Version 4 shortened session indexes to 32 bits, made the handshake negotiate the transport cipher (AES-256-GCM or ChaCha20-Poly1305), added Noise IK (steps 4 and 5) with rekeying, and cookies for handshakes under load (`CookieReply`, the cookie MAC flag on the step byte). Discovery has its own `proto_ver` (see *Discovery*).
+
+Frames that only ever travel inside a Secure frame can be added within a wire version when ignoring them is harmless. A receiver opens the Secure frame first (authentication, replay window, liveness, roaming), then decodes the inner frame; an inner frame type it does not know fails to decode and is dropped with a log line, and nothing else changes. `Close` (`0x15`) was added this way in wire version 4: a peer that does not know it ignores the notice and notices the end of the session by its peer timeout, as before. Frames a receiver must understand, and anything that changes the handshake or the Secure framing, still need a new version.
 
 ---
 
@@ -154,6 +157,19 @@ Intro        : [port: u16] [ip: 4|16 bytes] [addr tag: 0x00 v4 | 0x01 v6] [peer:
 - `IntroRequest { peer }` / `Intro { peer, addr }`: hole punching (see *Relayed sessions*).
 
 A relayed frame carries 62 bytes more than a direct one (`Via`/`ViaFrom` header 33 B, relay session Secure trailer 13 B and AEAD tag 16 B); relayed peers fragment at `min(relay path MTU, mtu) - 62`, and never above 1 452 B, so the inner frame (chunk + 19 B Fragment header + 29 B Secure overhead) stays within 1 500 B, the default `max_inner` of a relay node. A relay configured with a smaller `max_inner` drops larger fragments (`relay_dropped_oversize`). The relayed size applies even after punching, because the path can fall back to the relay at any time.
+
+### Close — `0x15` *(feature: `security`)*
+
+```
+[reason: u8] [0x15]
+```
+
+"This session is over." Sent when the application removes the peer (`remove_peer`, reason 1 *removed*) and to every secure peer when the socket's last handle is dropped (reason 2 *shutdown*); any other code is reported as an unknown reason. Only valid inside a Secure frame: a plaintext one is dropped (`dropped_unauthenticated`), and a socket without a keypair never sends one, since it has no session to end.
+
+- Best effort, no retransmission: the sender seals 3 copies, each under its own nonce, and sends them at once along the session's current path (through the relay for a relayed peer on its relay, straight to the punched address otherwise). It has already dropped the session; if every copy is lost, the receiver notices by its peer timeout as before. When the socket goes away, relayed peers are told before direct ones, while the relay sessions that carry their notices still exist.
+- The receiver accepts it like any other inner frame: authenticated under one of the session's keys (current, previous or staged), with a nonce the anti-replay window has not seen. It then drops the session and everything it held (keys, indexes, streams, buffers, any handshake in progress with that handle) and emits `PeerEvent::Disconnected { reason: Closed(reason) }`; `ZudpConn::recv` fails with `Error::PeerClosed`.
+- It ends only the session it was sealed in. The key and index it is opened by belong to that session; a later session with the same peer (same address, same static key) has other keys and other indexes, so a captured `Close` replayed against it finds no session or does not authenticate. Within the session the anti-replay window drops copies already seen, and once it is accepted the session is gone. A relayed `Close` must also come through the relay the session runs through, from the key it names, like every relayed Secure frame.
+- Eviction (peer table full) and peer timeouts send nothing.
 
 ### Relayed sessions *(feature: `security`)*
 
@@ -500,6 +516,7 @@ On a socket with a keypair, plaintext Datagram, Stream, Fragment, Nack, Ping, Po
 | Handshake | no (by definition, sent before the channel exists) |
 | Probe / Beacon / MtuProbe / SessionUnknown | no (discovery and path probing are always plaintext) |
 | Via / ViaFrom / Unreachable / IntroRequest / Intro | always — never valid in plaintext |
+| PathChallenge / PathResponse / Close | always — never valid in plaintext |
 
 ### Nonce exhaustion
 
@@ -656,8 +673,9 @@ When a Ping arrives from an **unknown source address** `new_addr`:
 ## Peer liveness and events
 
 - A peer that sends nothing for `peer_timeout` (default 3 × `keepalive_interval` = 15 s) is dropped with all its state; with security only authenticated frames count.  Keepalive Pings keep live, idle peers well inside the timeout.
-- `ZudpSocket::events()` / `ZudpConn::events()` / `ZudpSender::events()` return a `PeerEvents` subscription yielding `PeerEvent::{Connected, Reset, Migrated, PathChanged, Disconnected}`.  `PathChanged` reports a relayed session moving between its relay and a punched direct path.  `Disconnected` carries a `DisconnectReason`: `TimedOut`, `Removed` (`remove_peer`), `Evicted` (peer table full) or `Unreachable` (the relay reported a relayed peer gone).
-- `ZudpConn::recv()` returns `Error::PeerTimeout` once its peer timed out (after any messages that were already received).
+- `ZudpSocket::events()` / `ZudpConn::events()` / `ZudpSender::events()` return a `PeerEvents` subscription yielding `PeerEvent::{Connected, Reset, Migrated, PathChanged, Disconnected}`.  `PathChanged` reports a relayed session moving between its relay and a punched direct path.  `Disconnected` carries a `DisconnectReason`: `TimedOut`, `Removed` (`remove_peer`), `Evicted` (peer table full), `Unreachable` (the relay reported a relayed peer gone) or `Closed(reason)` (the remote ended the session with a `Close` frame).
+- `ZudpConn::recv()` returns `Error::PeerTimeout` once its peer timed out and `Error::PeerClosed` once it closed the session (after any messages that were already received).
+- A secure session ends at once when the remote removes us or drops its socket: it sends `Close` (see *Close*). Without security there is no close; the peer timeout is the only signal.
 - When a remote restarts or re-handshakes, the old per-peer state (sequence counters, send buffers, receive and fragment state, congestion state, keys) is replaced as a whole and `PeerEvent::Reset` is emitted.
 
 ## Path MTU Discovery (PLPMTUD)
