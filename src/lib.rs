@@ -891,7 +891,7 @@ impl Zudp {
     ///
     /// The defaults favour throughput.  A memory-limited process (a mobile VPN extension)
     /// can pass [`RecvBufferSizes::compact`], about 40 KiB instead of about 1.3 MiB, and one
-    /// decrypt thread ([`decrypt_threads`](Self::decrypt_threads)), which starts no
+    /// decrypt thread (`decrypt_threads`), which starts no
     /// threads of its own.
     #[must_use]
     pub fn recv_buffers(mut self, sizes: RecvBufferSizes) -> Self {
@@ -1035,7 +1035,7 @@ impl Zudp {
     }
 
     /// How long [`connect`](Self::connect) (and a re-handshake after the remote lost our
-    /// session) keeps retransmitting before giving up with [`Error::HandshakeTimeout`].
+    /// session) keeps retransmitting before giving up with `Error::HandshakeTimeout`.
     /// Default: 5 s.  Half-open responder states are dropped after the same time.
     #[must_use]
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
@@ -1057,17 +1057,17 @@ impl Zudp {
     /// `recv()` only delivers messages originating from `peer`.
     ///
     /// When the `security` feature is enabled and a keypair was configured via
-    /// [`.security()`](Self::security), the Noise XX handshake completes before this function
+    /// `.security()`, the Noise XX handshake completes before this function
     /// returns, and so does one authenticated round trip: both ends hold the session.
     /// Lost handshake datagrams are retransmitted with back-off.
     ///
     /// # Errors
     /// - [`Error::Io`] if the OS refuses to bind the requested address/port.
-    /// - [`Error::HandshakeTimeout`] if the handshake does not finish within
+    /// - `Error::HandshakeTimeout` if the handshake does not finish within
     ///   [`handshake_timeout`](Self::handshake_timeout).
-    /// - [`Error::KeyMismatch`] if a key was pinned and the remote presented another one.
-    /// - [`Error::KeyRequired`] on an IK-only socket ([`handshake_mode`](Self::handshake_mode)),
-    ///   which needs the peer's key: use [`connect_with_key`](Self::connect_with_key).
+    /// - `Error::KeyMismatch` if a key was pinned and the remote presented another one.
+    /// - `Error::KeyRequired` on an IK-only socket (`handshake_mode`),
+    ///   which needs the peer's key: use `connect_with_key`.
     pub async fn connect<M>(self, peer: SocketAddr) -> Result<ZudpConn<M>, Error> {
         let socket = ZudpSocket::new(self.config).await?;
         let peer = socket.inner.connect(peer).await?;
@@ -2674,7 +2674,7 @@ impl<M> ZudpConn<M> {
     /// - [`Error::PeerClosed`] once the peer closed the session.
     /// - [`Error::PeerRemoved`] once this socket dropped the session (removed, a revoked key,
     ///   evicted).
-    /// - [`Error::Unreachable`] once the relay reports the relayed peer unreachable and no
+    /// - `Error::Unreachable` once the relay reports the relayed peer unreachable and no
     ///   direct path is left.
     /// - [`Error::EngineStopped`] if the engine task has stopped.
     pub async fn recv(&mut self) -> Result<Packet<M>, Error>
