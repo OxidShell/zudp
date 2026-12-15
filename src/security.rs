@@ -398,7 +398,13 @@ impl SecureChannel {
     /// `true` once the key is past its lifetime and must not be used either way.
     #[must_use]
     pub fn expired(&self) -> bool {
-        Instant::now() >= self.expires
+        self.expired_at(Instant::now())
+    }
+
+    /// [`expired`](Self::expired) at `now`, so a batch of frames reads the clock once.
+    #[must_use]
+    pub fn expired_at(&self, now: Instant) -> bool {
+        now >= self.expires
     }
 
     /// We initiated the handshake that made this key.
@@ -423,7 +429,16 @@ impl SecureChannel {
     /// tag; the caller puts both on the wire.  `None` once the key used up every counter or
     /// outlived its lifetime.
     pub fn seal_in_place(&self, plaintext: &mut [u8]) -> Option<(u64, [u8; TAG_LEN])> {
-        if self.expired() {
+        self.seal_in_place_at(Instant::now(), plaintext)
+    }
+
+    /// [`seal_in_place`](Self::seal_in_place) with the key's lifetime checked at `now`.
+    pub(crate) fn seal_in_place_at(
+        &self,
+        now: Instant,
+        plaintext: &mut [u8],
+    ) -> Option<(u64, [u8; TAG_LEN])> {
+        if self.expired_at(now) {
             return None;
         }
         let nonce = self.send_nonce.fetch_add(1, Ordering::Relaxed);
@@ -450,7 +465,17 @@ impl SecureChannel {
     /// when the nonce was already accepted or fell out of the replay window.  Only an
     /// authenticated frame advances the window, so forged frames cannot burn nonces.
     pub fn open_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
-        let len = self.authenticate_in_place(nonce, sealed)?;
+        self.open_in_place_at(Instant::now(), nonce, sealed)
+    }
+
+    /// [`open_in_place`](Self::open_in_place) with the key's lifetime checked at `now`.
+    pub(crate) fn open_in_place_at(
+        &self,
+        now: Instant,
+        nonce: u64,
+        sealed: &mut [u8],
+    ) -> Option<usize> {
+        let len = self.authenticate_in_place(now, nonce, sealed)?;
         self.accept(nonce).then_some(len)
     }
 
@@ -458,8 +483,13 @@ impl SecureChannel {
     /// `sealed` in place without touching the replay window, so frames of one session can
     /// be opened on several threads at once.  The caller must pass each authenticated
     /// nonce to [`accept`](Self::accept) before using the plaintext.
-    pub(crate) fn authenticate_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
-        if self.expired() {
+    pub(crate) fn authenticate_in_place(
+        &self,
+        now: Instant,
+        nonce: u64,
+        sealed: &mut [u8],
+    ) -> Option<usize> {
+        if self.expired_at(now) {
             return None;
         }
         let len = self

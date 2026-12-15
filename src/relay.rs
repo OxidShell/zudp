@@ -244,7 +244,13 @@ async fn open_relayed_secure(
         engine.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let plain = engine::decrypt(&channel, &peer, nonce, ciphertext)?;
+    let plain = engine::decrypt(
+        &channel,
+        &peer,
+        std::time::Instant::now(),
+        nonce,
+        ciphertext,
+    )?;
     engine::on_authenticated(engine, &peer, &channel);
     channel.advance(nonce);
     peer.mark_seen();

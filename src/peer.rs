@@ -343,8 +343,14 @@ impl PeerState {
         }
     }
 
+    #[cfg(feature = "security")]
     pub fn mark_seen(&self) {
         self.last_seen.touch();
+    }
+
+    /// [`mark_seen`](Self::mark_seen) with a clock reading taken once for a batch.
+    pub fn mark_seen_at(&self, now: Instant) {
+        self.last_seen.touch_at(now);
     }
 
     pub fn mark_sent(&self) {
@@ -656,6 +662,12 @@ impl Stamp {
 
     fn touch(&self) {
         self.0.store(Self::micros_now(), Ordering::Relaxed);
+    }
+
+    fn touch_at(&self, now: Instant) {
+        let micros = now.saturating_duration_since(Self::epoch()).as_micros();
+        self.0
+            .store(u64::try_from(micros).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn elapsed(&self) -> Duration {

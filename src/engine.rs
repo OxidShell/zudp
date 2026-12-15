@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
@@ -575,7 +575,7 @@ async fn run(
     let mut datagrams: Vec<(BytesMut, SocketAddr)> = Vec::new();
     let mut batch: Vec<(Received, SocketAddr)> = Vec::new();
     #[cfg(feature = "security")]
-    let opener = crate::opener::BatchOpener::new(inner.config.decrypt_threads);
+    let mut opener = crate::opener::BatchOpener::new(inner.config.decrypt_threads);
     let mut recv_errors: u32 = 0;
 
     // Often enough for keepalives and for rekeying well inside a key's lifetime.
@@ -602,9 +602,11 @@ async fn run(
                 match result {
                     Ok(()) => {
                         recv_errors = 0;
+                        // One clock reading for the batch: key lifetimes and liveness.
+                        let now = Instant::now();
                         batch.extend(datagrams.drain(..).map(|(data, from)| (Received::Raw(data), from)));
                         #[cfg(feature = "security")]
-                        opener.open(&inner, &mut batch);
+                        opener.open(&inner, &mut batch, now);
                         for (received, from) in batch.drain(..) {
                             match received {
                                 Received::Raw(data) => {
@@ -616,7 +618,7 @@ async fn run(
                                         continue;
                                     }
                                     handle_incoming(
-                                        data, from, &inner, &inbound_tx,
+                                        data, from, now, &inner, &inbound_tx,
                                         &mut recv_states,
                                         &mut retransmit_tasks,
                                     ).await;
@@ -624,8 +626,11 @@ async fn run(
                                 // Secure frames are never rate limited.
                                 #[cfg(feature = "security")]
                                 Received::Opened(opened) => {
+                                    let Some(session) = opener.session(opened.slot).cloned() else {
+                                        continue;
+                                    };
                                     handle_opened(
-                                        opened, from, &inner, &inbound_tx,
+                                        opened, session, from, now, &inner, &inbound_tx,
                                         &mut recv_states,
                                         &mut retransmit_tasks,
                                     ).await;
@@ -730,6 +735,7 @@ async fn ping_all_peers(inner: &Arc<EngineInner>, sock: &RawSocket) {
 async fn handle_incoming(
     data: BytesMut,
     from: SocketAddr,
+    now: Instant,
     inner: &Arc<EngineInner>,
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
     recv_states: &mut RecvStates,
@@ -751,7 +757,7 @@ async fn handle_incoming(
     if let Some(peer) = &known_peer
         && !inner.secured()
     {
-        peer.mark_seen();
+        peer.mark_seen_at(now);
     }
 
     #[cfg(feature = "security")]
@@ -788,7 +794,7 @@ async fn handle_incoming(
                 ciphertext,
             } => {
                 let Some((peer, addr, inner_frame)) =
-                    open_secure(inner, from, index, nonce, ciphertext, recv_states).await
+                    open_secure(inner, from, now, index, nonce, ciphertext, recv_states).await
                 else {
                     return;
                 };
@@ -855,16 +861,22 @@ async fn handle_incoming(
 /// Handle a `Secure` frame the [`BatchOpener`](crate::opener::BatchOpener) authenticated,
 /// exactly as [`handle_incoming`] would have handled it at this point of the batch.
 #[cfg(feature = "security")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the receive loop's state, as dispatch_frame takes it"
+)]
 async fn handle_opened(
     opened: crate::opener::Opened,
+    session: Session,
     from: SocketAddr,
+    now: Instant,
     inner: &Arc<EngineInner>,
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
     recv_states: &mut RecvStates,
     retransmit_tasks: &mut JoinSet<()>,
 ) {
     let crate::opener::Opened {
-        session,
+        slot: _,
         index,
         nonce,
         plain,
@@ -893,7 +905,7 @@ async fn handle_opened(
         return;
     }
     let Some((peer, addr, inner_frame)) =
-        authenticated_secure(inner, from, session, nonce, plain, recv_states).await
+        authenticated_secure(inner, from, now, session, nonce, plain, recv_states).await
     else {
         return;
     };
@@ -1375,17 +1387,24 @@ fn seal_with(channel: &crate::security::SecureChannel, mut plain: BytesMut) -> O
 pub(crate) enum Sealer {
     /// No keypair on this socket: frames go out as they are.
     Plain,
-    /// The peer's current key.
+    /// The peer's current key, with the key's lifetime checked against one clock reading
+    /// for the whole batch.
     #[cfg(feature = "security")]
-    Key(Arc<crate::security::SecureChannel>),
+    Key {
+        channel: Arc<crate::security::SecureChannel>,
+        now: Instant,
+    },
 }
 
 impl Sealer {
     /// `None` when nothing may be sent to `peer`: a secured socket without a session.
     pub(crate) fn for_peer(inner: &EngineInner, peer: &PeerState) -> Option<Self> {
         #[cfg(feature = "security")]
-        if let Some(key) = peer.sending_key() {
-            return Some(Self::Key(key));
+        if let Some(channel) = peer.sending_key() {
+            return Some(Self::Key {
+                channel,
+                now: Instant::now(),
+            });
         }
         let _ = peer;
         (!inner.secured()).then_some(Self::Plain)
@@ -1402,11 +1421,11 @@ impl Sealer {
         match self {
             Self::Plain => true,
             #[cfg(feature = "security")]
-            Self::Key(channel) => {
+            Self::Key { channel, now } => {
                 let Some(plain) = buf.get_mut(start..) else {
                     return false;
                 };
-                let Some((nonce, tag)) = channel.seal_in_place(plain) else {
+                let Some((nonce, tag)) = channel.seal_in_place_at(*now, plain) else {
                     tracing::warn!(target: "zudp::engine", "session key used up or expired — frame dropped");
                     return false;
                 };
@@ -1523,7 +1542,10 @@ fn run_background(
     sent_prune_age: Duration,
 ) {
     let peer_timeout = inner.config.effective_peer_timeout();
+    // Taken out of the table first: what follows removes and re-keys entries, which must
+    // not happen under the table's own shard locks.
     let peers: Vec<Arc<PeerState>> = inner.peers.iter().map(|r| r.value().clone()).collect();
+    let mut keepalives: Vec<(Bytes, SocketAddr)> = Vec::new();
 
     for peer in peers {
         if peer.since_seen() >= peer_timeout {
@@ -1548,25 +1570,25 @@ fn run_background(
         }
         // Ping when we have been quiet, and also when they have: a peer that only receives
         // must still hear from us, and we must still hear from it, within the timeout.
-        if peer.since_sent() >= keepalive_interval || peer.since_seen() >= keepalive_interval {
-            // Spawn each keepalive independently so sequential `send_to` calls
-            // don't stall the recv loop when many peers need pinging at once.
-            let sock = inner.get_socket();
-            let addr = peer.addr();
-            let Some((ping, dest)) = ping_for(inner, &peer).and_then(|p| inner.outbound(&peer, p))
-            else {
-                peer.prune_sent(sent_prune_age);
-                continue;
-            };
+        if (peer.since_sent() >= keepalive_interval || peer.since_seen() >= keepalive_interval)
+            && let Some(keepalive) = ping_for(inner, &peer).and_then(|p| inner.outbound(&peer, p))
+        {
             peer.mark_sent();
-            tokio::spawn(async move {
+            keepalives.push(keepalive);
+        }
+        peer.prune_sent(sent_prune_age);
+    }
+    if !keepalives.is_empty() {
+        // One task sends the tick's keepalives in turn, so a socket that is slow to take
+        // them never stalls the receive loop.
+        let sock = inner.get_socket();
+        tokio::spawn(async move {
+            for (ping, dest) in keepalives {
                 if let Err(e) = sock.send_to(&ping, dest).await {
                     tracing::warn!(target: "zudp::engine", "keepalive failed: {e}");
                 }
-                tracing::trace!(target: "zudp::engine", peer = %addr, "sent keepalive ping");
-            });
-        }
-        peer.prune_sent(sent_prune_age);
+            }
+        });
     }
 
     recv_states.retain(|(addr, _), rx| {
@@ -2330,6 +2352,7 @@ fn announce_plain_peer(inner: &EngineInner, from: PeerAddr) {
 async fn open_secure(
     inner: &Arc<EngineInner>,
     from: SocketAddr,
+    now: Instant,
     index: u32,
     nonce: u64,
     ciphertext: BytesMut,
@@ -2345,8 +2368,8 @@ async fn open_secure(
     if !inner.config.punching && session.peer.addr().is_relayed() {
         return None;
     }
-    let plain = decrypt(&session.channel, &session.peer, nonce, ciphertext)?;
-    authenticated_secure(inner, from, session, nonce, plain, recv_states).await
+    let plain = decrypt(&session.channel, &session.peer, now, nonce, ciphertext)?;
+    authenticated_secure(inner, from, now, session, nonce, plain, recv_states).await
 }
 
 /// What a `Secure` frame that authenticated and passed the replay window does to its
@@ -2355,6 +2378,7 @@ async fn open_secure(
 async fn authenticated_secure(
     inner: &Arc<EngineInner>,
     from: SocketAddr,
+    now: Instant,
     Session { peer, channel }: Session,
     nonce: u64,
     plain: BytesMut,
@@ -2370,7 +2394,7 @@ async fn authenticated_secure(
     let addr = peer.addr();
     on_authenticated(inner, &peer, &channel);
     let newest = channel.advance(nonce);
-    peer.mark_seen();
+    peer.mark_seen_at(now);
     peer.mark_confirmed();
     if addr.is_relayed() {
         let (peer, frame) = inner_frame(peer, plain)?;
@@ -2440,10 +2464,11 @@ async fn validate_path(
 pub(crate) fn decrypt(
     channel: &crate::security::SecureChannel,
     peer: &PeerState,
+    now: Instant,
     nonce: u64,
     mut buf: BytesMut,
 ) -> Option<BytesMut> {
-    let Some(len) = channel.open_in_place(nonce, &mut buf) else {
+    let Some(len) = channel.open_in_place_at(now, nonce, &mut buf) else {
         tracing::debug!(target: "zudp::engine", peer = %peer.addr(), "secure frame did not authenticate or was replayed");
         return None;
     };

@@ -1593,6 +1593,8 @@ pub struct ZudpSocket<M> {
     rx: mpsc::Receiver<Inbound>,
     /// Messages taken from `rx` in one batch and not returned yet.
     ready: std::collections::VecDeque<Inbound>,
+    /// Reused for every batch taken from `rx`, so receiving never allocates.
+    batch: Vec<Inbound>,
     _phantom: PhantomData<fn() -> M>,
 }
 
@@ -1609,6 +1611,7 @@ impl<M> ZudpSocket<M> {
             inner,
             rx,
             ready: std::collections::VecDeque::with_capacity(RECV_BATCH),
+            batch: Vec::with_capacity(RECV_BATCH),
             _phantom: PhantomData,
         })
     }
@@ -1618,8 +1621,7 @@ impl<M> ZudpSocket<M> {
         if !self.ready.is_empty() {
             return Ok(());
         }
-        let mut batch = Vec::with_capacity(RECV_BATCH);
-        if self.rx.recv_many(&mut batch, RECV_BATCH).await == 0 {
+        if self.rx.recv_many(&mut self.batch, RECV_BATCH).await == 0 {
             let reason = self
                 .inner
                 .engine
@@ -1629,7 +1631,7 @@ impl<M> ZudpSocket<M> {
                 .unwrap_or_else(|| "channel closed".into());
             return Err(Error::EngineStopped { reason });
         }
-        self.ready.extend(batch);
+        self.ready.extend(self.batch.drain(..));
         Ok(())
     }
 
