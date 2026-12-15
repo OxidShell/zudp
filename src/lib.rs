@@ -1458,14 +1458,16 @@ impl Inner {
         stream_id: u16,
     ) -> Result<(), Error> {
         // The payload is kept as it is; retransmits frame and re-encrypt it with a fresh nonce.
-        let queued = peer
-            .queue(stream_id, 1, self.config.sent_buffer_frames, |seq| {
-                SentFrame {
-                    payload: payload.clone(),
-                    trailer: frame::ReliableTrailer::Stream { seq, stream_id },
-                }
-            })
-            .await?;
+        let build = |seq| SentFrame {
+            payload: payload.clone(),
+            trailer: frame::ReliableTrailer::Stream { seq, stream_id },
+        };
+        let cap = self.config.sent_buffer_frames;
+        // Nearly always there is room: only wait (registering for a wake-up) when there is not.
+        let mut queued = peer.try_queue(stream_id, 1, cap, build);
+        if queued.frames.is_empty() {
+            queued = peer.queue(stream_id, 1, cap, build).await?;
+        }
         if queued.arm_probe {
             engine::arm_retransmit(&self.engine, peer, stream_id);
         }
