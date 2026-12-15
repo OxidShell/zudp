@@ -1,11 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    hash::{Hash, Hasher},
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "security")]
@@ -736,23 +735,15 @@ struct Challenge {
     sent: Instant,
 }
 
-/// A random, non-cryptographic `u64` (session ids and session indices).
+/// A random `u64` from the operating system's cryptographic generator: session ids,
+/// session indexes, path challenge tokens and probe ids must not be predictable.
 ///
-/// `RandomState` is seeded per process from the OS, so values differ across restarts; the
-/// counter keeps them distinct within one.
+/// # Panics
+/// Only when the operating system has no random generator, which no supported platform
+/// lacks.
 #[must_use]
 pub fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, RandomState};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let mut h = RandomState::new().build_hasher();
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .hash(&mut h);
-    SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut h);
-    h.finish()
+    getrandom::u64().expect("invariant: the OS random generator is available")
 }
 
 /// An in-order payload element delivered by [`RecvState::ingest`].

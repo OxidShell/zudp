@@ -41,6 +41,13 @@ impl Keypair {
     }
 }
 
+impl Drop for Keypair {
+    /// The private key does not outlive the keypair in memory.
+    fn drop(&mut self) {
+        self.private.zeroize();
+    }
+}
+
 /// Noise prologue of every handshake: the protocol and its wire version, so peers of two
 /// versions never derive keys from one another's messages, whatever the version byte on
 /// the wire says.

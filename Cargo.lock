@@ -2135,6 +2135,7 @@ dependencies = [
  "bytes",
  "criterion",
  "dashmap",
+ "getrandom 0.4.3",
  "if-addrs",
  "libc",
  "parking_lot",
