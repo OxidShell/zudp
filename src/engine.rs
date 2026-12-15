@@ -66,6 +66,9 @@ const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(20);
 /// 200 ms timeout at most, a few at once.
 pub(crate) const MTU_ACKS_PER_SEC: f64 = 10.0;
 
+/// Peers a full table compares to pick the one to evict.
+const EVICTION_SAMPLE: usize = 64;
+
 /// Smallest per-stream receive window, whatever `sent_buffer_frames` is set to.
 const MIN_RECV_WINDOW: usize = 1_024;
 
@@ -252,17 +255,37 @@ impl EngineInner {
     }
 
     /// Keep the peer table under `max_peers` before `new` is added: evict the least
-    /// recently seen peer when it is full.
+    /// recently seen of a sample of peers when it is full.
+    ///
+    /// Below the cap this costs nothing.  At the cap it looks at [`EVICTION_SAMPLE`]
+    /// peers instead of the whole table (sampled LRU), so a full table of any size costs
+    /// the same per new session.  Only installed sessions are ever in the table: a session
+    /// that has not proven its address cannot push anyone out.
     fn make_room(&self, new: PeerAddr) {
-        if self.evict_lru(new, self.config.max_peers, |_| true) {
-            self.dropped_peer_cap.fetch_add(1, Ordering::Relaxed);
+        if self.peers.len() < self.config.max_peers.max(1) {
+            return;
         }
+        let Some(evict) = self
+            .peers
+            .iter()
+            .filter(|r| *r.key() != new)
+            .take(EVICTION_SAMPLE)
+            .min_by_key(|r| r.value().seen_at())
+            .map(|r| *r.key())
+        else {
+            return;
+        };
+        self.evict(evict, new);
+        self.dropped_peer_cap.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "security")]
     /// When at least `cap` peers match `pred`, evict the least recently seen of them to make
-    /// room for `new`.  Returns `true` when a peer was evicted.
+    /// room for `new`.  Returns `true` when a peer was evicted.  Scans the table only when
+    /// it holds at least `cap` peers at all.
     pub fn evict_lru(&self, new: PeerAddr, cap: usize, pred: impl Fn(&PeerAddr) -> bool) -> bool {
-        if self.peers.iter().filter(|r| pred(r.key())).count() < cap.max(1) {
+        let cap = cap.max(1);
+        if self.peers.len() < cap || self.peers.iter().filter(|r| pred(r.key())).count() < cap {
             return false;
         }
         let Some(evict) = self
@@ -274,6 +297,11 @@ impl EngineInner {
         else {
             return false;
         };
+        self.evict(evict, new);
+        true
+    }
+
+    fn evict(&self, evict: PeerAddr, new: PeerAddr) {
         tracing::warn!(
             target: "zudp::engine",
             "peer cap reached — evicting least-recently-seen peer"
@@ -282,7 +310,6 @@ impl EngineInner {
         if let Some(old) = self.forget_peer(evict) {
             self.disconnected(&old, evict, DisconnectReason::Evicted);
         }
-        true
     }
 
     /// Remove `addr` and every index entry pointing at it.  Returns the removed state.
