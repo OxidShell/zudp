@@ -121,6 +121,29 @@ async fn a_closed_conn_stops_receiving_with_the_reason() {
     ));
 }
 
+/// A conn whose own socket drops the session stops receiving instead of waiting forever.
+#[tokio::test]
+async fn a_conn_whose_peer_was_removed_stops_receiving() {
+    let server = secure().await;
+    let mut conn = lo()
+        .port(0)
+        .security(Keypair::generate())
+        .peer_timeout(PEER_TIMEOUT)
+        .connect::<Vec<u8>>(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let peer = conn.peer();
+
+    assert!(conn.sender().remove_peer(peer));
+    let ended = timeout(PROMPTLY, conn.recv())
+        .await
+        .expect("recv kept waiting");
+    assert!(
+        matches!(ended, Err(Error::PeerRemoved { peer: removed }) if removed == peer),
+        "{ended:?}"
+    );
+}
+
 /// A `Close` in plaintext, or one sealed under a key nobody holds, ends nothing.
 #[tokio::test]
 async fn forged_and_plaintext_closes_are_ignored() {

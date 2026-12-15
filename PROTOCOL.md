@@ -688,7 +688,7 @@ When a Ping arrives from an **unknown source address** `new_addr`:
 
 - A peer that sends nothing for `peer_timeout` (default 3 × `keepalive_interval` = 15 s) is dropped with all its state; with security only authenticated frames count.  Keepalive Pings keep live, idle peers well inside the timeout.
 - `ZudpSocket::events()` / `ZudpConn::events()` / `ZudpSender::events()` return a `PeerEvents` subscription yielding `PeerEvent::{Connected, Reset, Migrated, PathChanged, Disconnected}`.  `PathChanged` reports a relayed session moving between its relay and a punched direct path.  `Disconnected` carries a `DisconnectReason`: `TimedOut`, `Removed` (`remove_peer`), `Evicted` (peer table full), `Unreachable` (the relay reported a relayed peer gone) or `Closed(reason)` (the remote ended the session with a `Close` frame).
-- `ZudpConn::recv()` returns `Error::PeerTimeout` once its peer timed out and `Error::PeerClosed` once it closed the session (after any messages that were already received).
+- `ZudpConn::recv()` returns `Error::PeerTimeout` once its peer timed out, `Error::PeerClosed` once it closed the session, `Error::PeerRemoved` once its own socket dropped the session (removed, a revoked key, evicted) and `Error::Unreachable` once its relayed peer became unreachable with no direct path left (after any messages that were already received).
 - A secure session ends at once when the remote removes us or drops its socket: it sends `Close` (see *Close*). Without security there is no close; the peer timeout is the only signal.
 - When a remote restarts or re-handshakes, the old per-peer state (sequence counters, send buffers, receive and fragment state, congestion state, keys) is replaced as a whole and `PeerEvent::Reset` is emitted.
 

@@ -123,6 +123,12 @@ pub enum Error {
         reason: crate::CloseReason,
     },
 
+    /// This socket dropped its session with `peer`: removed by the application
+    /// (`remove_peer`, a revoked key) or evicted from a full peer table.
+    PeerRemoved {
+        peer: PeerAddr,
+    },
+
     /// Security is configured but there is no established session with `peer` (never
     /// connected, timed out, removed, or being re-established), so nothing was sent.
     NoSession {
@@ -213,6 +219,7 @@ impl fmt::Display for Error {
             }
             Self::NoSession { peer } => write!(f, "no secure session with {peer}"),
             Self::PeerTimeout { peer } => write!(f, "peer {peer} timed out"),
+            Self::PeerRemoved { peer } => write!(f, "session with peer {peer} was removed"),
             Self::PeerClosed { peer, reason } => {
                 write!(f, "peer {peer} closed the session ({reason:?})")
             }

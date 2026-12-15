@@ -2056,9 +2056,17 @@ impl<M> ZudpConn<M> {
         match reason {
             DisconnectReason::TimedOut => Some(Error::PeerTimeout { peer: addr }),
             DisconnectReason::Closed(reason) => Some(Error::PeerClosed { peer: addr, reason }),
-            DisconnectReason::Removed
-            | DisconnectReason::Evicted
-            | DisconnectReason::Unreachable => None,
+            DisconnectReason::Removed | DisconnectReason::Evicted => {
+                Some(Error::PeerRemoved { peer: addr })
+            }
+            // Only relayed peers become unreachable, and only with `security`.
+            #[cfg(feature = "security")]
+            DisconnectReason::Unreachable => Some(match addr {
+                PeerAddr::Relayed { key, .. } => Error::Unreachable { key },
+                PeerAddr::Direct(_) => Error::PeerRemoved { peer: addr },
+            }),
+            #[cfg(not(feature = "security"))]
+            DisconnectReason::Unreachable => Some(Error::PeerRemoved { peer: addr }),
         }
     }
 
@@ -2258,6 +2266,10 @@ impl<M> ZudpConn<M> {
     /// - [`Error::PeerTimeout`] once nothing was heard from the peer for the peer timeout
     ///   (messages that arrived before are still returned first).
     /// - [`Error::PeerClosed`] once the peer closed the session.
+    /// - [`Error::PeerRemoved`] once this socket dropped the session (removed, a revoked key,
+    ///   evicted).
+    /// - [`Error::Unreachable`] once the relay reports the relayed peer unreachable and no
+    ///   direct path is left.
     /// - [`Error::EngineStopped`] if the engine task has stopped.
     pub async fn recv(&mut self) -> Result<Packet<M>, Error>
     where
