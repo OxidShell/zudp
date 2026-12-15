@@ -323,8 +323,13 @@ mod tests {
                 if let Some(out) = fa.insert(msg_id, idx, total, Bytes::from(data), true) {
                     proptest::prop_assert!(out.len() <= usize::from(total) * 8);
                 }
+                // What is charged is exactly what is held.
+                let held: usize = fa.in_flight.values().map(Assembly::cost).sum();
+                proptest::prop_assert_eq!(fa.held(), held);
             }
             proptest::prop_assert!(fa.in_flight.len() <= MAX_CONCURRENT_ASSEMBLIES);
+            fa.prune(std::time::Duration::ZERO);
+            proptest::prop_assert_eq!((fa.held(), fa.open()), (0, 0));
         }
 
         /// Fragments of one message in any order reassemble to the original.

@@ -988,6 +988,209 @@ mod tests {
     }
     use super::*;
 
+    mod fuzz {
+        use super::*;
+        use proptest::{collection::vec, num, prelude::*, strategy::Union};
+
+        fn bytes(max: usize) -> impl Strategy<Value = Bytes> {
+            vec(num::u8::ANY, 0..max).prop_map(Bytes::from)
+        }
+
+        /// Every frame a sender can encode, with arbitrary field values.
+        fn any_frame() -> impl Strategy<Value = Frame> {
+            #[cfg_attr(
+                not(feature = "security"),
+                expect(unused_mut, reason = "the secured frames are added with security")
+            )]
+            let mut kinds: Vec<BoxedStrategy<Frame>> = vec![
+                bytes(64).prop_map(Frame::Datagram).boxed(),
+                (num::u64::ANY, num::u16::ANY, bytes(64))
+                    .prop_map(|(seq, stream_id, payload)| Frame::Stream {
+                        seq,
+                        stream_id,
+                        payload,
+                    })
+                    .boxed(),
+                (num::u16::ANY, vec(num::u64::ANY, 0..=MAX_NACK_SEQS))
+                    .prop_map(|(stream_id, seqs)| Frame::Nack { stream_id, seqs })
+                    .boxed(),
+                (num::u16::ANY, num::u64::ANY, num::u32::ANY)
+                    .prop_map(|(stream_id, next, window)| Frame::Ack {
+                        stream_id,
+                        next,
+                        window,
+                    })
+                    .boxed(),
+                (num::u64::ANY, num::u64::ANY)
+                    .prop_map(|(echo, session_id)| Frame::Ping { echo, session_id })
+                    .boxed(),
+                (num::u64::ANY, num::u64::ANY)
+                    .prop_map(|(echo, session_id)| Frame::Pong { echo, session_id })
+                    .boxed(),
+                (
+                    num::u32::ANY,
+                    num::u16::ANY,
+                    num::u16::ANY,
+                    num::u64::ANY,
+                    num::u16::ANY,
+                    bytes(64),
+                )
+                    .prop_map(|(msg_id, frag_idx, frag_total, seq, stream_id, payload)| {
+                        Frame::Fragment {
+                            msg_id,
+                            frag_idx,
+                            frag_total,
+                            seq,
+                            stream_id,
+                            payload,
+                        }
+                    })
+                    .boxed(),
+                (num::u64::ANY, num::u16::ANY)
+                    .prop_map(|(app_id, proto_ver)| Frame::Probe { app_id, proto_ver })
+                    .boxed(),
+                (
+                    num::u64::ANY,
+                    num::u16::ANY,
+                    num::u16::ANY,
+                    num::u64::ANY,
+                    bytes(64),
+                )
+                    .prop_map(
+                        |(app_id, proto_ver, data_port, instance, meta)| Frame::Beacon {
+                            app_id,
+                            proto_ver,
+                            data_port,
+                            instance,
+                            meta,
+                        },
+                    )
+                    .boxed(),
+                (num::u16::ANY, 0usize..2_048)
+                    .prop_map(|(probe_id, padding)| Frame::MtuProbe { probe_id, padding })
+                    .boxed(),
+                num::u16::ANY
+                    .prop_map(|probe_id| Frame::MtuAck { probe_id })
+                    .boxed(),
+            ];
+            #[cfg(feature = "security")]
+            {
+                let key = || proptest::array::uniform32(num::u8::ANY);
+                kinds.extend([
+                    (
+                        0..STEP_HAS_MAC,
+                        num::u8::ANY,
+                        bytes(160),
+                        proptest::option::of(proptest::array::uniform16(num::u8::ANY)),
+                    )
+                        .prop_map(|(step, version, payload, cookie_mac)| Frame::Handshake {
+                            step,
+                            version,
+                            payload,
+                            cookie_mac,
+                        })
+                        .boxed(),
+                    (
+                        proptest::array::uniform16(num::u8::ANY),
+                        proptest::array::uniform16(num::u8::ANY),
+                    )
+                        .prop_map(|(echo, cookie)| Frame::CookieReply { echo, cookie })
+                        .boxed(),
+                    (num::u32::ANY, num::u64::ANY, bytes(64))
+                        .prop_map(|(index, nonce, ciphertext)| Frame::Secure {
+                            index,
+                            nonce,
+                            ciphertext: BytesMut::from(&ciphertext[..]),
+                        })
+                        .boxed(),
+                    num::u32::ANY
+                        .prop_map(|index| Frame::SessionUnknown { index })
+                        .boxed(),
+                    (key(), bytes(64))
+                        .prop_map(|(to, inner)| Frame::Via { to, inner })
+                        .boxed(),
+                    (key(), bytes(64))
+                        .prop_map(|(from, inner)| Frame::ViaFrom { from, inner })
+                        .boxed(),
+                    key().prop_map(|to| Frame::Unreachable { to }).boxed(),
+                    key().prop_map(|peer| Frame::IntroRequest { peer }).boxed(),
+                    (key(), proptest::arbitrary::any::<SocketAddr>())
+                        .prop_map(|(peer, addr)| Frame::Intro { peer, addr })
+                        .boxed(),
+                    num::u64::ANY
+                        .prop_map(|token| Frame::PathChallenge { token })
+                        .boxed(),
+                    num::u64::ANY
+                        .prop_map(|token| Frame::PathResponse { token })
+                        .boxed(),
+                    num::u8::ANY
+                        .prop_map(|reason| Frame::Close { reason })
+                        .boxed(),
+                ]);
+            }
+            Union::new(kinds)
+        }
+
+        /// An `Intro` carries a plain IP and port: flow info and scope ids do not travel.
+        fn wire_addr(frame: Frame) -> Frame {
+            #[cfg(feature = "security")]
+            if let Frame::Intro { peer, addr } = frame {
+                return Frame::Intro {
+                    peer,
+                    addr: SocketAddr::new(addr.ip(), addr.port()),
+                };
+            }
+            frame
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2_048))]
+
+            /// Whatever a sender encodes decodes to the same frame.
+            #[test]
+            fn every_frame_round_trips(frame in any_frame()) {
+                let wire = wire_addr(frame).encode();
+                let decoded = Frame::decode(BytesMut::from(&wire[..]));
+                prop_assert!(decoded.is_ok(), "{decoded:?}");
+                let again = decoded.map(Frame::encode).unwrap_or_default();
+                prop_assert_eq!(again, wire);
+            }
+
+            /// No body behind any type byte panics the decoder, whatever its length.
+            #[test]
+            fn any_body_behind_any_type_never_panics(
+                body in vec(num::u8::ANY, 0..96),
+                tag in num::u8::ANY,
+            ) {
+                let mut wire = BytesMut::from(&body[..]);
+                wire.put_u8(tag);
+                let _ = Frame::decode(wire);
+            }
+
+            /// A truncated frame is an error or a shorter frame, never a panic.
+            #[test]
+            fn truncated_frames_never_panic(frame in any_frame(), cut in num::usize::ANY) {
+                let wire = wire_addr(frame).encode();
+                let keep = cut % (wire.len() + 1);
+                let _ = Frame::decode(BytesMut::from(&wire[wire.len() - keep..]));
+                if let Some(tag) = wire.last() {
+                    let mut short = BytesMut::from(&wire[wire.len() - keep..]);
+                    short.put_u8(*tag);
+                    let _ = Frame::decode(short);
+                }
+            }
+
+            /// The Secure trailer parser takes any bytes.
+            #[test]
+            fn secure_trailers_never_panic(data in vec(num::u8::ANY, 0..64)) {
+                #[cfg(feature = "security")]
+                let _ = secure_trailer(&data);
+                #[cfg(not(feature = "security"))]
+                let _ = data;
+            }
+        }
+    }
+
     fn roundtrip(frame: Frame) -> Frame {
         let encoded = frame.encode();
         Frame::decode(BytesMut::from(encoded.as_ref())).expect("decode failed")

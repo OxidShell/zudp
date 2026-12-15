@@ -1400,6 +1400,23 @@ fn stopped() -> Error {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        /// Handshake payloads and initiation MACs come from anyone: no bytes panic them.
+        #[test]
+        fn handshake_payload_parsers_take_any_bytes(
+            data in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+        ) {
+            let _ = Hello::parse(&data);
+            if let Some(initiation) = Initiation::parse(&data) {
+                proptest::prop_assert_eq!(
+                    &initiation.to_bytes()[..],
+                    data.get(..Initiation::LEN).unwrap_or_default()
+                );
+            }
+            proptest::prop_assert!(Mac1Key::new(&[7; 32]).open(&data).is_none());
+        }
+    }
+
     #[test]
     fn hello_payload_roundtrip() {
         let hello = Hello {
