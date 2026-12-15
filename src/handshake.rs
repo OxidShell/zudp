@@ -226,10 +226,65 @@ pub(crate) struct Pending {
     /// Our first message's ephemeral key, used to break the tie when both sides initiate
     /// at once.
     our_ephemeral: Option<[u8; 32]>,
+    /// IK initiator: the static key we asked for; only a session with it satisfies us.
+    target: Option<[u8; 32]>,
     waiter: Option<oneshot::Sender<Outcome>>,
 }
 
-pub(crate) type PendingMap = HashMap<PeerAddr, Pending>;
+impl Pending {
+    /// May a session authenticated with `key` settle what our initiator waits for?  An IK
+    /// initiator wants exactly the key it dialed; an XX initiator takes any key the socket
+    /// admits (the caller checked that already).
+    fn settled_by(&self, key: Option<[u8; 32]>) -> bool {
+        match self.target {
+            Some(target) => key.is_some_and(|k| keys_equal(&k, &target)),
+            None => true,
+        }
+    }
+
+    /// `true` when our first message's ephemeral key beats the one `payload` starts with:
+    /// both sides initiated at once and ours is the handshake that goes on.
+    fn wins_tie(&self, payload: &[u8]) -> bool {
+        let theirs: Option<[u8; 32]> = payload.get(..32).and_then(|e| e.try_into().ok());
+        self.our_ephemeral > theirs
+    }
+}
+
+/// Half-open XX responder states kept per remote address.  A first message we cannot
+/// authenticate never displaces another: a forged one only takes a slot of its own.
+const RESPONDERS_PER_ADDR: usize = 4;
+
+/// The handshakes in progress with one remote address: ours, if we are dialing it, and the
+/// XX first messages from it we answered.  The two never replace each other, so nothing
+/// that arrives unauthenticated can end a handshake.
+#[derive(Default)]
+pub(crate) struct Slot {
+    initiator: Option<Pending>,
+    responders: Vec<Pending>,
+}
+
+impl Slot {
+    fn states(&self) -> impl Iterator<Item = &Pending> {
+        self.initiator.iter().chain(&self.responders)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.initiator.is_none() && self.responders.is_empty()
+    }
+
+    /// `true` while we are dialing this address.
+    pub(crate) fn dialing(&self) -> bool {
+        self.initiator.is_some()
+    }
+
+    fn fail(&mut self, outcome: impl Fn() -> Outcome) {
+        if let Some(waiter) = self.initiator.as_mut().and_then(|p| p.waiter.take()) {
+            let _ = waiter.send(outcome());
+        }
+    }
+}
+
+pub(crate) type PendingMap = HashMap<PeerAddr, Slot>;
 
 /// The latest IK initiation seen from one initiator key, and our answer to it.
 pub(crate) struct SeenInitiation {
@@ -292,7 +347,10 @@ fn fresh_index(inner: &EngineInner, pending: &PendingMap) -> u32 {
         let index = random_u64() as u32;
         if index != 0
             && !inner.by_index.contains_key(&index)
-            && !pending.values().any(|p| p.local_index == index)
+            && !pending
+                .values()
+                .flat_map(Slot::states)
+                .any(|p| p.local_index == index)
         {
             return index;
         }
@@ -400,22 +458,23 @@ impl AllowedKeys {
 
 /// End every handshake in progress with `key`, failing whoever waits for it.
 pub(crate) fn cancel_for_key(inner: &EngineInner, key: &[u8; 32]) {
+    let with_key = |p: &Pending| {
+        remote_static(&p.hs).is_some_and(|k| keys_equal(&k, key))
+            || p.target.is_some_and(|k| keys_equal(&k, key))
+    };
     let mut pending = inner.pending.lock();
-    let doomed: Vec<PeerAddr> = pending
-        .iter()
-        .filter(|(addr, p)| {
-            addr.key().is_some_and(|k| keys_equal(&k, key))
-                || remote_static(&p.hs).is_some_and(|k| keys_equal(&k, key))
-        })
-        .map(|(addr, _)| *addr)
-        .collect();
-    for addr in doomed {
-        if let Some(mut gone) = pending.remove(&addr)
-            && let Some(waiter) = gone.waiter.take()
-        {
-            let _ = waiter.send(Outcome::KeyMismatch);
+    pending.retain(|addr, slot| {
+        if addr.key().is_some_and(|k| keys_equal(&k, key)) {
+            slot.fail(|| Outcome::KeyMismatch);
+            return false;
         }
-    }
+        if slot.initiator.as_ref().is_some_and(with_key) {
+            slot.fail(|| Outcome::KeyMismatch);
+            slot.initiator = None;
+        }
+        slot.responders.retain(|p| !with_key(p));
+        !slot.is_empty()
+    });
 }
 
 /// Compare two static keys in constant time.
@@ -492,24 +551,35 @@ pub(crate) fn on_message(
     }
 }
 
-/// When both sides initiated at once, the larger first-message ephemeral key stays the
-/// initiator.  Returns `None` when our initiation wins (their message is ignored);
-/// otherwise our initiator state is dropped and its waiter handed over.
-fn resolve_tie(
+/// Our initiator at `from`, if it loses the simultaneous-open tie against `payload`.
+/// `None` when our initiation wins: their first message is ignored, and if they are a
+/// real peer they answer ours.  Otherwise our initiator stays in place either way: their
+/// message is unauthenticated (XX) or names some key, and only a finished session with
+/// the key we asked for settles our dial (see [`Pending::settled_by`]).
+fn loses_tie(pending: &PendingMap, from: PeerAddr, payload: &[u8]) -> bool {
+    pending
+        .get(&from)
+        .and_then(|slot| slot.initiator.as_ref())
+        .is_none_or(|ours| !ours.wins_tie(payload))
+}
+
+/// A session with `key` was just established at `from` by a handshake the remote
+/// started: if it settles our own dial of `from`, that dial is over and its waiter is
+/// handed over.
+fn settle_dial(
     pending: &mut PendingMap,
     from: PeerAddr,
-    payload: &[u8],
-) -> Option<Option<oneshot::Sender<Outcome>>> {
-    let Some(existing) = pending.get_mut(&from).filter(|p| p.role == Role::Initiator) else {
-        return Some(None);
-    };
-    let theirs: Option<[u8; 32]> = payload.get(..32).and_then(|e| e.try_into().ok());
-    if existing.our_ephemeral > theirs {
+    key: Option<[u8; 32]>,
+) -> Option<oneshot::Sender<Outcome>> {
+    let slot = pending.get_mut(&from)?;
+    if !slot.initiator.as_ref().is_some_and(|p| p.settled_by(key)) {
         return None;
     }
-    let waiter = existing.waiter.take();
-    pending.remove(&from);
-    Some(waiter)
+    let waiter = slot.initiator.take().and_then(|mut p| p.waiter.take());
+    if slot.is_empty() {
+        pending.remove(&from);
+    }
+    waiter
 }
 
 fn respond(
@@ -519,16 +589,17 @@ fn respond(
     from: PeerAddr,
     payload: &Bytes,
 ) -> StepResult {
-    if let Some(existing) = pending.get(&from)
-        && existing.role == Role::Responder
-        && existing.last_received.as_ref() == Some(payload)
-    {
-        return (Some(existing.last_sent.clone()), None);
+    if let Some(answered) = pending.get(&from).and_then(|slot| {
+        slot.responders
+            .iter()
+            .find(|p| p.last_received.as_ref() == Some(payload))
+    }) {
+        return (Some(answered.last_sent.clone()), None);
     }
-    let Some(waiter) = resolve_tie(pending, from, payload) else {
+    if !loses_tie(pending, from, payload) {
         return (None, None);
-    };
-    if !pending.contains_key(&from) && !pending_budget(inner, pending, from) {
+    }
+    if !pending_budget(inner, pending, from) {
         tracing::warn!(target: "zudp::handshake", peer = %from, "too many handshakes in progress — dropping msg1");
         return (None, None);
     }
@@ -563,24 +634,27 @@ fn respond(
     };
     out.truncate(n);
     let reply = wire(STEP_RESPONSE, out);
-    pending.insert(
-        from,
-        Pending {
-            hs,
-            role: Role::Responder,
-            pattern: Pattern::Xx,
-            local_index: ours.index,
-            remote_index: theirs.index,
-            remote_caps: theirs.caps,
-            rekeys: 0,
-            started: Instant::now(),
-            last_sent: reply.clone(),
-            first: None,
-            last_received: Some(payload.clone()),
-            our_ephemeral: None,
-            waiter,
-        },
-    );
+    let slot = pending.entry(from).or_default();
+    if slot.responders.len() >= RESPONDERS_PER_ADDR {
+        // The oldest answer of this address makes room; no other address is touched.
+        slot.responders.remove(0);
+    }
+    slot.responders.push(Pending {
+        hs,
+        role: Role::Responder,
+        pattern: Pattern::Xx,
+        local_index: ours.index,
+        remote_index: theirs.index,
+        remote_caps: theirs.caps,
+        rekeys: 0,
+        started: Instant::now(),
+        last_sent: reply.clone(),
+        first: None,
+        last_received: Some(payload.clone()),
+        our_ephemeral: None,
+        target: None,
+        waiter: None,
+    });
     (Some(reply), None)
 }
 
@@ -631,9 +705,10 @@ fn respond_ik(
         tracing::debug!(target: "zudp::handshake", peer = %from, "stale IK initiation ignored");
         return (None, None);
     }
-    let Some(waiter) = resolve_tie(pending, from, payload) else {
+    if !loses_tie(pending, from, payload) {
         return (None, None);
-    };
+    }
+    let waiter = settle_dial(pending, from, Some(key));
     let ours = Hello {
         index: fresh_index(inner, pending),
         caps: local_caps(inner),
@@ -667,6 +742,7 @@ fn respond_ik(
         first: None,
         last_received: Some(payload.clone()),
         our_ephemeral: None,
+        target: None,
         waiter,
     };
     match into_established(inner, state, install, None) {
@@ -712,12 +788,18 @@ fn remember_initiation(
 /// or another relay's; direct handshakes share the full `max_peers`.
 fn pending_budget(inner: &EngineInner, pending: &PendingMap, from: PeerAddr) -> bool {
     let max = inner.config.max_peers;
+    let count = |pred: &dyn Fn(&PeerAddr) -> bool| {
+        pending
+            .iter()
+            .filter(|(addr, _)| pred(addr))
+            .map(|(_, slot)| slot.states().count())
+            .sum::<usize>()
+    };
     match from {
-        PeerAddr::Direct(_) => pending.keys().filter(|k| !k.is_relayed()).count() < max,
+        PeerAddr::Direct(_) => count(&|k| !k.is_relayed()) < max,
         PeerAddr::Relayed { relay, .. } => {
-            let same_relay =
-                |k: &&PeerAddr| matches!(k, PeerAddr::Relayed { relay: r, .. } if *r == relay);
-            pending.keys().filter(same_relay).count() < (max / 4).max(8)
+            count(&|k| matches!(k, PeerAddr::Relayed { relay: r, .. } if *r == relay))
+                < (max / 4).max(8)
         }
     }
 }
@@ -737,31 +819,32 @@ fn finish_as_initiator(
     };
     let Some(state) = pending
         .get_mut(&from)
-        .filter(|p| p.role == Role::Initiator && p.pattern == expected)
+        .and_then(|slot| slot.initiator.as_mut())
+        .filter(|p| p.pattern == expected)
     else {
         return (None, None);
     };
     let mut buf = [0u8; MSG_BUF];
+    // A reply that does not decrypt leaves the handshake as it was (Noise restores its
+    // state), so a forged one costs nothing and the genuine reply still completes it.
     let Some(theirs) = state
         .hs
         .read_message(payload, &mut buf)
         .ok()
         .and_then(|n| Hello::parse(&buf[..n]))
     else {
-        // A forged or corrupted reply leaves our state unusable; start over on retransmit.
-        tracing::debug!(target: "zudp::handshake", peer = %from, step, "invalid handshake reply");
-        if let Some(stale) = pending.remove(&from) {
-            restart_initiator(inner, pending, from, stale);
-        }
+        tracing::debug!(target: "zudp::handshake", peer = %from, step, "invalid handshake reply ignored");
         return (None, None);
     };
     let key = remote_static(&state.hs);
-    if !key_allowed(inner, key) || !claimed_key_ok(from, key) {
-        tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
-        if let Some(mut aborted) = pending.remove(&from)
-            && let Some(waiter) = aborted.waiter.take()
-        {
-            let _ = waiter.send(Outcome::KeyMismatch);
+    if !key_allowed(inner, key) || !claimed_key_ok(from, key) || !state.settled_by(key) {
+        tracing::warn!(target: "zudp::security", "handshake aborted — remote key not accepted");
+        if let Some(slot) = pending.get_mut(&from) {
+            slot.fail(|| Outcome::KeyMismatch);
+            slot.initiator = None;
+            if slot.is_empty() {
+                pending.remove(&from);
+            }
         }
         return (None, None);
     }
@@ -787,7 +870,9 @@ fn finish_as_initiator(
             Some(wire(STEP_FINISH, out))
         }
     };
-    let Some(state) = pending.remove(&from) else {
+    // Our dial is done; the first messages from this address we answered belong to a
+    // handshake the remote has given up on.
+    let Some(state) = pending.remove(&from).and_then(|slot| slot.initiator) else {
         return (None, None);
     };
     match into_established(inner, state, install, finish.clone()) {
@@ -799,64 +884,43 @@ fn finish_as_initiator(
     }
 }
 
-/// Replace a broken initiator state with a fresh one that keeps the same waiter.
-fn restart_initiator(
-    inner: &EngineInner,
-    pending: &mut PendingMap,
-    from: PeerAddr,
-    stale: Pending,
-) {
-    let Some(kp) = inner.keypair.as_ref() else {
-        return;
-    };
-    let fresh = match stale.pattern {
-        Pattern::Xx => new_initiator(inner, kp, pending),
-        Pattern::Ik => {
-            let Some(key) = remote_static(&stale.hs) else {
-                return;
-            };
-            new_ik_initiator(inner, kp, pending, &key, stale.rekeys)
-        }
-    };
-    if let Ok(mut fresh) = fresh {
-        fresh.waiter = stale.waiter;
-        fresh.started = stale.started;
-        pending.insert(from, fresh);
-    }
-}
-
 fn finish_as_responder(
     inner: &EngineInner,
     pending: &mut PendingMap,
     from: PeerAddr,
     payload: &Bytes,
 ) -> StepResult {
-    let Some(state) = pending
-        .get_mut(&from)
-        .filter(|p| p.role == Role::Responder && p.pattern == Pattern::Xx)
-    else {
+    let Some(slot) = pending.get_mut(&from) else {
         return (None, None);
     };
     let mut buf = [0u8; MSG_BUF];
-    if let Err(e) = state.hs.read_message(payload, &mut buf) {
-        tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg3: {e}");
+    // msg3 only decrypts in the state that answered its msg1; a failed attempt leaves a
+    // state untouched.
+    let Some(at) = slot
+        .responders
+        .iter_mut()
+        .position(|state| state.hs.read_message(payload, &mut buf).is_ok())
+    else {
+        tracing::debug!(target: "zudp::handshake", peer = %from, "invalid msg3");
         return (None, None);
+    };
+    let state = slot.responders.remove(at);
+    if slot.is_empty() {
+        pending.remove(&from);
     }
     let key = remote_static(&state.hs);
     if !claimed_key_ok(from, key) {
-        tracing::warn!(target: "zudp::security", peer = %from, "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
+        tracing::warn!(target: "zudp::security", "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
         inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
-        pending.remove(&from);
         return (None, None);
     }
     if !key_allowed(inner, key) {
-        tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
-        pending.remove(&from);
+        tracing::warn!(target: "zudp::security", "handshake aborted — remote key not accepted");
         return (None, None);
     }
-    let Some(state) = pending.remove(&from) else {
-        return (None, None);
-    };
+    let waiter = settle_dial(pending, from, key);
+    let mut state = state;
+    state.waiter = waiter;
     match into_established(inner, state, Install::Fresh, None) {
         Ok(done) => (None, Some(done)),
         Err(e) => {
@@ -908,14 +972,9 @@ fn new_ik_initiator(
     let mut out = vec![0u8; MSG_BUF];
     let n = hs.write_message(&ours.to_bytes(), &mut out)?;
     out.truncate(n);
-    Ok(initiator_state(
-        hs,
-        Pattern::Ik,
-        ours.hello.index,
-        rekeys,
-        STEP_IK_INIT,
-        out,
-    ))
+    let mut state = initiator_state(hs, Pattern::Ik, ours.hello.index, rekeys, STEP_IK_INIT, out);
+    state.target = Some(*remote);
+    Ok(state)
 }
 
 fn initiator_state(
@@ -942,6 +1001,7 @@ fn initiator_state(
         first: Some((step, noise)),
         last_received: None,
         our_ephemeral,
+        target: None,
         waiter: None,
     }
 }
@@ -958,7 +1018,7 @@ pub(crate) fn on_cookie_reply(
     let mut pending = inner.pending.lock();
     let state = pending
         .get_mut(&PeerAddr::Direct(from))
-        .filter(|p| p.role == Role::Initiator)?;
+        .and_then(|slot| slot.initiator.as_mut())?;
     if state.our_ephemeral?.get(..COOKIE_LEN)? != echo.as_slice() {
         return None;
     }
@@ -970,25 +1030,25 @@ pub(crate) fn on_cookie_reply(
 /// Drop half-open handshakes older than the handshake timeout.
 pub(crate) fn expire(inner: &EngineInner) {
     let timeout = inner.config.handshake_timeout;
-    inner.pending.lock().retain(|addr, p| {
-        let keep = p.started.elapsed() < timeout;
-        if !keep {
-            tracing::debug!(target: "zudp::handshake", peer = %addr, role = ?p.role, "half-open handshake expired");
+    let live = |p: &Pending| p.started.elapsed() < timeout;
+    inner.pending.lock().retain(|addr, slot| {
+        if slot.initiator.as_ref().is_some_and(|p| !live(p)) {
+            tracing::debug!(target: "zudp::handshake", peer = %addr, "dial expired");
+            slot.initiator = None;
         }
-        keep
+        slot.responders.retain(live);
+        !slot.is_empty()
     });
 }
 
-/// The relay says `peer` is unreachable: end the handshake with it, failing whoever waits.
+/// The relay says `peer` is unreachable: end the handshakes with it, failing whoever waits.
 /// Returns `false` when no handshake with `peer` was in progress.
 pub(crate) fn fail_unreachable(inner: &EngineInner, peer: PeerAddr) -> bool {
-    let Some(mut pending) = inner.pending.lock().remove(&peer) else {
+    let Some(mut slot) = inner.pending.lock().remove(&peer) else {
         return false;
     };
     tracing::debug!(target: "zudp::handshake", %peer, "relay reports the target unreachable");
-    if let Some(waiter) = pending.waiter.take() {
-        let _ = waiter.send(Outcome::Unreachable);
-    }
+    slot.fail(|| Outcome::Unreachable);
     true
 }
 
@@ -998,6 +1058,7 @@ pub(crate) fn is_pending_index(inner: &EngineInner, index: u32) -> bool {
         .pending
         .lock()
         .values()
+        .flat_map(Slot::states)
         .any(|p| p.local_index == index)
 }
 
@@ -1046,7 +1107,8 @@ pub(crate) async fn initiate(
         let (tx, rx) = oneshot::channel();
         state.waiter = Some(tx);
         // Registered before the first send so a fast reply always finds the initiator state.
-        pending.insert(peer, state);
+        // A dial already in progress is replaced; its waiter sees the channel close.
+        pending.entry(peer).or_default().initiator = Some(state);
         drop(pending);
         (Instant::now() + inner.config.handshake_timeout, rx)
     };
@@ -1056,15 +1118,29 @@ pub(crate) async fn initiate(
             .pending
             .lock()
             .get(&peer)
-            .filter(|p| p.role == Role::Initiator)
+            .and_then(|slot| slot.initiator.as_ref())
             .map(|p| p.last_sent.clone())
     })
     .await;
     match outcome {
         Some(Outcome::Ready { generation }) => match how {
             Initiate::Xx => confirm(engine, peer, deadline, generation).await,
-            // The reply was sealed by the responder's half of the session: it is up.
-            Initiate::Ik(_) | Initiate::Rekey { .. } => Ok(()),
+            // The reply was sealed by the responder's half of the session: it is up, with
+            // the key we dialed or not at all.
+            Initiate::Ik(key) | Initiate::Rekey { key, .. } => {
+                let inner = engine.upgrade().ok_or_else(stopped)?;
+                let holds_key = inner
+                    .peers
+                    .get(&peer)
+                    .filter(|p| p.generation == generation)
+                    .and_then(|p| p.remote_static_key())
+                    .is_some_and(|k| keys_equal(&k, &key));
+                if holds_key {
+                    Ok(())
+                } else {
+                    Err(Error::KeyMismatch)
+                }
+            }
         },
         Some(Outcome::KeyMismatch) => Err(Error::KeyMismatch),
         Some(Outcome::Unreachable) => Err(Error::Unreachable {
@@ -1072,7 +1148,13 @@ pub(crate) async fn initiate(
         }),
         None => {
             if let Some(inner) = engine.upgrade() {
-                inner.pending.lock().remove(&peer);
+                let mut pending = inner.pending.lock();
+                if let Some(slot) = pending.get_mut(&peer) {
+                    slot.initiator = None;
+                    if slot.is_empty() {
+                        pending.remove(&peer);
+                    }
+                }
             }
             Err(Error::HandshakeTimeout { peer })
         }
@@ -1178,7 +1260,7 @@ pub(crate) fn rekey_if_due(inner: &Arc<EngineInner>, peer: &PeerState) {
     };
     let addr = peer.addr();
     if !due
-        || inner.pending.lock().contains_key(&addr)
+        || inner.pending.lock().get(&addr).is_some_and(Slot::dialing)
         // A failed attempt is retried after a while, well before the key runs out.
         || !peer.begin_rehandshake(inner.config.handshake_timeout.min(grace))
     {

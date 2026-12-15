@@ -194,3 +194,234 @@ mod secure {
         .await;
     }
 }
+
+/// A UDP middlebox between one client and one server that rewrites each datagram into
+/// whatever its hooks return (in order), standing for an attacker who can send from either
+/// side's address.
+struct Middlebox {
+    addr: SocketAddr,
+}
+
+type Hook = std::sync::Arc<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+
+impl Middlebox {
+    async fn new(
+        server: SocketAddr,
+        to_server: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync + 'static,
+        to_client: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        let (to_server, to_client): (Hook, Hook) = (
+            std::sync::Arc::new(to_server),
+            std::sync::Arc::new(to_client),
+        );
+        let front = std::sync::Arc::new(UdpSocket::bind((LO, 0)).await.unwrap());
+        let back = std::sync::Arc::new(UdpSocket::bind((LO, 0)).await.unwrap());
+        let client = std::sync::Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
+        {
+            let (front, back, client) = (front.clone(), back.clone(), client.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, from)) = front.recv_from(&mut buf).await {
+                    *client.lock().await = Some(from);
+                    for d in to_server(&buf[..n]) {
+                        let _ = back.send_to(&d, server).await;
+                    }
+                }
+            });
+        }
+        {
+            let (front, back, client) = (front.clone(), back.clone(), client.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, _)) = back.recv_from(&mut buf).await {
+                    let Some(c) = *client.lock().await else {
+                        continue;
+                    };
+                    for d in to_client(&buf[..n]) {
+                        let _ = front.send_to(&d, c).await;
+                    }
+                }
+            });
+        }
+        Self {
+            addr: front.local_addr().unwrap(),
+        }
+    }
+}
+
+fn is_handshake_step(d: &[u8], step: u8) -> bool {
+    d.len() > 3 && d[d.len() - 1] == 0x09 && d[d.len() - 3] & 0x7f == step
+}
+
+#[cfg(feature = "security")]
+mod handshakes {
+    use std::sync::Arc;
+
+    use super::{secure::*, *};
+    use zudp::{Keypair, PeerAddr, WIRE_VERSION};
+
+    const XX: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+
+    /// Garbage shaped like a handshake reply of `step`.
+    fn forged_reply(step: u8) -> Vec<u8> {
+        let mut w = vec![0x5a; 96];
+        w.extend_from_slice(&[step, WIRE_VERSION, 0x09]);
+        w
+    }
+
+    /// A well-formed XX first message from a fresh key.
+    fn xx_msg1() -> Vec<u8> {
+        let mut hs = snow::Builder::new(XX.parse().unwrap())
+            .local_private_key(&Keypair::generate().private)
+            .build_initiator()
+            .unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = hs.write_message(&[0, 0, 0, 9, 0], &mut buf).unwrap();
+        let mut w = buf[..n].to_vec();
+        w.extend_from_slice(&[1, WIRE_VERSION, 0x09]);
+        w
+    }
+
+    #[tokio::test]
+    async fn forged_replies_do_not_derail_a_handshake() {
+        for ik in [false, true] {
+            let keys = Keypair::generate();
+            let server: Socket = lo().port(0).security(keys.clone()).listen().await.unwrap();
+            // Every genuine reply is preceded by a forged one "from the server".
+            let mb = Middlebox::new(
+                server.local_addr().unwrap(),
+                |d| vec![d.to_vec()],
+                |d| {
+                    if is_handshake_step(d, 2) || is_handshake_step(d, 5) {
+                        vec![forged_reply(d[d.len() - 3] & 0x7f), d.to_vec()]
+                    } else {
+                        vec![d.to_vec()]
+                    }
+                },
+            )
+            .await;
+            let client = lo()
+                .port(0)
+                .security(Keypair::generate())
+                .handshake_timeout(Duration::from_secs(2));
+            let conn = if ik {
+                client
+                    .connect_with_key::<Vec<u8>>(mb.addr, keys.public)
+                    .await
+            } else {
+                client.connect::<Vec<u8>>(mb.addr).await
+            };
+            assert!(conn.is_ok(), "ik={ik}: {:?}", conn.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forged_first_message_does_not_displace_a_half_open_handshake() {
+        let server: Socket = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .listen()
+            .await
+            .unwrap();
+        // Right behind each genuine XX msg1, another one "from the client".
+        let mb = Middlebox::new(
+            server.local_addr().unwrap(),
+            |d| {
+                if is_handshake_step(d, 1) {
+                    vec![d.to_vec(), xx_msg1()]
+                } else {
+                    vec![d.to_vec()]
+                }
+            },
+            |d| vec![d.to_vec()],
+        )
+        .await;
+        let conn = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .handshake_timeout(Duration::from_secs(2))
+            .connect::<Vec<u8>>(mb.addr)
+            .await;
+        assert!(conn.is_ok(), "{:?}", conn.err());
+    }
+
+    #[tokio::test]
+    async fn connect_with_key_never_settles_for_another_key() {
+        let mut victim: Socket = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .listen()
+            .await
+            .unwrap();
+        let victim_addr = victim.local_addr().unwrap();
+        // The dialed address belongs to someone who sees the victim's traffic but does not
+        // hold the key the victim asked for.
+        let target = Arc::new(UdpSocket::bind((LO, 0)).await.unwrap());
+        let target_addr = target.local_addr().unwrap();
+        let target_key = Keypair::generate().public;
+        let dialer = {
+            let victim = victim.sender();
+            tokio::spawn(async move { victim.connect_with_key(target_addr, target_key).await })
+        };
+        let mut buf = vec![0u8; 65_536];
+        let (n, _) = target.recv_from(&mut buf).await.unwrap();
+        assert!(is_handshake_step(&buf[..n], 4));
+        let theirs: [u8; 32] = buf[..32].try_into().unwrap();
+
+        // An XX first message whose ephemeral key wins the simultaneous-open tie.
+        let attacker = Keypair::generate();
+        let (mut hs, msg1) = loop {
+            let mut hs = snow::Builder::new(XX.parse().unwrap())
+                .local_private_key(&attacker.private)
+                .build_initiator()
+                .unwrap();
+            let mut out = vec![0u8; 512];
+            let n = hs.write_message(&[0, 0, 0x13, 0x37, 0], &mut out).unwrap();
+            if out[..32] > theirs[..] {
+                let mut w = out[..n].to_vec();
+                w.extend_from_slice(&[1, WIRE_VERSION, 0x09]);
+                break (hs, w);
+            }
+        };
+        target.send_to(&msg1, victim_addr).await.unwrap();
+        let msg2 = loop {
+            let (n, _) = target.recv_from(&mut buf).await.unwrap();
+            if is_handshake_step(&buf[..n], 2) {
+                break buf[..n].to_vec();
+            }
+        };
+        let victim_index = read_reply(&mut hs, &msg2);
+        let mut out = vec![0u8; 512];
+        let n = hs.write_message(&[], &mut out).unwrap();
+        let mut msg3 = out[..n].to_vec();
+        msg3.extend_from_slice(&[3, WIRE_VERSION, 0x09]);
+        target.send_to(&msg3, victim_addr).await.unwrap();
+        let t = hs.into_stateless_transport_mode().unwrap();
+
+        let result = timeout(Duration::from_secs(8), dialer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err(), "connect_with_key settled for another key");
+
+        // Whatever the attacker's own session carries is attributed to its own key, never
+        // to the one the victim dialed.
+        let mut datagram = zudp::Encode::encode_to_bytes(&b"hi".to_vec()).unwrap();
+        datagram.push(0x00);
+        target
+            .send_to(&seal(&t, 0, victim_index, &datagram), victim_addr)
+            .await
+            .unwrap();
+        if let Ok(Ok(pkt)) = timeout(Duration::from_millis(300), victim.recv()).await {
+            assert_ne!(
+                victim.peer_remote_static_key(pkt.from),
+                Some(target_key),
+                "a message was attributed to the dialed key"
+            );
+        }
+        assert_ne!(
+            victim.peer_remote_static_key(PeerAddr::Direct(target_addr)),
+            Some(target_key)
+        );
+    }
+}
