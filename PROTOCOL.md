@@ -256,7 +256,7 @@ The initiator then resends the very same Noise message with `cookie_mac = HMAC-S
 [index: u32] [0x0D]
 ```
 
-Sent in plaintext in reply to a Secure frame whose `index` the receiver does not know (it restarted and lost the session), rate-limited to 5 per second per source network (IPv4 address or IPv6 /64; for sessions through a relay: per relayed peer, under an aggregate budget per relay since the relay chooses the keys). At most 4 096 budgets are tracked; a new one replaces the least recently used, which only ever starts that source over with a full budget. The initiator of the session named by `index` starts a new handshake in the background (at most once per handshake timeout); the old session stays in place until the new one replaces it, so a forged SessionUnknown can cost a handshake but cannot tear a session down. Responders ignore it.
+Sent in plaintext in reply to a Secure frame whose `index` the receiver does not know (it restarted and lost the session), rate-limited to 5 per second per source network (IPv4 address or IPv6 /64; for sessions through a relay: per relayed peer, under an aggregate budget per relay since the relay chooses the keys). At most 4 096 budgets are tracked; a new one replaces the least recently used, which only ever starts that source over with a full budget. The initiator of the session named by `index` starts a new handshake in the background (at most once per handshake timeout), with the pattern it opened the session with: Noise IK to the same static key for a session it opened with IK (`connect_with_key`, `connect_via`), so a responder that only accepts IK is reached again, and XX otherwise; the old session stays in place until the new one replaces it, so a forged SessionUnknown can cost a handshake but cannot tear a session down. Responders ignore it.
 
 ### MtuProbe — `0x0B`
 
@@ -444,6 +444,14 @@ Each `Discovery::advertise`, `scan_stream`, and `scan_once` call binds its own s
 `Noise_IK_25519_ChaChaPoly_BLAKE2s` — the WireGuard pattern — when the initiator already knows the responder's static key: `connect_with_key(addr, key)`, sessions through a relay (`connect_via` names the target by its key) and every rekey. One round trip instead of one and a half; the first message is already encrypted to the responder and authenticates the initiator. A peer that does not hold the key cannot read it and never answers, so a wrong key ends in `HandshakeTimeout` rather than `KeyMismatch`.
 
 IK's first message can be replayed (it does not depend on anything the responder sent), so the responder keeps, per initiator static key, the newest initiation timestamp with that initiation and its response (at most `2 × max_peers` keys, the oldest dropped first). A byte-identical copy of the newest initiation gets the cached response again (its response was lost); anything not newer is ignored. A replay therefore never opens or resets a session. A responder that restarted forgets the timestamps; a replayed initiation then opens a session nobody can use (the attacker lacks the initiator's ephemeral key), which times out, and the genuine initiator's next initiation (newer) replaces it.
+
+### IK-only responders
+
+A socket built with `handshake_mode(HandshakeMode::IkOnly)` ignores every XX first message (step 1), direct or relayed: no msg2, no `CookieReply`, no half-open state; it only counts it (`EngineStats::dropped_xx_initiations`). This is local policy, nothing on the wire changes, and peers need no option to talk to such a socket.
+
+With XX a responder answers anyone's msg1 with msg2, which carries its static key encrypted only under an ephemeral DH with the sender, so any scanner learns the node's identity key, and the responder holds state until msg3 (the first message that authenticates the initiator). An IK initiation is encrypted to the responder's static key and authenticates the initiator, so only a party that already holds the responder's key can produce one that decrypts; anything else gets no answer at all, as with WireGuard. Pinned keys are checked on the initiation before any reply, as for every IK responder, and replayed initiations open nothing (see above).
+
+Peers reach an IK-only socket with `connect_with_key`, through a relay with `connect_via` (relayed sessions always use IK), and rekeys are IK anyway. An IK-only socket does not start XX either: `connect` without a key fails at once with `Error::KeyRequired`.
 
 ### Rekeying
 
@@ -749,6 +757,7 @@ Available via `ZudpSocket::engine_stats()` and `ZudpConn::engine_stats()`.
 | `dropped_peer_cap` | `u64` | Times the peer table was full and an LRU eviction occurred |
 | `dropped_unauthenticated` | `u64` | Plaintext data frames dropped by a socket with a keypair |
 | `dropped_forged` | `u64` | Relayed frames whose relay-claimed sender did not match their session |
+| `dropped_xx_initiations` | `u64` | XX first messages ignored by an IK-only socket |
 | `relay_forwarded_packets` / `relay_forwarded_bytes` | `u64` | Relay node: frames / inner bytes forwarded |
 | `relay_dropped_rate_limited` | `u64` | Relay node: frames over a client's packet or byte budget |
 | `relay_dropped_oversize` | `u64` | Relay node: inner frames above `max_inner` |

@@ -70,6 +70,31 @@ pub(crate) fn is_initiation(step: u8) -> bool {
     step == STEP_INIT || step == STEP_IK_INIT
 }
 
+/// Which Noise handshakes a socket runs; see [`Zudp::handshake_mode`](crate::Zudp::handshake_mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HandshakeMode {
+    /// Noise XX with peers whose key is unknown, IK with peers whose key is known.
+    #[default]
+    Any,
+    /// Noise IK only: XX first messages are ignored without an answer, and this socket
+    /// never starts XX.  Only peers that already hold this socket's static key can open a
+    /// session with it.
+    IkOnly,
+}
+
+/// `true` when this socket ignores a handshake message with `step` because of its
+/// [`HandshakeMode`]: an XX first message on an IK-only socket.  Counted; nothing is sent
+/// and nothing is kept, so an XX scan learns nothing, not even that a socket is there.
+pub(crate) fn refused(inner: &EngineInner, step: u8) -> bool {
+    let refuse = step == STEP_INIT && inner.config.handshake_mode == HandshakeMode::IkOnly;
+    if refuse {
+        tracing::trace!(target: "zudp::handshake", "XX initiation ignored — IK only");
+        inner.dropped_xx_initiations.fetch_add(1, Ordering::Relaxed);
+    }
+    refuse
+}
+
 /// First retransmit delay; doubles up to [`RETRY_MAX`].
 const RETRY_MIN: Duration = Duration::from_millis(200);
 const RETRY_MAX: Duration = Duration::from_secs(1);
@@ -901,6 +926,9 @@ pub(crate) async fn initiate(
             && !pinned_key_ok(&inner, Some(key))
         {
             return Err(Error::KeyMismatch);
+        }
+        if matches!(how, Initiate::Xx) && inner.config.handshake_mode == HandshakeMode::IkOnly {
+            return Err(Error::KeyRequired { peer });
         }
         let mut pending = inner.pending.lock();
         let mut state = match how {

@@ -180,6 +180,9 @@ async fn open_via_from(
             payload,
             cookie_mac: _,
         }) => {
+            if crate::handshake::refused(engine, step) {
+                return None;
+            }
             // Each relayed msg1 costs us key exchanges; bound them per relay.
             let PeerAddr::Relayed { relay, .. } = handle else {
                 return None;

@@ -323,6 +323,7 @@ Do not mark the implementation done until every item passes.
 - [ ] Key pinning (correct key): `connect()` succeeds when the pinned key matches the remote's static key.
 - [ ] Key pinning (wrong key): `connect()` never returns (or times out) when the pinned key does not match.
 - [ ] Key pinning (no pin): any valid peer is accepted when no key is pinned.
+- [ ] IK-only mode (local policy, optional): an XX msg1 gets no reply at all (no msg2, no cookie) and leaves no state; IK from a peer that knows the key still works, and pins are checked before replying.
 - [ ] Close: removing a peer or closing the socket sends a few `Close` frames sealed in the session; the receiver drops the session at once. A plaintext or unauthenticated `Close` is ignored, and one captured from an old session ends nothing in a later session with the same peer. An unknown inner frame type is dropped without touching the session.
 
 ### Access control and hardening (if implemented)

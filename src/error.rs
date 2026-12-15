@@ -87,6 +87,13 @@ pub enum Error {
         peer: PeerAddr,
     },
 
+    /// This socket only runs Noise IK ([`HandshakeMode::IkOnly`](crate::HandshakeMode)), so
+    /// a session with `peer` needs its static key: use `connect_with_key`.
+    #[cfg(feature = "security")]
+    KeyRequired {
+        peer: PeerAddr,
+    },
+
     /// Packet dropped — source IP exceeded configured rate limit.
     Throttled,
 
@@ -181,6 +188,11 @@ impl fmt::Display for Error {
             Self::HandshakeTimeout { peer } => {
                 write!(f, "security: handshake with {peer} timed out")
             }
+            #[cfg(feature = "security")]
+            Self::KeyRequired { peer } => write!(
+                f,
+                "security: this socket only runs Noise IK; connecting to {peer} needs its static key"
+            ),
             Self::Throttled => f.write_str("packet dropped: rate limit exceeded"),
             #[cfg(feature = "security")]
             Self::Unreachable { key } => {

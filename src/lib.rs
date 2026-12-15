@@ -81,6 +81,8 @@ pub use discovery::{
 pub use error::Error;
 pub use event::{CloseReason, DisconnectReason, PeerEvent, PeerEvents};
 pub use frame::WIRE_VERSION;
+#[cfg(feature = "security")]
+pub use handshake::HandshakeMode;
 #[cfg(feature = "relay")]
 #[doc(hidden)]
 pub use relay::node::RelayTap;
@@ -317,6 +319,9 @@ pub struct EngineStats {
     /// Secure frames decrypted on several threads at once because they arrived in a large
     /// batch (see `Zudp::decrypt_threads`); the rest were decrypted inline.
     pub decrypted_in_parallel: u64,
+    /// Noise XX initiations ignored, unanswered, because the socket only accepts IK (see
+    /// `Zudp::handshake_mode`).
+    pub dropped_xx_initiations: u64,
     /// Relay node: frames forwarded between clients.
     pub relay_forwarded_packets: u64,
     /// Relay node: inner bytes forwarded between clients.
@@ -438,6 +443,9 @@ pub struct Config {
     /// Relays allowed to deliver new inbound relayed sessions.
     #[cfg(feature = "security")]
     pub(crate) accept_relays: Vec<SocketAddr>,
+    /// Which Noise patterns this socket runs.
+    #[cfg(feature = "security")]
+    pub(crate) handshake_mode: HandshakeMode,
     /// Relay node limits; `Some` makes this socket a relay node.
     #[cfg(feature = "relay")]
     pub(crate) relay: Option<RelayLimits>,
@@ -504,6 +512,8 @@ impl Default for Config {
             decrypt_threads: default_decrypt_threads(),
             #[cfg(feature = "security")]
             accept_relays: Vec::new(),
+            #[cfg(feature = "security")]
+            handshake_mode: HandshakeMode::default(),
             #[cfg(feature = "relay")]
             relay: None,
             #[cfg(feature = "relay")]
@@ -669,6 +679,24 @@ impl Zudp {
         if !self.config.pinned_keys.contains(&key) {
             self.config.pinned_keys.push(key);
         }
+        self
+    }
+
+    /// Which Noise handshakes this socket runs (default: [`HandshakeMode::Any`]).
+    ///
+    /// With [`HandshakeMode::IkOnly`] it never answers a Noise XX first message: no reply,
+    /// no state, only a count in [`EngineStats::dropped_xx_initiations`].  Whoever does not
+    /// already hold this socket's static key cannot produce a valid IK initiation, so the
+    /// socket stays silent to scanners and never hands its identity key to strangers, as a
+    /// WireGuard peer.  Peers reach it with [`connect_with_key`](Self::connect_with_key),
+    /// relayed [`connect_via`](Self::connect_via) and the IK rekeys every session runs
+    /// anyway, and pinned keys ([`pin_remote_key`](Self::pin_remote_key)) are still
+    /// checked on every initiation.  Such a socket does not start XX either:
+    /// [`connect`](Self::connect) without a key fails with [`Error::KeyRequired`].
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn handshake_mode(mut self, mode: HandshakeMode) -> Self {
+        self.config.handshake_mode = mode;
         self
     }
 
@@ -870,6 +898,8 @@ impl Zudp {
     /// - [`Error::HandshakeTimeout`] if the handshake does not finish within
     ///   [`handshake_timeout`](Self::handshake_timeout).
     /// - [`Error::KeyMismatch`] if a key was pinned and the remote presented another one.
+    /// - [`Error::KeyRequired`] on an IK-only socket ([`handshake_mode`](Self::handshake_mode)),
+    ///   which needs the peer's key: use [`connect_with_key`](Self::connect_with_key).
     pub async fn connect<M>(self, peer: SocketAddr) -> Result<ZudpConn<M>, Error> {
         let socket = ZudpSocket::new(self.config).await?;
         let peer = socket.inner.connect(peer).await?;
@@ -994,6 +1024,7 @@ impl Inner {
             #[cfg(feature = "security")]
             punched: DashMap::new(),
             dropped_forged: AtomicU64::new(0),
+            dropped_xx_initiations: AtomicU64::new(0),
             dropped_relay_unaccepted: AtomicU64::new(0),
             decrypted_in_parallel: AtomicU64::new(0),
             #[cfg(feature = "security")]
@@ -1034,6 +1065,12 @@ impl Inner {
     /// With security on, the handshake is Noise XX: it learns the remote's key, so a pinned
     /// key that does not match fails at once with [`Error::KeyMismatch`].
     async fn connect(&self, peer: SocketAddr) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+        #[cfg(feature = "security")]
+        if self.engine.secured() && self.config.handshake_mode == HandshakeMode::IkOnly {
+            return Err(Error::KeyRequired {
+                peer: PeerAddr::Direct(reachable(peer)),
+            });
+        }
         #[cfg(feature = "security")]
         let how = handshake::Initiate::Xx;
         #[cfg(not(feature = "security"))]
@@ -1541,6 +1578,7 @@ impl<M> ZudpSocket<M> {
             dropped_forged: e.dropped_forged.load(Ordering::Relaxed),
             dropped_relay_unaccepted: e.dropped_relay_unaccepted.load(Ordering::Relaxed),
             decrypted_in_parallel: e.decrypted_in_parallel.load(Ordering::Relaxed),
+            dropped_xx_initiations: e.dropped_xx_initiations.load(Ordering::Relaxed),
             ..relay_stats(e)
         }
     }
@@ -1583,7 +1621,8 @@ impl<M> ZudpSocket<M> {
     ///
     /// # Errors
     /// `Error::HandshakeTimeout` or `Error::KeyMismatch` when the handshake fails;
-    /// [`Error::Io`] when the first datagram cannot be sent.
+    /// `Error::KeyRequired` on an IK-only socket; [`Error::Io`] when the first datagram
+    /// cannot be sent.
     pub async fn connect(&self, peer: SocketAddr) -> Result<PeerAddr, Error> {
         Ok(*self.inner.connect(peer).await?.read())
     }

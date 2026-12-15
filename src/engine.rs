@@ -147,6 +147,8 @@ pub(crate) struct EngineInner {
     pub punched: DashMap<SocketAddr, Arc<PeerState>>,
     /// Relayed frames dropped because the relay's sender claim did not match the session.
     pub dropped_forged: AtomicU64,
+    /// Noise XX initiations ignored because this socket only accepts IK.
+    pub dropped_xx_initiations: AtomicU64,
     /// Relayed frames dropped because they came through a relay we never accepted.
     pub dropped_relay_unaccepted: AtomicU64,
     /// Secure frames decrypted on several threads at once, ahead of the receive loop.
@@ -671,6 +673,9 @@ async fn handle_incoming(
                 payload,
                 cookie_mac,
             } => {
+                if crate::handshake::refused(inner, step) {
+                    return;
+                }
                 if crate::handshake::is_initiation(step)
                     && !initiation_admitted(inner, from, &payload, cookie_mac)
                 {
@@ -1684,12 +1689,12 @@ fn install_session(
         });
     }
     let channel = established.channel;
-    peer.set_channel(
-        channel.clone(),
-        key,
-        established.finish_wire,
-        established.initiator,
-    );
+    let opened = match (established.initiator, established.pattern) {
+        (false, _) => crate::peer::Opened::ByRemote,
+        (true, crate::handshake::Pattern::Xx) => crate::peer::Opened::Xx,
+        (true, crate::handshake::Pattern::Ik) => crate::peer::Opened::Ik,
+    };
+    peer.set_channel(channel.clone(), key, established.finish_wire, opened);
     inner.by_index.insert(
         channel.local_index(),
         Session {
@@ -2168,12 +2173,15 @@ pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index
     {
         return;
     }
+    // The way the session was opened: a remote we reached by its key may only accept IK.
+    let how = match peer.remote_static_key() {
+        Some(key) if peer.opened_with_ik() => crate::handshake::Initiate::Ik(key),
+        _ => crate::handshake::Initiate::Xx,
+    };
     tracing::info!(target: "zudp::engine", peer = %from, "remote lost our session — re-handshaking");
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
-        if let Err(e) =
-            crate::handshake::initiate(&weak, from, crate::handshake::Initiate::Xx).await
-        {
+        if let Err(e) = crate::handshake::initiate(&weak, from, how).await {
             tracing::warn!(target: "zudp::engine", peer = %from, "re-handshake failed: {e}");
         }
     });

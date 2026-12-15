@@ -28,6 +28,18 @@ pub struct SentPacket {
     pub sent_at: Instant,
 }
 
+/// Who opened a secure session, and with which Noise pattern.
+#[cfg(feature = "security")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// The remote did; it re-handshakes if the session is lost.
+    ByRemote,
+    /// We did, with Noise XX.
+    Xx,
+    /// We did, with Noise IK to a key we knew.
+    Ik,
+}
+
 /// Send-side state for one remote peer, shared between the caller and the engine task.
 pub struct PeerState {
     /// Current remote address; updated transparently on network migration.
@@ -67,9 +79,9 @@ pub struct PeerState {
     /// Our msg3, resent until the responder confirms it has the session too.
     #[cfg(feature = "security")]
     finish_wire: Mutex<Option<Bytes>>,
-    /// We initiated this session, so we are the side that re-handshakes when it is lost.
+    /// Who opened this session and how; the initiator re-handshakes when it is lost.
     #[cfg(feature = "security")]
-    initiator: AtomicBool,
+    opened: Mutex<Opened>,
     /// When a re-handshake for this session was last started.
     #[cfg(feature = "security")]
     rehandshake_started: Mutex<Option<Instant>>,
@@ -133,7 +145,7 @@ impl PeerState {
             #[cfg(feature = "security")]
             finish_wire: Mutex::new(None),
             #[cfg(feature = "security")]
-            initiator: AtomicBool::new(false),
+            opened: Mutex::new(Opened::ByRemote),
             #[cfg(feature = "security")]
             rehandshake_started: Mutex::new(None),
             #[cfg(feature = "security")]
@@ -300,9 +312,9 @@ impl PeerState {
         channel: Arc<SecureChannel>,
         remote_static: Option<[u8; 32]>,
         finish_wire: Option<Bytes>,
-        initiator: bool,
+        opened: Opened,
     ) {
-        self.initiator.store(initiator, Ordering::Release);
+        *self.opened.lock() = opened;
         *self.keys.write() = Keys {
             current: Some(channel),
             ..Keys::default()
@@ -340,7 +352,14 @@ impl PeerState {
     #[cfg(feature = "security")]
     #[must_use]
     pub fn is_initiator(&self) -> bool {
-        self.initiator.load(Ordering::Acquire)
+        *self.opened.lock() != Opened::ByRemote
+    }
+
+    /// `true` when we opened this session with Noise IK, knowing the remote's key.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn opened_with_ik(&self) -> bool {
+        *self.opened.lock() == Opened::Ik
     }
 
     /// Claim the right to start a re-handshake; `false` if one started within `cooldown`.

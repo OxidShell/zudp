@@ -929,3 +929,32 @@ async fn relayed_sessions_are_closed_through_the_relay() {
     // The relay session of B is untouched.
     assert!(b.peer_stats(relay_addr).is_some());
 }
+
+/// An IK-only client reaches its relay by key and is reached through it by key: relayed
+/// sessions never needed XX.
+#[tokio::test]
+async fn ik_only_clients_relay_as_usual() {
+    let (_relay, relay_addr, relay_key) = relay(RelayLimits::default()).await;
+    let b_keys = Keypair::generate();
+    let mut b: Socket = lo()
+        .port(0)
+        .security(b_keys.clone())
+        .handshake_mode(zudp::HandshakeMode::IkOnly)
+        .accept_relayed_from(relay_addr)
+        .punching(false)
+        .listen()
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.connect(relay_addr).await,
+        Err(Error::KeyRequired { .. })
+    ));
+    b.connect_with_key(relay_addr, relay_key).await.unwrap();
+    let (a, a_key) = client(lo().punching(false), relay_addr).await;
+    let to_b = a.connect_via(relay_addr, b_keys.public).await.unwrap();
+    a.send(b"through the relay".to_vec(), to_b).await.unwrap();
+    let got = drain(&mut b, Duration::from_millis(300)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].from, relayed(relay_addr, a_key));
+    assert_eq!(b.engine_stats().dropped_xx_initiations, 0);
+}
