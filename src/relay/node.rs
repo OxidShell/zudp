@@ -12,7 +12,7 @@
 //! offender rather than refusing everybody.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     hash::Hash,
     net::IpAddr,
@@ -44,8 +44,22 @@ const MAX_INTROS_PER_NETWORK: usize = 64;
 /// evicts that prefix's oldest.
 const MAX_INTROS_PER_PREFIX: usize = 256;
 /// Pending introduction requests in total; when full, a new request makes room in the
-/// heaviest prefix (see [`crate::rate::heaviest_prefixes`]).
+/// heaviest prefix.
 const MAX_PENDING_INTROS: usize = 4_096;
+/// Introduction requests per second one client key may make (a client asks once per
+/// relayed peer every 30 s), and its burst.
+const INTROS_PER_SEC: f64 = 4.0;
+const INTRO_BURST: f64 = 16.0;
+/// `Unreachable` answers per second one client key gets, and their burst.
+const UNREACHABLE_PER_SEC: f64 = 10.0;
+const UNREACHABLE_BURST: f64 = 20.0;
+/// While the node's packet budget is below this fraction of its burst, a prefix that has
+/// used more than half of its own burst is shed first, so light users keep their share.
+const CONGESTED: f64 = 0.25;
+/// Sessions one IPv4 address counts as when a full table picks its heaviest prefix: an
+/// address is commonly shared by many users behind carrier-grade NAT, while an IPv6 /48
+/// is one site.
+pub(crate) const IPV4_SHARE: usize = 8;
 
 /// Decides who may reach whom through a relay node.
 ///
@@ -94,6 +108,15 @@ pub struct RelayLimits {
     pub ip_bytes_per_sec: f64,
     /// Inner bytes a source network may relay in a burst.
     pub ip_burst_bytes: f64,
+    /// Sustained relayed frames per second per IPv6 /48 (IPv4: per address, like
+    /// networks).
+    pub prefix_packets_per_sec: f64,
+    /// Frames an IPv6 /48 may relay in a burst.
+    pub prefix_burst_packets: f64,
+    /// Sustained relayed inner bytes per second per IPv6 /48.
+    pub prefix_bytes_per_sec: f64,
+    /// Inner bytes an IPv6 /48 may relay in a burst.
+    pub prefix_burst_bytes: f64,
     /// Sustained relayed frames per second for the whole node.
     pub total_packets_per_sec: f64,
     /// Frames the whole node relays in a burst.
@@ -104,9 +127,12 @@ pub struct RelayLimits {
     pub total_burst_bytes: f64,
     /// Largest inner frame relayed; bigger ones are dropped.
     pub max_inner: usize,
-    /// Secure sessions from one source network (IPv4 address or IPv6 /64); a new one
-    /// evicts that network's least recently seen session.
+    /// Secure sessions from one IPv6 /64; a new one evicts that network's least recently
+    /// seen session.
     pub max_sessions_per_ip: usize,
+    /// Secure sessions from one IPv4 address, which carrier-grade NAT shares among many
+    /// users; a new one evicts that address's least recently seen session.
+    pub max_sessions_per_ipv4: usize,
     /// Secure sessions from one IPv6 /48; a new one evicts that prefix's least recently
     /// seen session.  (IPv4 is accounted per address only.)
     pub max_sessions_per_prefix: usize,
@@ -114,9 +140,10 @@ pub struct RelayLimits {
 
 impl Default for RelayLimits {
     /// Per key 2 000 frames/s (burst 400) and 4 MB/s (burst 1 MB); per network 4 000
-    /// frames/s (burst 800) and 8 MB/s (burst 2 MB); in total 50 000 frames/s (burst
-    /// 10 000) and 50 MB/s (burst 10 MB); 1 500 B inner frames; 64 sessions per network,
-    /// 256 per IPv6 /48.
+    /// frames/s (burst 800) and 8 MB/s (burst 2 MB); per IPv6 /48 8 000 frames/s (burst
+    /// 1 600) and 16 MB/s (burst 4 MB); in total 50 000 frames/s (burst 10 000) and
+    /// 50 MB/s (burst 10 MB); 1 500 B inner frames; 64 sessions per IPv6 /64, 256 per
+    /// IPv6 /48, 512 per IPv4 address.
     fn default() -> Self {
         Self {
             packets_per_sec: 2_000.0,
@@ -127,12 +154,17 @@ impl Default for RelayLimits {
             ip_burst_packets: 800.0,
             ip_bytes_per_sec: 8_000_000.0,
             ip_burst_bytes: 2_000_000.0,
+            prefix_packets_per_sec: 8_000.0,
+            prefix_burst_packets: 1_600.0,
+            prefix_bytes_per_sec: 16_000_000.0,
+            prefix_burst_bytes: 4_000_000.0,
             total_packets_per_sec: 50_000.0,
             total_burst_packets: 10_000.0,
             total_bytes_per_sec: 50_000_000.0,
             total_burst_bytes: 10_000_000.0,
             max_inner: crate::frame::RELAYED_INNER_MAX,
             max_sessions_per_ip: 64,
+            max_sessions_per_ipv4: 512,
             max_sessions_per_prefix: 256,
         }
     }
@@ -171,6 +203,22 @@ impl RelayLimits {
         self
     }
 
+    /// Per-IPv6-/48 frame rate and burst.
+    #[must_use]
+    pub fn prefix_packet_rate(mut self, per_sec: f64, burst: f64) -> Self {
+        self.prefix_packets_per_sec = per_sec;
+        self.prefix_burst_packets = burst;
+        self
+    }
+
+    /// Per-IPv6-/48 inner byte rate and burst.
+    #[must_use]
+    pub fn prefix_byte_rate(mut self, per_sec: f64, burst: f64) -> Self {
+        self.prefix_bytes_per_sec = per_sec;
+        self.prefix_burst_bytes = burst;
+        self
+    }
+
     /// Whole-node frame rate and burst.
     #[must_use]
     pub fn total_packet_rate(mut self, per_sec: f64, burst: f64) -> Self {
@@ -196,11 +244,19 @@ impl RelayLimits {
         self
     }
 
-    /// Secure sessions accepted from one source network and from one IPv6 /48.
+    /// Secure sessions accepted from one IPv6 /64 and from one IPv6 /48.
     #[must_use]
     pub fn max_sessions_per_ip(mut self, per_network: usize, per_prefix: usize) -> Self {
         self.max_sessions_per_ip = per_network;
         self.max_sessions_per_prefix = per_prefix;
+        self
+    }
+
+    /// Secure sessions accepted from one IPv4 address (default 512).  Carrier-grade NAT
+    /// puts many users behind one address; size it for the largest crowd expected there.
+    #[must_use]
+    pub fn max_sessions_per_ipv4(mut self, sessions: usize) -> Self {
+        self.max_sessions_per_ipv4 = sessions;
         self
     }
 }
@@ -286,7 +342,167 @@ impl Budget {
 struct Budgets {
     clients: HashMap<[u8; 32], Budget>,
     networks: HashMap<IpAddr, Budget>,
+    prefixes: HashMap<IpAddr, Budget>,
     total: Option<Budget>,
+    /// Introduction requests per client key.
+    intros: HashMap<[u8; 32], Bucket>,
+    /// `Unreachable` answers per client key.
+    unreachable: HashMap<[u8; 32], Bucket>,
+}
+
+/// Members grouped by scope (a client, a network, a prefix), with a view ordered by how
+/// heavy each scope is, so a full table finds its heaviest scope and a scope's members
+/// without scanning everything.
+pub(crate) struct Scopes<S, K> {
+    members: HashMap<S, HashSet<K>>,
+    /// Weighted member count → scopes with it.
+    by_weight: BTreeMap<usize, HashSet<S>>,
+    weight: fn(&S, usize) -> usize,
+}
+
+impl<S: Copy + Eq + Hash, K: Copy + Eq + Hash> Scopes<S, K> {
+    pub(crate) fn new(weight: fn(&S, usize) -> usize) -> Self {
+        Self {
+            members: HashMap::new(),
+            by_weight: BTreeMap::new(),
+            weight,
+        }
+    }
+
+    fn reweigh(&mut self, scope: S, before: usize, after: usize) {
+        let (before, after) = ((self.weight)(&scope, before), (self.weight)(&scope, after));
+        if before == after {
+            return;
+        }
+        if let Some(set) = self.by_weight.get_mut(&before) {
+            set.remove(&scope);
+            if set.is_empty() {
+                self.by_weight.remove(&before);
+            }
+        }
+        if after > 0 {
+            self.by_weight.entry(after).or_default().insert(scope);
+        }
+    }
+
+    pub(crate) fn insert(&mut self, scope: S, member: K) {
+        let set = self.members.entry(scope).or_default();
+        let before = set.len();
+        if set.insert(member) {
+            let after = set.len();
+            self.reweigh(scope, before, after);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, scope: S, member: &K) {
+        let Some(set) = self.members.get_mut(&scope) else {
+            return;
+        };
+        let before = set.len();
+        if set.remove(member) {
+            let after = set.len();
+            if after == 0 {
+                self.members.remove(&scope);
+            }
+            self.reweigh(scope, before, after);
+        }
+    }
+
+    pub(crate) fn count(&self, scope: &S) -> usize {
+        self.members.get(scope).map_or(0, HashSet::len)
+    }
+
+    pub(crate) fn members(&self, scope: &S) -> impl Iterator<Item = &K> {
+        self.members.get(scope).into_iter().flatten()
+    }
+
+    /// The scope a full table makes room in for a newcomer from `scope`: its own when it
+    /// weighs at least as much as any other (it pays for its own growth), otherwise one
+    /// of the heaviest.
+    pub(crate) fn heaviest_for(&self, scope: S) -> Option<S> {
+        let (&max, heaviest) = self.by_weight.last_key_value()?;
+        if (self.weight)(&scope, self.count(&scope)) >= max {
+            return Some(scope);
+        }
+        heaviest.iter().next().copied()
+    }
+}
+
+/// Weight of a prefix: an IPv4 address counts [`IPV4_SHARE`] sessions as one, an IPv6
+/// /48 each session.
+pub(crate) fn prefix_weight(prefix: &IpAddr, count: usize) -> usize {
+    match prefix {
+        IpAddr::V4(_) => count.div_ceil(IPV4_SHARE),
+        IpAddr::V6(_) => count,
+    }
+}
+
+fn plain_weight<S>(_: &S, count: usize) -> usize {
+    count
+}
+
+/// Pending introduction requests, indexed by client, network and prefix.
+struct IntroTable {
+    requests: HashMap<KeyPair, IntroRequest>,
+    clients: Scopes<[u8; 32], KeyPair>,
+    networks: Scopes<IpAddr, KeyPair>,
+    prefixes: Scopes<IpAddr, KeyPair>,
+}
+
+impl Default for IntroTable {
+    fn default() -> Self {
+        Self {
+            requests: HashMap::new(),
+            clients: Scopes::new(plain_weight),
+            networks: Scopes::new(plain_weight),
+            prefixes: Scopes::new(plain_weight),
+        }
+    }
+}
+
+impl IntroTable {
+    fn len(&self) -> usize {
+        self.requests.len()
+    }
+
+    fn remove(&mut self, key: &KeyPair) -> Option<IntroRequest> {
+        let request = self.requests.remove(key)?;
+        self.clients.remove(key.0, key);
+        self.networks.remove(request.network, key);
+        self.prefixes.remove(request.prefix, key);
+        Some(request)
+    }
+
+    fn insert(&mut self, key: KeyPair, request: IntroRequest) {
+        self.clients.insert(key.0, key);
+        self.networks.insert(request.network, key);
+        self.prefixes.insert(request.prefix, key);
+        self.requests.insert(key, request);
+    }
+
+    /// Evict the oldest request among `members`; the scopes cap them, so this looks at
+    /// a few hundred requests at most.
+    fn evict_oldest<'a>(&mut self, members: impl Iterator<Item = &'a KeyPair>) {
+        let oldest = members
+            .filter_map(|k| self.requests.get(k).map(|r| (r.asked, *k)))
+            .min()
+            .map(|(_, k)| k);
+        if let Some(key) = oldest {
+            self.remove(&key);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&KeyPair, &IntroRequest) -> bool) {
+        let doomed: Vec<KeyPair> = self
+            .requests
+            .iter()
+            .filter(|(k, r)| !keep(k, r))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in doomed {
+            self.remove(&key);
+        }
+    }
 }
 
 /// Two client static keys.
@@ -306,7 +522,9 @@ pub(crate) struct RelayNode {
     tap: RwLock<Option<RelayTap>>,
     budgets: Mutex<Budgets>,
     /// Introduction requests `(from, to)` waiting for the matching `(to, from)`.
-    intros: Mutex<HashMap<KeyPair, IntroRequest>>,
+    intros: Mutex<IntroTable>,
+    /// Direct client sessions by source network and by prefix, for the session caps.
+    sessions: Mutex<SessionScopes>,
     pub counters: RelayCounters,
 }
 
@@ -318,23 +536,21 @@ impl fmt::Debug for RelayNode {
     }
 }
 
-/// Remove the least recently used entry among those matching `pred`, when at least `cap`
-/// of them exist.  Returns `true` when something was evicted.
-fn evict_lru<K: Copy + Eq + Hash, V>(
-    map: &mut HashMap<K, V>,
-    cap: usize,
-    used: impl Fn(&V) -> Instant,
-    pred: impl Fn(&K, &V) -> bool,
-) -> bool {
-    if map.iter().filter(|(k, v)| pred(k, v)).count() < cap.max(1) {
-        return false;
+/// Direct client sessions of a relay node, by source network and by prefix.
+pub(crate) struct SessionScopes {
+    networks: Scopes<IpAddr, PeerAddr>,
+    prefixes: Scopes<IpAddr, PeerAddr>,
+    total: usize,
+}
+
+impl Default for SessionScopes {
+    fn default() -> Self {
+        Self {
+            networks: Scopes::new(plain_weight),
+            prefixes: Scopes::new(prefix_weight),
+            total: 0,
+        }
     }
-    let oldest = map
-        .iter()
-        .filter(|(k, v)| pred(k, v))
-        .min_by_key(|(_, v)| used(v))
-        .map(|(k, _)| *k);
-    oldest.is_some_and(|k| map.remove(&k).is_some())
 }
 
 impl RelayNode {
@@ -344,7 +560,8 @@ impl RelayNode {
             policy: RwLock::new(policy),
             tap: RwLock::new(None),
             budgets: Mutex::new(Budgets::default()),
-            intros: Mutex::new(HashMap::new()),
+            intros: Mutex::new(IntroTable::default()),
+            sessions: Mutex::new(SessionScopes::default()),
             counters: RelayCounters::default(),
         }
     }
@@ -357,14 +574,6 @@ impl RelayNode {
         *self.tap.write() = tap;
     }
 
-    /// Session caps: per source network, per IPv6 /48.
-    pub fn session_caps(&self) -> (usize, usize) {
-        (
-            self.limits.max_sessions_per_ip,
-            self.limits.max_sessions_per_prefix,
-        )
-    }
-
     /// Default-deny: without a policy nothing is relayed.
     fn allowed(&self, from: &[u8; 32], to: &[u8; 32]) -> bool {
         from != to
@@ -375,32 +584,53 @@ impl RelayNode {
                 .is_some_and(|p| p.allow(from, to))
     }
 
-    /// Charge one frame of `bytes` inner bytes to `client` at `network`; `false` when over
-    /// the client's, the network's or the node's budget.  Nothing is spent then.
+    /// Charge one frame of `bytes` inner bytes to `client` at `network`, and to the node;
+    /// `false` when over any of those budgets.
+    #[cfg(test)]
     fn charge(&self, client: [u8; 32], network: IpAddr, bytes: usize) -> bool {
-        let now = Instant::now();
+        self.charge_source(client, network, bytes) && self.charge_node(network, bytes)
+    }
+
+    fn rates(&self) -> [Rates; 4] {
         let l = &self.limits;
-        let per_key = (
-            l.packets_per_sec,
-            l.burst_packets,
-            l.bytes_per_sec,
-            l.burst_bytes,
-        );
-        let per_net = (
-            l.ip_packets_per_sec,
-            l.ip_burst_packets,
-            l.ip_bytes_per_sec,
-            l.ip_burst_bytes,
-        );
-        let total = (
-            l.total_packets_per_sec,
-            l.total_burst_packets,
-            l.total_bytes_per_sec,
-            l.total_burst_bytes,
-        );
+        [
+            (
+                l.packets_per_sec,
+                l.burst_packets,
+                l.bytes_per_sec,
+                l.burst_bytes,
+            ),
+            (
+                l.ip_packets_per_sec,
+                l.ip_burst_packets,
+                l.ip_bytes_per_sec,
+                l.ip_burst_bytes,
+            ),
+            (
+                l.prefix_packets_per_sec,
+                l.prefix_burst_packets,
+                l.prefix_bytes_per_sec,
+                l.prefix_burst_bytes,
+            ),
+            (
+                l.total_packets_per_sec,
+                l.total_burst_packets,
+                l.total_bytes_per_sec,
+                l.total_burst_bytes,
+            ),
+        ]
+    }
+
+    /// Charge one frame of `bytes` inner bytes to `client`, its source network and its
+    /// prefix; `false` (and nothing spent) when over one of them.  Charged for every frame
+    /// a client sends, whether it is relayed or refused.
+    fn charge_source(&self, client: [u8; 32], network: IpAddr, bytes: usize) -> bool {
+        let now = Instant::now();
+        let [per_key, per_net, per_prefix, _] = self.rates();
         // Inner frames are capped at `max_inner`, far below f64's exact-integer range.
         #[allow(clippy::cast_precision_loss)]
         let bytes = bytes as f64;
+        let prefix = crate::rate::prefix_of(network);
         let mut b = self.budgets.lock();
         let key_budget = *b
             .clients
@@ -410,18 +640,78 @@ impl RelayNode {
             .networks
             .entry(network)
             .or_insert_with(|| Budget::full(per_net, now));
-        let total_budget = *b.total.get_or_insert_with(|| Budget::full(total, now));
-        let (Some(k), Some(n), Some(t)) = (
+        let prefix_budget = *b
+            .prefixes
+            .entry(prefix)
+            .or_insert_with(|| Budget::full(per_prefix, now));
+        let (Some(k), Some(n), Some(p)) = (
             key_budget.spend(bytes, per_key, now),
             net_budget.spend(bytes, per_net, now),
-            total_budget.spend(bytes, total, now),
+            prefix_budget.spend(bytes, per_prefix, now),
         ) else {
             return false;
         };
         b.clients.insert(client, k);
         b.networks.insert(network, n);
-        b.total = Some(t);
+        b.prefixes.insert(prefix, p);
         true
+    }
+
+    /// Charge one relayed frame to the node's own budget.  While that budget runs low, a
+    /// prefix that has spent more than half of its own burst is turned away first, so the
+    /// heavy users of the node are the ones slowed down.
+    fn charge_node(&self, network: IpAddr, bytes: usize) -> bool {
+        let now = Instant::now();
+        let [_, _, per_prefix, total] = self.rates();
+        #[allow(clippy::cast_precision_loss)]
+        let bytes = bytes as f64;
+        let prefix = crate::rate::prefix_of(network);
+        let mut b = self.budgets.lock();
+        let mut total_budget = *b.total.get_or_insert_with(|| Budget::full(total, now));
+        let (_, total_burst, _, _) = total;
+        let low = {
+            let mut probe = total_budget.packets;
+            let _ = probe.take(0.0, total.0, total_burst, now);
+            probe.tokens < total_burst * CONGESTED
+        };
+        if low {
+            let heavy = b.prefixes.get(&prefix).is_some_and(|p| {
+                let mut probe = p.packets;
+                let _ = probe.take(0.0, per_prefix.0, per_prefix.1, now);
+                probe.tokens < per_prefix.1 / 2.0
+            });
+            if heavy {
+                return false;
+            }
+        }
+        let Some(t) = total_budget.spend(bytes, total, now) else {
+            return false;
+        };
+        total_budget = t;
+        b.total = Some(total_budget);
+        true
+    }
+
+    /// May `client` be told `Unreachable` once more?
+    fn may_answer_unreachable(&self, client: [u8; 32]) -> bool {
+        let now = Instant::now();
+        self.budgets
+            .lock()
+            .unreachable
+            .entry(client)
+            .or_insert_with(|| Bucket::full(UNREACHABLE_BURST, now))
+            .take(1.0, UNREACHABLE_PER_SEC, UNREACHABLE_BURST, now)
+    }
+
+    /// May `client` ask for one more introduction?
+    fn may_ask_intro(&self, client: [u8; 32]) -> bool {
+        let now = Instant::now();
+        self.budgets
+            .lock()
+            .intros
+            .entry(client)
+            .or_insert_with(|| Bucket::full(INTRO_BURST, now))
+            .take(1.0, INTROS_PER_SEC, INTRO_BURST, now)
     }
 
     /// The live session of the client with static key `key`.
@@ -453,11 +743,12 @@ impl RelayNode {
             c.dropped_oversize.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if !self.charge(from, network, inner.len()) {
+        if !self.charge_source(from, network, inner.len()) {
             tracing::trace!(target: "zudp::relay", client = %client_addr, "relay rate limit");
             c.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Policy and target first: a frame that is not relayed costs the node nothing.
         let allowed = self.allowed(&from, &to);
         let Some(target) = Self::session(engine, &to).filter(|_| allowed) else {
             // Offline and denied look the same to the client.
@@ -465,13 +756,19 @@ impl RelayNode {
                 c.denied.fetch_add(1, Ordering::Relaxed);
             }
             c.unreachable.fetch_add(1, Ordering::Relaxed);
-            if let Some(wire) =
-                crate::engine::seal(engine, client, &Frame::Unreachable { to }.encode())
+            if self.may_answer_unreachable(from)
+                && let Some(wire) =
+                    crate::engine::seal(engine, client, &Frame::Unreachable { to }.encode())
             {
                 engine.send_to_peer(client, wire, "unreachable").await;
             }
             return;
         };
+        if !self.charge_node(network, inner.len()) {
+            tracing::trace!(target: "zudp::relay", client = %client_addr, "relay node budget");
+            c.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let tap = self.tap.read().clone();
         let deliveries = match tap {
             Some(tap) => tap(&from, &to, &inner),
@@ -508,7 +805,10 @@ impl RelayNode {
             return;
         };
         let network = network_of(client_addr.ip());
-        if !self.charge(from, network, 0) || !self.allowed(&from, &to) {
+        if !self.may_ask_intro(from)
+            || !self.charge_source(from, network, 0)
+            || !self.allowed(&from, &to)
+        {
             return;
         }
         let Some(target) = Self::session(engine, &to) else {
@@ -532,9 +832,10 @@ impl RelayNode {
     }
 
     /// Record that `from` asked to be introduced to `to`; `true` when `to` already asked for
-    /// `from` (both requests are consumed).  Unmatched requests are bounded per client and
-    /// per network, each overflow evicting that scope's own oldest request, and in total,
-    /// where a new request is refused rather than pushing out someone else's.
+    /// `from` (both requests are consumed).  Unmatched requests are bounded per client, per
+    /// network and per prefix, each overflow evicting that scope's own oldest request, and
+    /// in total, where a new request makes room in the heaviest prefix (its own when it is
+    /// at least as heavy as any other).  Each step looks at one scope's requests only.
     fn match_intro(&self, from: [u8; 32], to: [u8; 32], network: IpAddr) -> bool {
         let mut intros = self.intros.lock();
         if intros
@@ -543,28 +844,32 @@ impl RelayNode {
         {
             return true;
         }
-        if let Some(pending) = intros.get_mut(&(from, to)) {
+        if let Some(pending) = intros.requests.get_mut(&(from, to)) {
             // Asking again only refreshes the request; it never needs a new slot.
             pending.asked = Instant::now();
             return false;
         }
         let prefix = crate::rate::prefix_of(network);
-        let asked = |i: &IntroRequest| i.asked;
-        evict_lru(&mut intros, MAX_INTROS_PER_CLIENT, asked, |k, _| {
-            k.0 == from
-        });
-        evict_lru(&mut intros, MAX_INTROS_PER_NETWORK, asked, |_, i| {
-            i.network == network
-        });
-        evict_lru(&mut intros, MAX_INTROS_PER_PREFIX, asked, |_, i| {
-            i.prefix == prefix
-        });
-        if intros.len() >= MAX_PENDING_INTROS {
-            let heaviest =
-                crate::rate::heaviest_prefixes(intros.values().map(|i| i.prefix), prefix);
-            evict_lru(&mut intros, 1, asked, |_, i| heaviest.contains(&i.prefix));
+        let t = &mut *intros;
+        if t.clients.count(&from) >= MAX_INTROS_PER_CLIENT {
+            let members: Vec<KeyPair> = t.clients.members(&from).copied().collect();
+            t.evict_oldest(members.iter());
         }
-        intros.insert(
+        if t.networks.count(&network) >= MAX_INTROS_PER_NETWORK {
+            let members: Vec<KeyPair> = t.networks.members(&network).copied().collect();
+            t.evict_oldest(members.iter());
+        }
+        if t.prefixes.count(&prefix) >= MAX_INTROS_PER_PREFIX {
+            let members: Vec<KeyPair> = t.prefixes.members(&prefix).copied().collect();
+            t.evict_oldest(members.iter());
+        }
+        if t.len() >= MAX_PENDING_INTROS
+            && let Some(heaviest) = t.prefixes.heaviest_for(prefix)
+        {
+            let members: Vec<KeyPair> = t.prefixes.members(&heaviest).copied().collect();
+            t.evict_oldest(members.iter());
+        }
+        t.insert(
             (from, to),
             IntroRequest {
                 asked: Instant::now(),
@@ -578,6 +883,80 @@ impl RelayNode {
     /// The session of the client with `key` ended: release its introduction requests.
     pub fn forget_client(&self, key: &[u8; 32]) {
         self.intros.lock().retain(|(a, b), _| a != key && b != key);
+    }
+
+    /// A direct client session now lives at `addr`.
+    pub fn track_session(&self, addr: PeerAddr) {
+        let Some(direct) = addr.direct() else { return };
+        let mut s = self.sessions.lock();
+        if !s
+            .networks
+            .members(&network_of(direct.ip()))
+            .any(|a| *a == addr)
+        {
+            s.total += 1;
+        }
+        s.networks.insert(network_of(direct.ip()), addr);
+        s.prefixes.insert(crate::rate::prefix_of(direct.ip()), addr);
+    }
+
+    /// The direct client session at `addr` is gone (or moved).
+    pub fn untrack_session(&self, addr: PeerAddr) {
+        let Some(direct) = addr.direct() else { return };
+        let mut s = self.sessions.lock();
+        let network = network_of(direct.ip());
+        if s.networks.members(&network).any(|a| *a == addr) {
+            s.total = s.total.saturating_sub(1);
+        }
+        s.networks.remove(network, &addr);
+        s.prefixes
+            .remove(crate::rate::prefix_of(direct.ip()), &addr);
+    }
+
+    /// Sessions to evict before a new one from `addr` is installed in a table of
+    /// `max_peers`: the least recently seen of its network when the network is at its cap
+    /// (IPv4 addresses have a cap of their own), of its prefix when the prefix is, and of
+    /// the heaviest prefix when the table is full.  `seen` tells when a session was last
+    /// heard from.  Only the scopes involved are looked at.
+    pub fn sessions_to_evict(
+        &self,
+        addr: std::net::SocketAddr,
+        max_peers: usize,
+        seen: impl Fn(&PeerAddr) -> Option<u64>,
+    ) -> Vec<PeerAddr> {
+        let s = self.sessions.lock();
+        let network = network_of(addr.ip());
+        let prefix = crate::rate::prefix_of(addr.ip());
+        let per_network = match addr.ip() {
+            IpAddr::V4(_) => self.limits.max_sessions_per_ipv4,
+            IpAddr::V6(_) => self.limits.max_sessions_per_ip,
+        };
+        let lru = |members: &mut dyn Iterator<Item = &PeerAddr>, skip: &[PeerAddr]| {
+            members
+                .filter(|m| !skip.contains(m))
+                .filter_map(|m| seen(m).map(|at| (at, *m)))
+                .min()
+                .map(|(_, m)| m)
+        };
+        let mut out = Vec::new();
+        if s.networks.count(&network) >= per_network.max(1)
+            && let Some(victim) = lru(&mut s.networks.members(&network), &out)
+        {
+            out.push(victim);
+        }
+        if matches!(addr.ip(), IpAddr::V6(_))
+            && s.prefixes.count(&prefix) >= self.limits.max_sessions_per_prefix.max(1)
+            && let Some(victim) = lru(&mut s.prefixes.members(&prefix), &out)
+        {
+            out.push(victim);
+        }
+        if s.total.saturating_sub(out.len()) >= max_peers
+            && let Some(heaviest) = s.prefixes.heaviest_for(prefix)
+            && let Some(victim) = lru(&mut s.prefixes.members(&heaviest), &out)
+        {
+            out.push(victim);
+        }
+        out
     }
 
     /// Count one session evicted to keep a source within its session caps.
@@ -597,6 +976,10 @@ impl RelayNode {
             .retain(|_, c| c.packets.last.elapsed() < CLIENT_IDLE);
         b.networks
             .retain(|_, c| c.packets.last.elapsed() < CLIENT_IDLE);
+        b.prefixes
+            .retain(|_, c| c.packets.last.elapsed() < CLIENT_IDLE);
+        b.intros.retain(|_, c| c.last.elapsed() < CLIENT_IDLE);
+        b.unreachable.retain(|_, c| c.last.elapsed() < CLIENT_IDLE);
     }
 }
 
@@ -618,7 +1001,7 @@ mod tests {
         }
         let intros = node.intros.lock();
         assert_eq!(
-            intros.keys().filter(|k| k.0 == [7; 32]).count(),
+            intros.requests.keys().filter(|k| k.0 == [7; 32]).count(),
             MAX_INTROS_PER_CLIENT
         );
         drop(intros);
@@ -641,6 +1024,7 @@ mod tests {
         assert_eq!(
             node.intros
                 .lock()
+                .requests
                 .values()
                 .filter(|i| i.network == attacker)
                 .count(),
@@ -657,6 +1041,7 @@ mod tests {
         let in_prefix = node
             .intros
             .lock()
+            .requests
             .values()
             .filter(|i| i.prefix == crate::rate::prefix_of("2001:db8:1::1".parse().unwrap()))
             .count();
@@ -690,7 +1075,10 @@ mod tests {
         assert!(node.intros.lock().len() <= MAX_PENDING_INTROS);
         assert!(!node.match_intro([4; 32], [5; 32], "192.0.2.4".parse().unwrap()));
         assert!(
-            node.intros.lock().contains_key(&([4; 32], [5; 32])),
+            node.intros
+                .lock()
+                .requests
+                .contains_key(&([4; 32], [5; 32])),
             "a newcomer was refused by a full table"
         );
         assert!(
@@ -715,6 +1103,119 @@ mod tests {
             ok(3, net_b),
             4,
             "other network: only the total budget is left"
+        );
+    }
+
+    /// One IPv6 /48 spread over many /64s gets its prefix budget, not the node's, and a
+    /// client elsewhere keeps being relayed.
+    #[test]
+    fn one_prefix_cannot_take_the_node_budget() {
+        let node = RelayNode::new(RelayLimits::default(), None);
+        let legit_net: IpAddr = "198.51.100.7".parse().unwrap();
+        let (mut attacker_ok, mut legit_ok) = (0u64, 0u32);
+        let start = Instant::now();
+        for i in 0..200_000u32 {
+            let n = u16::try_from(i % 32).unwrap();
+            let mut key = [0xbb; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            let net = network_of(IpAddr::from([0x2a00, 0xdead, 0, n, 0, 0, 0, 1]));
+            attacker_ok += u64::from(node.charge(key, net, 64));
+            if i % 500 == 0 {
+                legit_ok += u32::from(node.charge([0x11; 32], legit_net, 64));
+            }
+        }
+        // Its burst plus its rate for the time the loop took; the node's alone is 10 000.
+        let allowed = 1_600.0 + 8_000.0 * start.elapsed().as_secs_f64() + 50.0;
+        #[allow(clippy::cast_precision_loss)]
+        let got = attacker_ok as f64;
+        assert!(
+            got <= allowed,
+            "{attacker_ok} frames for one /48 (at most {allowed})"
+        );
+        assert_eq!(legit_ok, 400, "the other client was starved");
+    }
+
+    /// A congested node sheds the prefixes that used most of their own burst first.
+    #[test]
+    fn a_congested_node_sheds_heavy_prefixes_first() {
+        let limits = RelayLimits::default()
+            .total_packet_rate(0.0, 100.0)
+            .prefix_packet_rate(0.0, 90.0);
+        let node = RelayNode::new(limits, None);
+        let heavy: IpAddr = "2001:db8:1::1".parse().unwrap();
+        let light: IpAddr = "198.51.100.9".parse().unwrap();
+        let mut heavy_ok = 0;
+        for i in 0..200u8 {
+            heavy_ok += u32::from(node.charge([i; 32], network_of(heavy), 10));
+        }
+        // Shed once the node is down to a quarter of its burst, short of its own 90.
+        assert!(heavy_ok <= 76, "{heavy_ok}");
+        assert!(
+            (0..10).all(|_| node.charge([0x77; 32], light, 10)),
+            "a light prefix was shed"
+        );
+    }
+
+    /// Introduction requests are budgeted per client, and one costs a look at a few
+    /// scopes however full the table is.
+    #[test]
+    fn introduction_requests_are_budgeted_and_cheap() {
+        let node = RelayNode::new(RelayLimits::default(), None);
+        let asked = (0..100).filter(|_| node.may_ask_intro([5; 32])).count();
+        assert_eq!(asked, usize::try_from(INTRO_BURST as u32).unwrap());
+        let time = |node: &RelayNode, base: u32| {
+            let start = Instant::now();
+            for i in 0..2_000u32 {
+                let mut key = [0xaa; 32];
+                key[..4].copy_from_slice(&(base + i).to_be_bytes());
+                let net =
+                    IpAddr::from([0x2a00, 1, 0, u16::try_from(i % 4_096).unwrap(), 0, 0, 0, 1]);
+                node.match_intro(key, [7; 32], net);
+            }
+            start.elapsed()
+        };
+        let empty = RelayNode::new(RelayLimits::default(), None);
+        let cold = time(&empty, 0);
+        for p in 0..64u16 {
+            for i in 0..64u16 {
+                let net = IpAddr::from([0x2001, p, 0, i, 0, 0, 0, 1]);
+                let mut key = [0u8; 32];
+                key[..2].copy_from_slice(&p.to_be_bytes());
+                key[2..4].copy_from_slice(&i.to_be_bytes());
+                node.match_intro(key, [201; 32], net);
+            }
+        }
+        assert_eq!(node.intros.lock().len(), MAX_PENDING_INTROS);
+        let full = time(&node, 1 << 20);
+        assert!(full < cold * 8, "full table {full:?} vs empty {cold:?}");
+    }
+
+    /// Carrier-grade NAT: one IPv4 address holding many sessions is not the first to go
+    /// when a full table makes room, and has a session cap of its own.
+    #[test]
+    fn an_ipv4_address_weighs_less_than_a_site() {
+        let node = RelayNode::new(RelayLimits::default(), None);
+        let cgnat: std::net::SocketAddr = "203.0.113.1:1".parse().unwrap();
+        for port in 0..64u16 {
+            node.track_session(PeerAddr::Direct(std::net::SocketAddr::new(
+                cgnat.ip(),
+                1000 + port,
+            )));
+        }
+        for i in 0..16u16 {
+            let a = std::net::SocketAddr::new(IpAddr::from([0x2001, 0xdb8, 9, i, 0, 0, 0, 1]), 1);
+            node.track_session(PeerAddr::Direct(a));
+        }
+        let newcomer: std::net::SocketAddr = "198.51.100.1:5".parse().unwrap();
+        let doomed = node.sessions_to_evict(newcomer, 80, |_| Some(0));
+        assert_eq!(doomed.len(), 1);
+        assert!(
+            doomed[0].direct().is_some_and(|a| a.is_ipv6()),
+            "the shared IPv4 address paid: {doomed:?}"
+        );
+        assert!(
+            node.sessions_to_evict(cgnat, 10_000, |_| Some(0))
+                .is_empty()
         );
     }
 }

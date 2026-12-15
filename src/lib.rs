@@ -1202,6 +1202,14 @@ impl Inner {
                 relay::RELAYED_HANDSHAKES_PER_SEC,
                 relay::RELAYED_HANDSHAKES_PER_SEC,
             )),
+            #[cfg(feature = "security")]
+            relayed_hs_per_peer: parking_lot::Mutex::new(
+                rate::RateLimiter::new(
+                    relay::RELAYED_HANDSHAKES_PER_PEER,
+                    relay::RELAYED_HANDSHAKES_PER_PEER * 2.0,
+                )
+                .capped(crate::engine::MAX_HINT_KEYS),
+            ),
             #[cfg(feature = "relay")]
             relay: config
                 .relay

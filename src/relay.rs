@@ -1,9 +1,9 @@
 //! Relayed sessions and hole punching, client side.
 //!
 //! A client with a secure session to a relay node R can open a session to the peer with
-//! static key `T` *through* R.  The two ends run an ordinary Noise XX handshake and then
-//! exchange ordinary `Secure` frames; those wire bytes travel opaque inside the client's
-//! own sessions with R:
+//! static key `T` *through* R.  The two ends run an ordinary Noise IK handshake (the dialer
+//! knows `T`) and then exchange ordinary `Secure` frames; those wire bytes travel opaque
+//! inside the client's own sessions with R:
 //!
 //! ```text
 //! A ──Secure_AR(Via { to: T, inner })──► R ──Secure_RB(ViaFrom { from: A, inner })──► B
@@ -56,6 +56,10 @@ pub(crate) const CHALLENGE_RETRY: Duration = Duration::from_millis(250);
 pub(crate) const CHALLENGE_LIFETIME: Duration = Duration::from_secs(5);
 /// Relayed handshake initiations accepted per second from one relay.
 pub(crate) const RELAYED_HANDSHAKES_PER_SEC: f64 = 20.0;
+
+/// Relayed handshake initiations accepted per second from one relayed peer (relay and
+/// key): a rekey with its retransmits needs a handful.
+pub(crate) const RELAYED_HANDSHAKES_PER_PEER: f64 = 5.0;
 
 /// `true` for frames that only make sense between a relay node and its direct clients.
 pub(crate) fn is_relay_frame(frame: &Frame) -> bool {
@@ -188,15 +192,23 @@ async fn open_via_from(
             if crate::handshake::refused(engine, step, &payload) {
                 return None;
             }
-            // Each relayed msg1 costs us key exchanges; bound them per relay.
+            // Each relayed msg1 costs us key exchanges.  The relay vouches for the sender's
+            // key, so each relayed peer has a budget of its own: one client flooding
+            // through a relay cannot starve the rekeys of the others.  Peers we have no
+            // session or handshake with also share one budget per relay, which bounds
+            // what a relay inventing keys can cost.
             let PeerAddr::Relayed { relay, .. } = handle else {
                 return None;
             };
-            if crate::handshake::is_initiation(step)
-                && !engine.relayed_hs_limiter.lock().allow(relay.ip())
-            {
-                engine.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
-                return None;
+            if crate::handshake::is_initiation(step) {
+                let known = engine.peers.get(&handle).is_some_and(|p| p.has_channel())
+                    || engine.pending.lock().contains_key(&handle);
+                let allowed = engine.relayed_hs_per_peer.lock().allow(handle)
+                    && (known || engine.relayed_hs_limiter.lock().allow(relay.ip()));
+                if !allowed {
+                    engine.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
             }
             engine::handle_handshake(step, version, &payload, handle, engine).await;
             None
@@ -341,12 +353,16 @@ fn request_intro(engine: &Arc<EngineInner>, peer: &PeerState, cooldown: Duration
 }
 
 /// How local an address is: 0 public, 1 private or link-local, 2 loopback; `None` for
-/// addresses no peer can be reached at.
+/// addresses no peer can be reached at.  An IPv4 address embedded in an IPv6 one
+/// (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4
+/// `2002::/16`) counts as the IPv4 address it reaches.
 fn locality(ip: IpAddr) -> Option<u8> {
     match ip {
         IpAddr::V4(v4) => {
-            let shared = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64; // 100.64/10
-            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+            let [first, second, ..] = v4.octets();
+            let shared = first == 100 && second & 0xc0 == 64; // 100.64/10
+            // 0/8 is "this network" and 240/4 reserved: nobody is reachable there.
+            if first == 0 || first >= 240 || v4.is_multicast() {
                 None
             } else if v4.is_loopback() {
                 Some(2)
@@ -357,20 +373,54 @@ fn locality(ip: IpAddr) -> Option<u8> {
             }
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = embedded_v4(v6) {
                 return locality(IpAddr::V4(v4));
             }
+            let segments = v6.segments();
+            let site_local = segments[0] & 0xffc0 == 0xfec0; // fec0::/10, deprecated
             if v6.is_unspecified() || v6.is_multicast() {
                 None
             } else if v6.is_loopback() {
                 Some(2)
-            } else if v6.is_unique_local() || v6.is_unicast_link_local() {
+            } else if v6.is_unique_local() || v6.is_unicast_link_local() || site_local {
                 Some(1)
             } else {
                 Some(0)
             }
         }
     }
+}
+
+/// The IPv4 address an IPv6 address carries and reaches, if it is one of the forms that
+/// embed one.
+fn embedded_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    let low = std::net::Ipv4Addr::new(
+        s[6].to_be_bytes()[0],
+        s[6].to_be_bytes()[1],
+        s[7].to_be_bytes()[0],
+        s[7].to_be_bytes()[1],
+    );
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    // IPv4-compatible `::a.b.c.d` (not `::` or `::1`, which are IPv6 themselves).
+    if s[..6].iter().all(|&x| x == 0) && !v6.is_unspecified() && !v6.is_loopback() {
+        return Some(low);
+    }
+    // NAT64: the well-known `64:ff9b::/96` and the local-use `64:ff9b:1::/48`.
+    if (s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0))
+        || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+    {
+        return Some(low);
+    }
+    // 6to4: `2002:aabb:ccdd::/48` carries a.b.c.d.
+    if s[0] == 0x2002 {
+        let [a, b] = s[1].to_be_bytes();
+        let [c, d] = s[2].to_be_bytes();
+        return Some(std::net::Ipv4Addr::new(a, b, c, d));
+    }
+    None
 }
 
 /// May we punch toward `addr`, introduced by the relay at `relay`?  Public addresses yes;
@@ -504,9 +554,9 @@ fn switch_direct(engine: &EngineInner, peer: &Arc<PeerState>, from: SocketAddr) 
         return;
     };
     if let Some(old) = previous {
-        engine.punched.remove_if(&old, |_, p| Arc::ptr_eq(p, peer));
+        engine.unpunch(old, peer);
     }
-    engine.punched.insert(from, peer.clone());
+    engine.punch(from, peer);
     tracing::info!(target: "zudp::relay", "session moved to a validated direct path");
     engine.emit(PeerEvent::PathChanged {
         addr: peer.addr(),
@@ -528,7 +578,7 @@ pub(crate) fn tick(engine: &Arc<EngineInner>, peer: &Arc<PeerState>) {
         }
         return;
     };
-    engine.punched.remove_if(&lost, |_, p| Arc::ptr_eq(p, peer));
+    engine.unpunch(lost, peer);
     tracing::info!(target: "zudp::relay", "direct path went silent — back to the relay");
     engine.emit(PeerEvent::PathChanged {
         addr: peer.addr(),
@@ -607,5 +657,29 @@ mod tests {
         assert!(!peer.begin_punch(), "two campaigns at once");
         peer.end_punch();
         assert!(peer.begin_punch());
+    }
+
+    #[test]
+    fn embedded_and_reserved_addresses_are_not_public() {
+        let public_relay = addr("198.51.100.1:7800");
+        for target in [
+            "[64:ff9b::c0a8:101]:4000",
+            "[64:ff9b::7f00:1]:4000",
+            "[64:ff9b:1::c0a8:101]:4000",
+            "[::c0a8:101]:4000",
+            "[::7f00:1]:4000",
+            "[2002:c0a8:101::1]:4000",
+            "[fec0::1]:4000",
+            "0.1.2.3:4000",
+            "240.0.0.1:4000",
+        ] {
+            assert!(
+                !punchable(addr(target), public_relay),
+                "{target} punched from a public relay"
+            );
+        }
+        for target in ["[64:ff9b::cb00:7101]:4000", "[2002:cb00:7101::1]:4000"] {
+            assert!(punchable(addr(target), public_relay), "{target} refused");
+        }
     }
 }

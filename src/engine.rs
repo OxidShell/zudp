@@ -318,7 +318,9 @@ pub(crate) struct EngineInner {
     pub unconfirmed: Mutex<crate::unconfirmed::Unconfirmed>,
     /// Punched direct address → the relayed peer whose traffic now arrives from it.
     #[cfg(feature = "security")]
-    pub punched: DashMap<SocketAddr, Arc<PeerState>>,
+    /// Several relayed sessions may be punched to one address (two peers behind one NAT
+    /// mapping, or one peer through two relays), so each address keeps all of them.
+    pub punched: DashMap<SocketAddr, Vec<Arc<PeerState>>>,
     /// Relayed frames dropped because the relay's sender claim did not match the session.
     pub dropped_forged: AtomicU64,
     /// Noise XX initiations ignored because this socket only accepts IK.
@@ -336,6 +338,9 @@ pub(crate) struct EngineInner {
     /// Budget for relayed handshake initiations per relay IP.
     #[cfg(feature = "security")]
     pub relayed_hs_limiter: Mutex<crate::rate::RateLimiter>,
+    /// Budget for relayed handshake initiations per relayed peer (relay and key).
+    #[cfg(feature = "security")]
+    pub relayed_hs_per_peer: Mutex<crate::rate::RateLimiter<PeerAddr>>,
     /// Relay node state; `Some` when built with [`crate::Zudp::relay_node`].
     #[cfg(feature = "relay")]
     pub relay: Option<crate::relay::node::RelayNode>,
@@ -479,6 +484,12 @@ impl EngineInner {
         }
         #[cfg(feature = "security")]
         {
+            #[cfg(feature = "relay")]
+            if let Some(node) = &self.relay
+                && old.has_channel()
+            {
+                node.untrack_session(old.addr());
+            }
             if let Some(key) = old.remote_static_key()
                 && self
                     .by_key
@@ -491,9 +502,27 @@ impl EngineInner {
                 }
             }
             if let Some(direct) = old.direct_path() {
-                self.punched.remove_if(&direct, |_, p| Arc::ptr_eq(p, old));
+                self.unpunch(direct, old);
             }
         }
+    }
+
+    /// `peer`'s traffic now goes straight to `addr`.
+    #[cfg(feature = "security")]
+    pub fn punch(&self, addr: SocketAddr, peer: &Arc<PeerState>) {
+        let mut entry = self.punched.entry(addr).or_default();
+        if !entry.iter().any(|p| Arc::ptr_eq(p, peer)) {
+            entry.push(peer.clone());
+        }
+    }
+
+    /// `peer`'s traffic no longer goes straight to `addr`.
+    #[cfg(feature = "security")]
+    pub fn unpunch(&self, addr: SocketAddr, peer: &Arc<PeerState>) {
+        if let Some(mut entry) = self.punched.get_mut(&addr) {
+            entry.retain(|p| !Arc::ptr_eq(p, peer));
+        }
+        self.punched.remove_if(&addr, |_, peers| peers.is_empty());
     }
 
     /// `old`, at `addr`, is gone for `reason`: tell its connection and every listener.
@@ -1522,6 +1551,13 @@ fn migrate_peer(
     tracing::info!(target: "zudp::engine", "peer address migrated");
     tracing::debug!(target: "zudp::engine", old = %old_addr, new = %to, "migration");
     peer.migrate_to(to);
+    #[cfg(feature = "relay")]
+    if let Some(node) = &inner.relay
+        && peer.has_channel()
+    {
+        node.untrack_session(old_addr);
+        node.track_session(to);
+    }
     inner
         .peers
         .remove_if(&old_addr, |_, p| Arc::ptr_eq(p, peer));
@@ -1838,6 +1874,7 @@ fn run_background(
     {
         inner.hint_limiter.lock().tick_prune();
         inner.relayed_hs_limiter.lock().tick_prune();
+        inner.relayed_hs_per_peer.lock().tick_prune();
     }
 }
 
@@ -2108,6 +2145,10 @@ fn index_session(
     match (addr, key) {
         (PeerAddr::Direct(_), Some(key)) => {
             inner.by_key.insert(key, peer.clone());
+            #[cfg(feature = "relay")]
+            if let Some(node) = &inner.relay {
+                node.track_session(addr);
+            }
         }
         (PeerAddr::Relayed { .. }, _) => crate::relay::auto_punch(inner, peer),
         (PeerAddr::Direct(_), None) => {}
@@ -2251,32 +2292,11 @@ fn limit_sessions(inner: &EngineInner, addr: PeerAddr) {
             let _ = direct;
             #[cfg(feature = "relay")]
             if let Some(node) = &inner.relay {
-                use crate::rate::{network_of, prefix_of};
-                let (per_network, per_prefix) = node.session_caps();
-                let network = network_of(direct.ip());
-                let prefix = prefix_of(direct.ip());
-                let in_network =
-                    |p: &PeerAddr| p.direct().is_some_and(|a| network_of(a.ip()) == network);
-                let in_prefix =
-                    |p: &PeerAddr| p.direct().is_some_and(|a| prefix_of(a.ip()) == prefix);
-                let mut evicted = inner.evict_lru(addr, per_network, in_network);
-                evicted |= inner.evict_lru(addr, per_prefix, in_prefix);
-                if inner.peers.len() >= inner.config.max_peers {
-                    let heaviest = crate::rate::heaviest_prefixes(
-                        inner
-                            .peers
-                            .iter()
-                            .filter_map(|r| r.key().direct())
-                            .map(|a| prefix_of(a.ip())),
-                        prefix,
-                    );
-                    let in_heaviest = |p: &PeerAddr| {
-                        p.direct()
-                            .is_some_and(|a| heaviest.contains(&prefix_of(a.ip())))
-                    };
-                    evicted |= inner.evict_lru(addr, 1, in_heaviest);
-                }
-                if evicted {
+                let doomed = node.sessions_to_evict(direct, inner.config.max_peers, |p| {
+                    inner.peers.get(p).map(|r| r.value().seen_at())
+                });
+                for victim in doomed {
+                    inner.evict(victim, addr);
                     node.session_evicted();
                 }
             }
@@ -2922,10 +2942,11 @@ pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index
     let direct = inner.peers.get(&from).map(|r| r.value().clone());
     let punched = from
         .direct()
-        .and_then(|addr| inner.punched.get(&addr).map(|r| r.value().clone()));
-    let Some(peer) = [direct, punched]
+        .and_then(|addr| inner.punched.get(&addr).map(|r| r.value().clone()))
+        .unwrap_or_default();
+    let Some(peer) = direct
         .into_iter()
-        .flatten()
+        .chain(punched)
         .find(|p| p.uses_remote_index(index))
     else {
         return;

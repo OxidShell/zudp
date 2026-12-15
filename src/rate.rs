@@ -22,31 +22,6 @@ pub(crate) fn prefix_of(ip: IpAddr) -> IpAddr {
     masked(ip, 48)
 }
 
-/// The prefixes a full table makes room in when `newcomer`'s prefix wants a slot, given
-/// the prefix of every entry: `newcomer`'s own when it is at least as heavy as any other
-/// (it pays for its own growth), otherwise every prefix tied for the most entries — the
-/// caller then evicts the least recently used entry among them, so ties never fall on a
-/// long-lived entry at random.
-#[cfg(any(feature = "relay", test))]
-pub(crate) fn heaviest_prefixes(
-    entries: impl Iterator<Item = IpAddr>,
-    newcomer: IpAddr,
-) -> Vec<IpAddr> {
-    let mut counts: HashMap<IpAddr, usize> = HashMap::new();
-    for prefix in entries {
-        *counts.entry(prefix).or_default() += 1;
-    }
-    let max = counts.values().copied().max().unwrap_or(0);
-    if counts.get(&newcomer).copied().unwrap_or(0) >= max {
-        return vec![newcomer];
-    }
-    counts
-        .into_iter()
-        .filter(|&(_, n)| n == max)
-        .map(|(prefix, _)| prefix)
-        .collect()
-}
-
 fn masked(ip: IpAddr, bits: u32) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
@@ -243,20 +218,5 @@ mod tests {
             "refilled buckets were not forgotten"
         );
         assert!(limiter.tracked() <= 2, "{}", limiter.tracked());
-    }
-
-    #[test]
-    fn heaviest_prefixes_break_ties_together() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        let (a, b, c) = (ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3"));
-        assert_eq!(heaviest_prefixes([a, a, b].into_iter(), c), vec![a]);
-        assert_eq!(
-            heaviest_prefixes([a, a, b].into_iter(), a),
-            vec![a],
-            "pays itself"
-        );
-        let mut tied = heaviest_prefixes([a, a, b, b, c].into_iter(), c);
-        tied.sort();
-        assert_eq!(tied, vec![a, b]);
     }
 }

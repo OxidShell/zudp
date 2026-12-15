@@ -1026,3 +1026,57 @@ async fn revoking_a_relayed_key_closes_its_session() {
         );
     }
 }
+
+/// One relay client that may reach a victim replays its own relayed first message as fast
+/// as its relay budget allows (modelled with the tap: copies claimed from its own key, so
+/// the relay stays honest).  The victim's other relayed sessions keep rekeying.
+#[tokio::test]
+async fn a_relay_client_flooding_handshakes_does_not_starve_other_rekeys() {
+    let (relay, relay_addr, _) = relay(RelayLimits::default()).await;
+    let cfg = || lo().punching(false).rekey_after(Duration::from_secs(2));
+    let (l, l_key) = client(cfg(), relay_addr).await;
+    let (mut v, v_key) = client(cfg(), relay_addr).await;
+    let (m, m_key) = client(
+        lo().punching(false)
+            .handshake_timeout(Duration::from_millis(300)),
+        relay_addr,
+    )
+    .await;
+    let to_v = l.connect_via(relay_addr, v_key).await.unwrap();
+
+    // First messages the flooder sent, by target.
+    type Stored = Arc<Mutex<Vec<([u8; 32], Bytes)>>>;
+    let stored: Stored = Arc::default();
+    let st = stored.clone();
+    let tap: RelayTap = Arc::new(move |from, to, inner: &Bytes| {
+        let is_msg1 = inner.len() >= 3
+            && inner[inner.len() - 1] == 0x09
+            && matches!(inner[inner.len() - 3], 1 | 4);
+        let mut out = Vec::new();
+        if *from == m_key && is_msg1 {
+            st.lock().push((*to, inner.clone()));
+        }
+        for (t, msg1) in st.lock().iter() {
+            if t == to {
+                out.extend((0..60).map(|_| (m_key, msg1.clone())));
+            }
+        }
+        out.push((*from, inner.clone()));
+        out
+    });
+    relay.set_relay_tap(Some(tap));
+    let _ = m.connect_via(relay_addr, v_key).await;
+    let _ = m.connect_via(relay_addr, l_key).await;
+    // Past two key lifetimes (3 s each).
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    l.send(b"after rekey".to_vec(), to_v).await.unwrap();
+    let got = timeout(Duration::from_secs(2), v.recv())
+        .await
+        .expect("the session died")
+        .unwrap();
+    assert_eq!(got.msg, b"after rekey");
+    assert!(
+        v.engine_stats().dropped_rate_limited > 0,
+        "the flood was not even charged"
+    );
+}
