@@ -2500,7 +2500,7 @@ fn drain_all_streams(
         else {
             continue;
         };
-        let before = (rx.held(), rx.frag.open());
+        let before = rx.held();
         deliver_ready(
             rx,
             &peer,
@@ -2509,9 +2509,9 @@ fn drain_all_streams(
             inbound_tx,
             &inner.delivery_stalled,
         );
-        peer.track_recv_held(before.0, rx.held());
-        peer.track_assemblies(before.1, rx.frag.open());
-        held.push((before.0, rx.held()));
+        // `deliver_ready` counts the assemblies it opens and completes itself.
+        peer.track_recv_held(before, rx.held());
+        held.push((before, rx.held()));
         armed.push(((addr, stream_id), rx.plan(now, probe_timeout(&peer), false)));
     }
     for (before, after) in held {
@@ -2572,7 +2572,7 @@ async fn ingest_reliable(
             slot.insert(fresh())
         }
     };
-    let before = (rx.held(), rx.frag.open());
+    let before = rx.held();
     // Until a plain-mode peer's session is known, its frames may belong to a previous
     // incarnation of the remote, so only accept the very next one: nothing stale gets
     // buffered and nothing gets NACKed from a sender that is about to reset.
@@ -2600,8 +2600,8 @@ async fn ingest_reliable(
         &inner.delivery_stalled,
     );
     let after = rx.held();
-    peer.track_recv_held(before.0, after);
-    peer.track_assemblies(before.1, rx.frag.open());
+    // `deliver_ready` counts the assemblies it opens and completes itself.
+    peer.track_recv_held(before, after);
     if ingested.accepted {
         rx.timers.reopened = None;
     }
@@ -2613,7 +2613,7 @@ async fn ingest_reliable(
         Some(ingested.missing)
     };
     let due = rx.plan(now, probe_timeout(peer), ingested.duplicate);
-    recv_states.track(before.0 + stale, after);
+    recv_states.track(before + stale, after);
     recv_states.arm((from, stream_id), due);
     if let Some(seqs) = nack {
         send_control(inner, from, Frame::Nack { stream_id, seqs }).await;

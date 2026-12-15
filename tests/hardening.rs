@@ -59,6 +59,35 @@ async fn conflicting_fragment_totals_on_a_plain_socket_are_dropped() {
     .await;
 }
 
+/// Incomplete messages are counted once against the peer's limit of open assemblies: a
+/// peer with half of them open still gets its next fragmented message through.
+#[tokio::test]
+async fn open_assemblies_are_counted_once_per_peer() {
+    let mut server: Socket = lo().port(0).listen().await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let raw = UdpSocket::bind((LO, 0)).await.unwrap();
+    // 128 messages left incomplete over two streams (64 per stream at most).
+    for stream in 1..=2u16 {
+        for i in 0..64u32 {
+            let seq = u64::from(i) + 1;
+            let wire = fragment(b"x", u32::from(stream) << 16 | i, 2, 0, seq, stream);
+            raw.send_to(&wire, addr).await.unwrap();
+        }
+    }
+    // `Vec<u8>` on the wire: its length, then its bytes.
+    raw.send_to(&fragment(b"\x05he", 9, 2, 0, 1, 3), addr)
+        .await
+        .unwrap();
+    raw.send_to(&fragment(b"llo", 9, 2, 1, 2, 3), addr)
+        .await
+        .unwrap();
+    let pkt = timeout(Duration::from_secs(2), server.recv())
+        .await
+        .expect("a fragmented message was refused an assembly")
+        .unwrap();
+    assert_eq!(pkt.msg, b"hello");
+}
+
 #[cfg(feature = "security")]
 mod secure {
     use super::*;
