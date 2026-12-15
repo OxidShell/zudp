@@ -125,6 +125,23 @@ loop {
 }
 ```
 
+Each socket receives into its own buffers: by default 16 slots of 64 KiB (UDP GRO on Linux)
+and 256 KiB arenas the datagrams are copied into, plus up to 3 decrypting threads
+(`decrypt_threads`, one per core up to 4 including the receive task). That is about 1.3 MiB
+of heap per socket, touched only as traffic fills it. A memory-limited process, such as a
+mobile VPN extension, can pick `RecvBufferSizes::compact()` (4 slots of 2 KiB, 32 KiB
+arenas, no GRO) and one decrypt thread, about 0.1 MiB and no extra threads, for some more
+CPU per datagram under load:
+
+```rust
+use std::num::NonZeroUsize;
+use zudp::{RecvBufferSizes, Zudp};
+
+let builder = Zudp::default()
+    .recv_buffers(RecvBufferSizes::compact())
+    .decrypt_threads(NonZeroUsize::MIN);
+```
+
 Reliable streams are meant for control traffic next to it: TCP inside a reliable stream
 stalls under loss. A large reliable message leaves the same way: its fragments are sealed
 back to back and handed to the kernel a run at a time (a 1 MB message is about 20 segmented

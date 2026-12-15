@@ -582,7 +582,7 @@ async fn run(
 
     // Local recv socket; replaced in-place when the socket is rebound.
     let mut recv_sock = inner.get_socket();
-    let mut recv_bufs = socket::RecvBuffers::default();
+    let mut recv_bufs = socket::RecvBuffers::new(inner.config.recv_buffers);
     let mut datagrams: Vec<(BytesMut, SocketAddr)> = Vec::new();
     let mut batch: Vec<(Received, SocketAddr)> = Vec::new();
     #[cfg(feature = "security")]
@@ -725,6 +725,7 @@ async fn rebind_socket(inner: &Arc<EngineInner>) -> Result<RawSocket, crate::Err
     let mut new_sock = RawSocket::bind(
         SocketAddr::new(old_local.ip(), 0),
         inner.config.fragmentation,
+        inner.config.recv_buffers.gro(),
     )
     .await?;
     new_sock.adopt_blocklist(&inner.get_socket());

@@ -92,7 +92,7 @@ pub use relay::node::RelayTap;
 pub use relay::node::{RelayLimits, RelayPolicy};
 #[cfg(feature = "security")]
 pub use security::{Cipher, Keypair, ReplayWindow};
-pub use socket::Fragmentation;
+pub use socket::{Fragmentation, RecvBufferSizes};
 
 /// Raw byte passthrough codec: zudp treats the payload as opaque bytes.
 ///
@@ -488,6 +488,8 @@ pub struct Config {
     /// Offer AES-256-GCM in handshakes when the CPU runs it in hardware.
     #[cfg(feature = "security")]
     pub(crate) aes_gcm: bool,
+    /// The socket's receive buffers (see [`Zudp::recv_buffers`]).
+    pub(crate) recv_buffers: RecvBufferSizes,
     /// Threads that open the Secure frames of a large receive batch (see
     /// [`Zudp::decrypt_threads`]).
     #[cfg(feature = "security")]
@@ -576,6 +578,7 @@ impl Default for Config {
             relay: None,
             #[cfg(feature = "relay")]
             relay_policy: None,
+            recv_buffers: RecvBufferSizes::default(),
             max_peers: 1_024,
             max_pps_per_ip: 1_000.0,
             sent_buffer_frames: 1_024,
@@ -844,6 +847,19 @@ impl Zudp {
         self
     }
 
+    /// The socket's receive buffers (default: [`RecvBufferSizes::default`], 16 slots of
+    /// 64 KiB with UDP GRO and 256 KiB arenas).
+    ///
+    /// The defaults favour throughput.  A memory-limited process (a mobile VPN extension)
+    /// can pass [`RecvBufferSizes::compact`], about 40 KiB instead of about 1.3 MiB, and one
+    /// decrypt thread ([`decrypt_threads`](Self::decrypt_threads)), which starts no
+    /// threads of its own.
+    #[must_use]
+    pub fn recv_buffers(mut self, sizes: RecvBufferSizes) -> Self {
+        self.config.recv_buffers = sizes.clamped();
+        self
+    }
+
     /// Threads that decrypt received frames when traffic is heavy (default: one per core,
     /// at most 4).
     ///
@@ -1087,7 +1103,7 @@ impl Drop for Inner {
 impl Inner {
     async fn new(config: Config) -> Result<(Arc<Self>, mpsc::Receiver<Inbound>), Error> {
         let addr = SocketAddr::new(config.bind_ip, config.port);
-        let socket = RawSocket::bind(addr, config.fragmentation).await?;
+        let socket = RawSocket::bind(addr, config.fragmentation, config.recv_buffers.gro()).await?;
         let config = Arc::new(config);
         let engine = Arc::new(EngineInner {
             socket: RwLock::new(socket),

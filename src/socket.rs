@@ -12,21 +12,75 @@ use parking_lot::RwLock;
 use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use tokio::{io::Interest, net::UdpSocket};
 
-/// Largest datagram a receive can return.
-const RECV_BUF_LEN: usize = 65_536;
+/// Most receive slots one system call can fill.
+const MAX_RECV_SLOTS: usize = quinn_udp::BATCH_SIZE;
 
-/// Size of one receive arena.  Datagrams are copied back to back into it and handed out
-/// as slices of the same allocation, so a datagram costs a fraction of an allocation
-/// instead of one of its own; an arena is freed once every datagram in it is.
-const RECV_ARENA_LEN: usize = 4 * RECV_BUF_LEN;
+/// Slot size from which UDP GRO stays on: a coalesced receive is up to 64 KiB.
+const GRO_SLOT_LEN: usize = 65_536;
 
-/// Receive buffers filled per system call (`recvmmsg` where available).  With UDP GRO each
-/// one may hold up to 64 KiB of coalesced datagrams from one sender.
-const RECV_SLOTS: usize = if quinn_udp::BATCH_SIZE < 16 {
-    quinn_udp::BATCH_SIZE
-} else {
-    16
-};
+/// Smallest receive slot: the IPv6 minimum MTU.
+const MIN_SLOT_LEN: usize = 1_280;
+
+/// The receive buffers of one socket: how many datagrams (or GRO trains) one system call
+/// takes, how large each may be, and the arenas received datagrams are copied into.
+///
+/// Set with [`Zudp::recv_buffers`](crate::Zudp::recv_buffers).  The default suits a
+/// desktop or server data plane: 16 slots of 64 KiB (1 MiB, touched only as traffic fills
+/// it) with UDP GRO on Linux, and 256 KiB arenas.  Memory-limited processes, such as an iOS
+/// packet tunnel extension, can use [`RecvBufferSizes::compact`]: 4 slots of 2 KiB and
+/// 32 KiB arenas, about 40 KiB, at the cost of one datagram per slot (no GRO) and more
+/// system calls under load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecvBufferSizes {
+    /// Slots filled per system call (`recvmmsg` where available); at most
+    /// `quinn_udp::BATCH_SIZE` (32 on Linux, 1 where there is no batched receive).
+    pub slots: usize,
+    /// Bytes per slot, from 1 280 to 65 536.  It must hold the largest datagram a peer
+    /// sends (its MTU); a longer one is cut short and dropped.  Below 65 536, UDP GRO is
+    /// turned off, as a coalesced receive could not fit.
+    pub slot_size: usize,
+    /// Bytes per arena.  Received datagrams are copied back to back into an arena and
+    /// handed out as slices of it, so a datagram costs a fraction of an allocation; an
+    /// arena is freed once every datagram carved out of it is, so a message the
+    /// application holds keeps its arena alive.
+    pub arena_size: usize,
+}
+
+impl Default for RecvBufferSizes {
+    fn default() -> Self {
+        Self {
+            slots: 16,
+            slot_size: GRO_SLOT_LEN,
+            arena_size: 4 * GRO_SLOT_LEN,
+        }
+    }
+}
+
+impl RecvBufferSizes {
+    /// Small buffers for memory-limited processes: 4 slots of 2 KiB, 32 KiB arenas.
+    #[must_use]
+    pub const fn compact() -> Self {
+        Self {
+            slots: 4,
+            slot_size: 2_048,
+            arena_size: 32 * 1_024,
+        }
+    }
+
+    /// The sizes in their valid ranges.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            slots: self.slots.clamp(1, MAX_RECV_SLOTS),
+            slot_size: self.slot_size.clamp(MIN_SLOT_LEN, GRO_SLOT_LEN),
+            arena_size: self.arena_size.max(1),
+        }
+    }
+
+    /// Whether receives may coalesce datagrams (UDP GRO).
+    pub(crate) fn gro(self) -> bool {
+        self.slot_size >= GRO_SLOT_LEN
+    }
+}
 
 /// Largest payload one segmented send may carry: the UDP length field is 16 bits.
 const MAX_SEGMENTED_BYTES: usize = 64_000;
@@ -127,33 +181,45 @@ pub struct RawSocket {
 
 /// Reusable receive buffers for [`RawSocket::recv_batch`], owned by the receive loop.
 pub struct RecvBuffers {
-    /// [`RECV_SLOTS`] slots of [`RECV_BUF_LEN`] bytes, filled by one system call.
+    /// `count` slots of `slot_len` bytes, filled by one system call.
     slots: Box<[u8]>,
-    meta: [RecvMeta; RECV_SLOTS],
+    slot_len: usize,
+    count: usize,
+    meta: [RecvMeta; MAX_RECV_SLOTS],
     arena: Arena,
 }
 
-impl Default for RecvBuffers {
-    fn default() -> Self {
+impl RecvBuffers {
+    pub fn new(sizes: RecvBufferSizes) -> Self {
+        let sizes = sizes.clamped();
         Self {
-            slots: vec![0; RECV_SLOTS * RECV_BUF_LEN].into_boxed_slice(),
-            meta: [RecvMeta::default(); RECV_SLOTS],
-            arena: Arena(BytesMut::new()),
+            slots: vec![0; sizes.slots * sizes.slot_size].into_boxed_slice(),
+            slot_len: sizes.slot_size,
+            count: sizes.slots,
+            meta: [RecvMeta::default(); MAX_RECV_SLOTS],
+            arena: Arena {
+                buf: BytesMut::new(),
+                len: sizes.arena_size,
+            },
         }
     }
 }
 
 /// Where received datagrams are copied to be handed out.
-struct Arena(BytesMut);
+struct Arena {
+    buf: BytesMut,
+    /// Bytes of each new arena.
+    len: usize,
+}
 
 impl Arena {
     /// A copy of `datagram` the caller owns, carved out of the current arena.
     fn copy_of(&mut self, datagram: &[u8]) -> BytesMut {
-        if self.0.capacity() < datagram.len() {
-            self.0 = BytesMut::with_capacity(RECV_ARENA_LEN.max(datagram.len()));
+        if self.buf.capacity() < datagram.len() {
+            self.buf = BytesMut::with_capacity(self.len.max(datagram.len()));
         }
-        self.0.extend_from_slice(datagram);
-        self.0.split()
+        self.buf.extend_from_slice(datagram);
+        self.buf.split()
     }
 }
 
@@ -203,6 +269,7 @@ impl RawSocket {
     pub async fn bind(
         addr: SocketAddr,
         fragmentation: Fragmentation,
+        gro: bool,
     ) -> Result<Self, crate::Error> {
         let sock = socket2::Socket::new(
             socket2::Domain::for_address(addr),
@@ -222,6 +289,14 @@ impl RawSocket {
         let std_sock = {
             let sock = socket2::Socket::from(std_sock);
             fragmentation.apply(&sock, addr)?;
+            // Turned on by `UdpSocketState::new` where the kernel has it; a slot smaller
+            // than a coalesced receive needs it off.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if !gro {
+                unix::set_int(&sock, libc::SOL_UDP, libc::UDP_GRO, 0)?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = gro;
             std::net::UdpSocket::from(sock)
         };
         Ok(Self {
@@ -366,22 +441,27 @@ impl RawSocket {
         bufs: &mut RecvBuffers,
         out: &mut Vec<(BytesMut, SocketAddr)>,
     ) -> Result<(), std::io::Error> {
-        let RecvBuffers { slots, meta, arena } = bufs;
+        let RecvBuffers {
+            slots,
+            slot_len,
+            count,
+            meta,
+            arena,
+        } = bufs;
+        let (slot_len, count) = (*slot_len, *count);
         loop {
             let received = self.inner.async_io(Interest::READABLE, || {
-                let mut chunks = slots.chunks_mut(RECV_BUF_LEN);
-                let mut iovs: [std::io::IoSliceMut<'_>; RECV_SLOTS] = std::array::from_fn(|_| {
-                    std::io::IoSliceMut::new(
-                        chunks
-                            .next()
-                            .expect("invariant: slots hold RECV_SLOTS chunks"),
-                    )
-                });
-                self.state.recv((&*self.inner).into(), &mut iovs, meta)
+                let mut chunks = slots.chunks_mut(slot_len);
+                let mut iovs: [std::io::IoSliceMut<'_>; MAX_RECV_SLOTS] =
+                    std::array::from_fn(|_| {
+                        std::io::IoSliceMut::new(chunks.next().unwrap_or_default())
+                    });
+                let (iovs, meta) = (&mut iovs[..count], &mut meta[..count]);
+                self.state.recv((&*self.inner).into(), iovs, meta)
             });
-            let count = received.await?;
+            let received = received.await?;
             let before = out.len();
-            for (slot, info) in slots.chunks(RECV_BUF_LEN).zip(meta.iter()).take(count) {
+            for (slot, info) in slots.chunks(slot_len).zip(meta.iter()).take(received) {
                 if self.blocked.drops(info.addr, false) {
                     continue;
                 }
@@ -589,11 +669,11 @@ pub(crate) mod win {
 mod tests {
     use std::{net::SocketAddr, time::Duration};
 
-    use super::{Fragmentation, RawSocket, RecvBuffers, unix};
+    use super::{Fragmentation, RawSocket, RecvBufferSizes, RecvBuffers, unix};
 
     async fn bound(ip: &str, fragmentation: Fragmentation) -> RawSocket {
         let addr: SocketAddr = format!("{ip}:0").parse().unwrap();
-        RawSocket::bind(addr, fragmentation).await.unwrap()
+        RawSocket::bind(addr, fragmentation, true).await.unwrap()
     }
 
     fn option(sock: &RawSocket, level: libc::c_int, name: libc::c_int) -> libc::c_int {
@@ -638,7 +718,7 @@ mod tests {
         tx.send_to(&vec![0x5a; len], rx.local_addr().unwrap())
             .await
             .unwrap();
-        let mut bufs = RecvBuffers::default();
+        let mut bufs = RecvBuffers::new(RecvBufferSizes::default());
         let mut out = Vec::new();
         tokio::time::timeout(
             Duration::from_millis(300),
@@ -646,6 +726,38 @@ mod tests {
         )
         .await
         .is_ok_and(|received| received.is_ok() && out.first().is_some_and(|(d, _)| d.len() == len))
+    }
+
+    /// Compact buffers turn UDP GRO off and still take several datagrams per call, each
+    /// whole.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn compact_buffers_receive_without_gro() {
+        let sizes = RecvBufferSizes::compact();
+        assert!(!sizes.gro());
+        let rx = RawSocket::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Fragmentation::default(),
+            sizes.gro(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(option(&rx, libc::SOL_UDP, libc::UDP_GRO), 0);
+        let tx = bound("127.0.0.1", Fragmentation::default()).await;
+        let to = rx.local_addr().unwrap();
+        for len in [1_200, 1_200, 700] {
+            tx.send_to(&vec![0x5a; len], to).await.unwrap();
+        }
+        let mut bufs = RecvBuffers::new(sizes);
+        let mut out = Vec::new();
+        while out.len() < 3 {
+            tokio::time::timeout(Duration::from_secs(1), rx.recv_batch(&mut bufs, &mut out))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let lens: Vec<usize> = out.iter().map(|(d, _)| d.len()).collect();
+        assert_eq!(lens, [1_200, 1_200, 700]);
     }
 
     /// Needs a loopback MTU below 4 000 bytes, so it runs in its own network namespace:
