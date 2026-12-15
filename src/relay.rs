@@ -235,7 +235,7 @@ async fn open_relayed_secure(
         return None;
     };
     if peer.addr() != handle {
-        tracing::warn!(target: "zudp::relay", claimed = %handle, session = %peer.addr(), "relayed frame attributed to the wrong sender — dropped");
+        tracing::warn!(target: "zudp::relay", "relayed frame attributed to the wrong sender — dropped");
         engine.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -258,7 +258,7 @@ fn on_unreachable(engine: &Arc<EngineInner>, handle: PeerAddr) {
         .get(&handle)
         .is_some_and(|p| p.direct_path().is_none());
     if on_relay && let Some(old) = engine.forget_peer(handle) {
-        tracing::info!(target: "zudp::relay", peer = %handle, "relay reports the peer unreachable");
+        tracing::info!(target: "zudp::relay", "relay reports the peer unreachable");
         engine.disconnected(&old, handle, DisconnectReason::Unreachable);
     }
 }
@@ -395,7 +395,7 @@ fn on_intro(engine: &Arc<EngineInner>, handle: PeerAddr, addr: SocketAddr) {
         return;
     }
     if !punchable(addr, relay) {
-        tracing::warn!(target: "zudp::relay", peer = %handle, %addr, "introduction to an address we will not probe");
+        tracing::warn!(target: "zudp::relay", "introduction to an address we will not probe");
         return;
     }
     if !peer.begin_punch() {
@@ -495,7 +495,7 @@ fn switch_direct(engine: &EngineInner, peer: &Arc<PeerState>, from: SocketAddr) 
         engine.punched.remove_if(&old, |_, p| Arc::ptr_eq(p, peer));
     }
     engine.punched.insert(from, peer.clone());
-    tracing::info!(target: "zudp::relay", peer = %peer.addr(), direct = %from, "session moved to a validated direct path");
+    tracing::info!(target: "zudp::relay", "session moved to a validated direct path");
     engine.emit(PeerEvent::PathChanged {
         addr: peer.addr(),
         path: Path::Direct(from),
@@ -517,7 +517,7 @@ pub(crate) fn tick(engine: &Arc<EngineInner>, peer: &Arc<PeerState>) {
         return;
     };
     engine.punched.remove_if(&lost, |_, p| Arc::ptr_eq(p, peer));
-    tracing::info!(target: "zudp::relay", peer = %peer.addr(), direct = %lost, "direct path went silent — back to the relay");
+    tracing::info!(target: "zudp::relay", "direct path went silent — back to the relay");
     engine.emit(PeerEvent::PathChanged {
         addr: peer.addr(),
         path: Path::Relayed(relay),

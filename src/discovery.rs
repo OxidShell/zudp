@@ -750,7 +750,7 @@ async fn run_advertise<M: Encode + Send + Sync + 'static>(
         .encode();
 
         if let Err(e) = socket.send_to(&beacon, from).await {
-            tracing::warn!(target: "zudp::discovery", %from, "beacon send failed: {e}");
+            tracing::warn!(target: "zudp::discovery", "beacon send failed: {e}");
         }
     }
 }

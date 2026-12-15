@@ -554,7 +554,7 @@ pub(crate) fn on_message(
         return (None, None);
     };
     if version != WIRE_VERSION {
-        tracing::warn!(target: "zudp::handshake", peer = %from, version, ours = WIRE_VERSION, "ignored — wire version mismatch");
+        tracing::warn!(target: "zudp::handshake", version, ours = WIRE_VERSION, "ignored — wire version mismatch");
         return (None, None);
     }
     let mut pending = inner.pending.lock();
@@ -618,14 +618,14 @@ fn respond(
         return (None, None);
     }
     if !pending_budget(inner, pending, from) {
-        tracing::warn!(target: "zudp::handshake", peer = %from, "too many handshakes in progress — dropping msg1");
+        tracing::warn!(target: "zudp::handshake", "too many handshakes in progress — dropping msg1");
         return (None, None);
     }
 
     let mut hs = match build_responder(kp) {
         Ok(hs) => hs,
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "build_responder: {e}");
+            tracing::error!(target: "zudp::handshake", "build_responder: {e}");
             return (None, None);
         }
     };
@@ -646,7 +646,7 @@ fn respond(
     let n = match hs.write_message(&ours.to_bytes(), &mut out) {
         Ok(n) => n,
         Err(e) => {
-            tracing::warn!(target: "zudp::handshake", peer = %from, "write msg2: {e}");
+            tracing::warn!(target: "zudp::handshake", "write msg2: {e}");
             return (None, None);
         }
     };
@@ -687,7 +687,7 @@ fn respond_ik(
     let mut hs = match build_ik_responder(kp) {
         Ok(hs) => hs,
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "build_ik_responder: {e}");
+            tracing::error!(target: "zudp::handshake", "build_ik_responder: {e}");
             return (None, None);
         }
     };
@@ -708,12 +708,12 @@ fn respond_ik(
     };
     let key = remote_static(&hs);
     if !claimed_key_ok(from, key) {
-        tracing::warn!(target: "zudp::security", peer = %from, "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
+        tracing::warn!(target: "zudp::security", "relayed handshake aborted — the relay's sender claim does not match the authenticated key");
         inner.dropped_forged.fetch_add(1, Ordering::Relaxed);
         return (None, None);
     }
     if !key_allowed(inner, key) {
-        tracing::warn!(target: "zudp::security", peer = %from, "handshake aborted — remote key does not match pinned key");
+        tracing::warn!(target: "zudp::security", "handshake aborted — remote key does not match pinned key");
         return (None, None);
     }
     let Some(key) = key else {
@@ -746,7 +746,7 @@ fn respond_ik(
     let n = match hs.write_message(&ours.to_bytes(), &mut out) {
         Ok(n) => n,
         Err(e) => {
-            tracing::warn!(target: "zudp::handshake", peer = %from, "write IK response: {e}");
+            tracing::warn!(target: "zudp::handshake", "write IK response: {e}");
             return (None, None);
         }
     };
@@ -780,7 +780,7 @@ fn respond_ik(
             (Some(reply), Some(done))
         }
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "IK split: {e}");
+            tracing::error!(target: "zudp::handshake", "IK split: {e}");
             (None, None)
         }
     }
@@ -911,7 +911,7 @@ fn finish_as_initiator(
             let n = match state.hs.write_message(&[], &mut out) {
                 Ok(n) => n,
                 Err(e) => {
-                    tracing::warn!(target: "zudp::handshake", peer = %from, "write msg3: {e}");
+                    tracing::warn!(target: "zudp::handshake", "write msg3: {e}");
                     return (None, None);
                 }
             };
@@ -927,7 +927,7 @@ fn finish_as_initiator(
     match into_established(inner, state, install, finish.clone()) {
         Ok(done) => (finish, Some(done)),
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "split: {e}");
+            tracing::error!(target: "zudp::handshake", "split: {e}");
             (None, None)
         }
     }
@@ -973,7 +973,7 @@ fn finish_as_responder(
     match into_established(inner, state, Install::Fresh, None) {
         Ok(done) => (None, Some(done)),
         Err(e) => {
-            tracing::error!(target: "zudp::handshake", peer = %from, "split: {e}");
+            tracing::error!(target: "zudp::handshake", "split: {e}");
             (None, None)
         }
     }

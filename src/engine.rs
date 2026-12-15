@@ -276,10 +276,9 @@ impl EngineInner {
         };
         tracing::warn!(
             target: "zudp::engine",
-            evicted = %evict,
-            %new,
             "peer cap reached — evicting least-recently-seen peer"
         );
+        tracing::debug!(target: "zudp::engine", evicted = %evict, %new, "eviction");
         if let Some(old) = self.forget_peer(evict) {
             self.disconnected(&old, evict, DisconnectReason::Evicted);
         }
@@ -382,7 +381,7 @@ impl EngineInner {
             .collect();
         for peer in holders {
             if self.end_session(&peer) {
-                tracing::info!(target: "zudp::engine", peer = %peer.addr(), "session ended — key revoked");
+                tracing::info!(target: "zudp::engine", "session ended — key revoked");
             }
         }
     }
@@ -405,7 +404,7 @@ impl EngineInner {
             let mut buf = BytesMut::with_capacity(plain.len() + crate::frame::SEAL_OVERHEAD);
             buf.extend_from_slice(&plain);
             let Some((datagram, dest)) =
-                seal_with(&key, peer, buf).and_then(|wire| self.outbound(peer, wire))
+                seal_with(&key, buf).and_then(|wire| self.outbound(peer, wire))
             else {
                 return;
             };
@@ -499,7 +498,7 @@ impl EngineInner {
             return;
         };
         if let Err(e) = self.get_socket().send_to(&datagram, dest).await {
-            tracing::warn!(target: "zudp::engine", peer = %to, what, "send failed: {e}");
+            tracing::warn!(target: "zudp::engine", what, "send failed: {e}");
         }
     }
 }
@@ -672,7 +671,8 @@ async fn rebind_socket(inner: &Arc<EngineInner>) -> Result<RawSocket, crate::Err
     new_sock.adopt_blocklist(&inner.get_socket());
     let new_addr = new_sock.local_addr()?;
     *inner.socket.write() = new_sock.clone();
-    tracing::info!(target: "zudp::engine", old = %old_local, new = %new_addr, "socket rebound");
+    tracing::info!(target: "zudp::engine", "socket rebound");
+    tracing::debug!(target: "zudp::engine", old = %old_local, new = %new_addr, "rebound addresses");
     Ok(new_sock)
 }
 
@@ -695,7 +695,7 @@ async fn ping_all_peers(inner: &Arc<EngineInner>, sock: &RawSocket) {
             continue;
         };
         if let Err(e) = sock.send_to(&datagram, dest).await {
-            tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "post-rebind ping failed: {e}");
+            tracing::warn!(target: "zudp::engine", "post-rebind ping failed: {e}");
         }
     }
 }
@@ -712,7 +712,7 @@ async fn handle_incoming(
     let frame = match Frame::decode(data) {
         Ok(f) => f,
         Err(e) => {
-            tracing::warn!(target: "zudp::engine", peer = %from, "bad frame: {e}");
+            tracing::warn!(target: "zudp::engine", "bad frame: {e}");
             return;
         }
     };
@@ -934,7 +934,7 @@ async fn dispatch_frame(
             peer.rx_bytes
                 .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if inbound_tx.try_send((payload, from, 0)).is_err() {
-                tracing::warn!(target: "zudp::engine", %from, "inbound channel full — dropping datagram");
+                tracing::warn!(target: "zudp::engine", "inbound channel full — dropping datagram");
             }
         }
 
@@ -964,8 +964,7 @@ async fn dispatch_frame(
                 if !to_retransmit.is_empty() {
                     if retransmit_tasks.len() >= MAX_RETRANSMIT_TASKS {
                         tracing::warn!(
-                            target: "zudp::engine",
-                            peer = %from, stream_id,
+                            target: "zudp::engine", stream_id,
                             cap = MAX_RETRANSMIT_TASKS,
                             "retransmit pool full — dropping NACK batch"
                         );
@@ -995,7 +994,6 @@ async fn dispatch_frame(
                                 if let Err(e) = sock.send_to(&wire, dest).await {
                                     tracing::warn!(
                                         target: "zudp::engine",
-                                        peer = %from,
                                         "retransmit failed: {e}"
                                     );
                                 }
@@ -1184,7 +1182,6 @@ fn observe_session(
             Some(previous) => {
                 tracing::info!(
                     target: "zudp::engine",
-                    peer = %from,
                     previous,
                     current = session_id,
                     "remote restarted — resetting its session"
@@ -1233,7 +1230,8 @@ fn migrate_peer(
     if old_addr == to {
         return;
     }
-    tracing::info!(target: "zudp::engine", old = %old_addr, new = %to, "peer address migrated");
+    tracing::info!(target: "zudp::engine", "peer address migrated");
+    tracing::debug!(target: "zudp::engine", old = %old_addr, new = %to, "migration");
     peer.migrate_to(to);
     inner
         .peers
@@ -1288,7 +1286,6 @@ pub(crate) fn spawn_mtu_probe(inner: &Arc<EngineInner>, peer_addr: SocketAddr) {
         }
         tracing::info!(
             target: "zudp::mtu",
-            peer = %peer_addr,
             mtu = discovered,
             "path MTU discovered"
         );
@@ -1321,20 +1318,16 @@ pub(crate) fn seal(inner: &EngineInner, peer: &PeerState, plain: &Bytes) -> Opti
 pub(crate) fn seal_owned(inner: &EngineInner, peer: &PeerState, plain: BytesMut) -> Option<Bytes> {
     #[cfg(feature = "security")]
     if let Some(channel) = peer.keys.read().current.as_ref() {
-        return seal_with(channel, peer, plain);
+        return seal_with(channel, plain);
     }
     let _ = peer;
     (!inner.secured()).then(|| plain.freeze())
 }
 
 #[cfg(feature = "security")]
-fn seal_with(
-    channel: &crate::security::SecureChannel,
-    peer: &PeerState,
-    mut plain: BytesMut,
-) -> Option<Bytes> {
+fn seal_with(channel: &crate::security::SecureChannel, mut plain: BytesMut) -> Option<Bytes> {
     let Some((nonce, tag)) = channel.seal_in_place(&mut plain) else {
-        tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "session used up its nonces — frame dropped");
+        tracing::warn!(target: "zudp::engine", "session used up its nonces — frame dropped");
         return None;
     };
     plain.extend_from_slice(&tag);
@@ -1505,7 +1498,8 @@ fn run_background(
                 .is_some()
             {
                 inner.unindex(&peer);
-                tracing::info!(target: "zudp::engine", peer = %addr, "peer timed out");
+                tracing::info!(target: "zudp::engine", "peer timed out");
+                tracing::debug!(target: "zudp::engine", peer = %addr, "timed out");
                 inner.disconnected(&peer, addr, DisconnectReason::TimedOut);
             }
             continue;
@@ -1531,7 +1525,7 @@ fn run_background(
             peer.mark_sent();
             tokio::spawn(async move {
                 if let Err(e) = sock.send_to(&ping, dest).await {
-                    tracing::warn!(target: "zudp::engine", peer = %addr, "keepalive failed: {e}");
+                    tracing::warn!(target: "zudp::engine", "keepalive failed: {e}");
                 }
                 tracing::trace!(target: "zudp::engine", peer = %addr, "sent keepalive ping");
             });
@@ -1554,7 +1548,6 @@ fn run_background(
         if rx.recv.prune_gap(sent_prune_age) {
             tracing::warn!(
                 target: "zudp::engine",
-                peer = %addr,
                 stream_id,
                 "gap timeout — missing seq discarded, stream resyncing"
             );
@@ -2392,7 +2385,7 @@ pub(crate) fn inner_frame(
         ) => None,
         Ok(frame) => Some((peer, frame)),
         Err(e) => {
-            tracing::warn!(target: "zudp::engine", peer = %peer.addr(), "inner frame decode failed: {e}");
+            tracing::warn!(target: "zudp::engine", "inner frame decode failed: {e}");
             None
         }
     }
@@ -2416,7 +2409,7 @@ fn on_close(inner: &EngineInner, peer: &Arc<PeerState>, reason: crate::CloseReas
     inner.unindex(peer);
     // A rekey or re-handshake still in flight would open the session again.
     inner.pending.lock().remove(&addr);
-    tracing::info!(target: "zudp::engine", peer = %addr, ?reason, "remote closed the session");
+    tracing::info!(target: "zudp::engine", ?reason, "remote closed the session");
     inner.disconnected(peer, addr, DisconnectReason::Closed(reason));
 }
 
@@ -2492,11 +2485,11 @@ pub(crate) fn on_session_unknown(inner: &Arc<EngineInner>, from: PeerAddr, index
         Some(key) if peer.opened_with_ik() => crate::handshake::Initiate::Ik(key),
         _ => crate::handshake::Initiate::Xx,
     };
-    tracing::info!(target: "zudp::engine", peer = %from, "remote lost our session — re-handshaking");
+    tracing::info!(target: "zudp::engine", "remote lost our session — re-handshaking");
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
         if let Err(e) = crate::handshake::initiate(&weak, from, how).await {
-            tracing::warn!(target: "zudp::engine", peer = %from, "re-handshake failed: {e}");
+            tracing::warn!(target: "zudp::engine", "re-handshake failed: {e}");
         }
     });
 }

@@ -2022,7 +2022,7 @@ impl<M> ZudpSocket<M> {
             match M::decode_owned(bytes) {
                 Ok(msg) => return Ok(Packet { msg, from, stream }),
                 Err(e) => {
-                    tracing::warn!(target: "zudp", peer = %from, "decode failed: {e}");
+                    tracing::warn!(target: "zudp", "decode failed: {e}");
                 }
             }
         }
@@ -2055,7 +2055,7 @@ impl<M> ZudpSocket<M> {
                 };
                 match M::decode_owned(bytes) {
                     Ok(msg) => out.push(Packet { msg, from, stream }),
-                    Err(e) => tracing::warn!(target: "zudp", peer = %from, "decode failed: {e}"),
+                    Err(e) => tracing::warn!(target: "zudp", "decode failed: {e}"),
                 }
             }
         }
