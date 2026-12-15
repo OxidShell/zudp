@@ -615,7 +615,7 @@ mod unix {
     }
 
     /// Read an integer socket option.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(super) fn get_int(
         sock: &impl AsRawFd,
         level: libc::c_int,
