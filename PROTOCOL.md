@@ -376,7 +376,7 @@ A gap is only detected when a later frame arrives, so losing the last frames of 
 | `MAX_CONCURRENT_ASSEMBLIES` | 64 — max concurrent incomplete fragment assemblies per (peer, stream) |
 | `MAX_ASSEMBLIES_PER_PEER` | 256 — incomplete fragment assemblies per peer over all its streams |
 | `max_recv_streams` | 1 024 (configurable) — streams one peer may have receive state for; frames on further streams are dropped |
-| `recv_buffer` | 16 MiB (configurable) — memory held for what one peer sent (out of order, waiting for the application, incomplete messages). Each buffered frame is charged its payload plus 64 B (a fragment 256 B, enough for the assembly it may open), so frames without payload are not free; a reliable frame beyond it is dropped and recovered by retransmission |
+| `recv_buffer` | 16 MiB (configurable) — memory held for what one peer sent (out of order, waiting for the application, incomplete messages). Each buffered frame is charged its payload plus 64 B (a fragment 256 B, enough for the assembly it may open), so frames without payload are not free; a reliable frame beyond it is dropped and recovered by retransmission, except the frame its stream delivers next, which evicts frames buffered behind it (newest first; they are NACKed again), so frames waiting for a hole can never keep the hole's retransmission out |
 | `recv_buffer_total` | 256 MiB (configurable) — the same, for all peers of the socket together |
 | `sent_buffer` | 1 024 (configurable) — unacknowledged frames per stream; senders wait for room (see *Send buffer and flow control*) |
 | `MAX_RETRANSMIT_TASKS` | 32 — concurrent NACK retransmit tasks; a Nack arriving while all are busy is left for its repeat, its frames not marked as resent |

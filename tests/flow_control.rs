@@ -5,7 +5,7 @@ mod common;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -74,5 +74,54 @@ async fn a_sender_resumes_when_every_early_window_update_is_lost() {
             .unwrap();
         take(&mut next, &packet.msg);
     }
+    drop(sender.await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receive_budget_full_of_frames_behind_a_hole_still_takes_the_hole() {
+    const COUNT: u32 = 600;
+    let mut server = lo()
+        .port(0)
+        .rate_limit(0.0)
+        .recv_buffer(64 * 1024)
+        .listen::<Vec<u8>>()
+        .await
+        .unwrap();
+    // The first two transmissions of the first frame are lost: what follows it fills
+    // the receive budget while the hole waits for a retransmission.
+    let first_lost = Arc::new(AtomicUsize::new(0));
+    let proxy = Proxy::new(server.local_addr().unwrap(), {
+        let first_lost = first_lost.clone();
+        move |dir, wire| {
+            let first = dir == Dir::ToServer
+                && wire.len() > 11
+                && wire.last() == Some(&0x01)
+                && wire[wire.len() - 11..wire.len() - 3] == 1u64.to_be_bytes();
+            !(first && first_lost.fetch_add(1, Ordering::Relaxed) < 2)
+        }
+    })
+    .await;
+    let client = lo()
+        .port(0)
+        .rate_limit(0.0)
+        .connect::<Vec<u8>>(proxy.addr)
+        .await
+        .unwrap();
+    let sender = tokio::spawn(async move {
+        for i in 0..COUNT {
+            let mut msg = vec![0u8; 1_000];
+            msg[..4].copy_from_slice(&i.to_be_bytes());
+            client.send(msg).await.unwrap();
+        }
+        client
+    });
+    for i in 0..COUNT {
+        let packet = timeout(Duration::from_secs(5), server.recv())
+            .await
+            .unwrap_or_else(|_| panic!("stalled after {i} of {COUNT} messages"))
+            .unwrap();
+        assert_eq!(u32::from_be_bytes(packet.msg[..4].try_into().unwrap()), i);
+    }
+    assert!(first_lost.load(Ordering::Relaxed) > 2);
     drop(sender.await.unwrap());
 }

@@ -1167,6 +1167,42 @@ impl RecvState {
         self.window
     }
 
+    /// The sequence number the application gets next.
+    #[must_use]
+    pub fn expected(&self) -> u64 {
+        self.expected_seq
+    }
+
+    /// Drop buffered frames from the highest down until `bytes` of charged memory are
+    /// freed or none is left; returns what was freed.  Makes room for the frame the
+    /// application needs next when frames waiting behind it fill the receive budget: they
+    /// are asked for again once the stream moves on, while a hole that can never be
+    /// filled would stall it for good.
+    pub fn evict_newest(&mut self, bytes: usize) -> usize {
+        let mut freed = 0;
+        while freed < bytes {
+            let Some((&seq, _)) = self.buf.last_key_value() else {
+                break;
+            };
+            if seq < self.contig {
+                // In order already: the application takes it, nothing waits for it.
+                break;
+            }
+            if let Some(evicted) = self.buf.remove(&seq) {
+                let cost = evicted.cost();
+                self.held -= cost;
+                freed += cost;
+            }
+        }
+        self.highest = self
+            .buf
+            .last_key_value()
+            .map_or(0, |(&seq, _)| seq)
+            .max(self.contig - 1);
+        self.refresh_gap();
+        freed
+    }
+
     /// `true` when the next in-order payload is buffered.
     #[must_use]
     pub fn has_ready(&self) -> bool {
@@ -1339,6 +1375,25 @@ mod tests {
         assert!(!recv.has_ready());
         recv.ingest(1, data(), false);
         assert_eq!(drain(&mut recv), 1);
+    }
+
+    #[test]
+    fn eviction_frees_the_newest_waiting_frames_and_asks_for_them_again() {
+        let mut recv = RecvState::new(1024);
+        for seq in 2..=5 {
+            recv.ingest(seq, data(), true);
+        }
+        let cost = data().cost();
+        assert_eq!(recv.evict_newest(cost + 1), 2 * cost);
+        assert_eq!(recv.held(), 2 * cost);
+        assert_eq!(recv.missing(10), vec![1]);
+        assert_eq!(
+            recv.ingest(6, data(), true).missing,
+            vec![4, 5],
+            "evicted frames are asked for again"
+        );
+        recv.ingest(1, data(), true);
+        assert_eq!(drain(&mut recv), 3);
     }
 
     #[test]

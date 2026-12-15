@@ -969,8 +969,9 @@ impl Zudp {
     /// arrived out of order or wait for the application to read, and the fragments of
     /// incomplete messages.  Each frame is charged its payload plus a fixed bookkeeping
     /// cost, so frames without payload are not free.  A reliable frame beyond it is
-    /// dropped and recovered by the sender's retransmission once room is made; a message
-    /// larger than this can never be reassembled.
+    /// dropped and recovered by the sender's retransmission once room is made, except the
+    /// frame its stream delivers next, which evicts frames buffered behind it instead; a
+    /// message larger than this can never be reassembled.
     #[must_use]
     pub fn recv_buffer(mut self, bytes: usize) -> Self {
         self.config.recv_buffer_bytes = bytes;

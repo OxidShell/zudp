@@ -2537,8 +2537,9 @@ async fn ingest_reliable(
     // Over the peer's or the socket's budget the frame is dropped and the sender resends
     // it once room is made.  The check uses what the frame costs held, bookkeeping
     // included, so frames without payload are not free.
-    let over_budget = peer.recv_held() + cost > inner.config.recv_buffer_bytes
-        || socket_held + cost > inner.config.recv_buffer_total;
+    let excess = (peer.recv_held() + cost)
+        .saturating_sub(inner.config.recv_buffer_bytes)
+        .max((socket_held + cost).saturating_sub(inner.config.recv_buffer_total));
     let mut stale = 0;
     let rx = match recv_states.streams.entry((from, stream_id)) {
         std::collections::hash_map::Entry::Occupied(slot) => {
@@ -2565,6 +2566,14 @@ async fn ingest_reliable(
     // incarnation of the remote, so only accept the very next one: nothing stale gets
     // buffered and nothing gets NACKed from a sender that is about to reset.
     let allow_reorder = inner.secured() || peer.their_session_id().is_some();
+    // The frame the application needs next makes room by evicting frames buffered behind
+    // it: otherwise frames waiting for a hole could fill the budget and keep the hole's
+    // retransmission out forever.
+    // With that frame missing, everything buffered waits behind it.
+    let makes_room = seq == rx.recv.expected()
+        && rx.recv.held() >= excess
+        && rx.recv.evict_newest(excess) >= excess;
+    let over_budget = excess > 0 && !makes_room;
     let ingested = if over_budget {
         tracing::trace!(target: "zudp::engine", stream_id, "receive budget used up — frame dropped");
         crate::peer::Ingested::default()
