@@ -828,6 +828,12 @@ async fn run(
     // `INBOUND_LOW_WATER` or `MAX_READ_PAUSE` passes, once per time it runs low.
     let mut queue_low_since: Option<time::Instant> = None;
 
+    // One timer for every receive stream's acknowledgement and NACK deadlines, moved only
+    // when the earliest deadline changes rather than set up again on every pass.
+    let rx_sleep = time::sleep(Duration::ZERO);
+    tokio::pin!(rx_sleep);
+    let mut rx_deadline: Option<Instant> = None;
+
     loop {
         // Reap completed retransmit tasks without blocking.
         while retransmit_tasks.try_join_next().is_some() {}
@@ -839,7 +845,12 @@ async fn run(
             time::Instant::now()
         };
         let paused = queue_low_since.is_some() && time::Instant::now() < read_resumes;
-        let rx_timer = recv_states.wake.map(time::Instant::from_std);
+        if recv_states.wake != rx_deadline {
+            rx_deadline = recv_states.wake;
+            if let Some(at) = rx_deadline {
+                rx_sleep.as_mut().reset(time::Instant::from_std(at));
+            }
+        }
 
         tokio::select! {
             biased;
@@ -927,7 +938,7 @@ async fn run(
                 }
             }
 
-            () = time::sleep_until(rx_timer.unwrap_or_else(time::Instant::now)), if rx_timer.is_some() => {
+            () = &mut rx_sleep, if rx_deadline.is_some() => {
                 fire_rx_timers(&inner, &mut recv_states).await;
             }
 
@@ -948,6 +959,10 @@ async fn run(
 
     // Drain in-flight retransmits before the socket closes.
     retransmit_tasks.shutdown().await;
+    // Parked retransmission timers and waiting senders hold their peers: release them.
+    for peer in inner.peers.iter() {
+        peer.value().retire();
+    }
     tracing::info!(target: "zudp::engine", "engine task exited");
 }
 
@@ -1728,19 +1743,23 @@ impl Sealer {
 /// so the stream recovers even when the frames after the loss, and every NACK, were lost
 /// too.
 ///
-/// Call when [`PeerState::queue`] says the timer is not running; it stops by itself once
-/// everything is acknowledged.
+/// Call when [`PeerState::queue`] says the timer is not running.  Once everything is
+/// acknowledged it parks until the next send, and it ends with its session.
 pub(crate) fn arm_retransmit(inner: &Arc<EngineInner>, peer: &Arc<PeerState>, stream_id: u16) {
     // Weak: a timer must not keep the socket bound after the engine stops.
     let weak = Arc::downgrade(inner);
     let peer = peer.clone();
     tokio::spawn(async move {
         loop {
-            if peer.is_retired() {
+            // Enabled before looking, so a send right after the look still wakes it.
+            let sent = peer.probe_notify.notified();
+            tokio::pin!(sent);
+            sent.as_mut().enable();
+            if peer.is_retired() || weak.strong_count() == 0 {
                 return;
             }
             match peer.probe(stream_id, probe_timeout(&peer), TAIL_PROBE_MAX) {
-                crate::peer::Probe::Idle => return,
+                crate::peer::Probe::Idle => sent.await,
                 crate::peer::Probe::Wait(wait) => tokio::time::sleep(wait).await,
                 crate::peer::Probe::Resend(frames) => {
                     let Some(inner) = weak.upgrade() else {

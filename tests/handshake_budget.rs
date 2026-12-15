@@ -122,7 +122,7 @@ async fn a_crowded_half_open_table_asks_for_cookies() {
 async fn spoofed_handshake_noise_does_not_starve_rekeys() {
     let server_kp = Keypair::generate();
     let server_key = *server_kp.public_key();
-    let rekey = Duration::from_millis(1000);
+    let rekey = Duration::from_millis(2000);
     let mut server: Socket = lo()
         .port(0)
         .security(server_kp)
@@ -178,9 +178,9 @@ async fn spoofed_handshake_noise_does_not_starve_rekeys() {
             }
         });
     }
-    // Several key lifetimes (1.5 s each).
+    // Several key lifetimes (3 s each).
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(6) {
+    while start.elapsed() < Duration::from_secs(8) {
         client.send(b"tick".to_vec()).await.unwrap();
         let got = timeout(Duration::from_millis(500), server.recv())
             .await

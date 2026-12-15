@@ -70,8 +70,10 @@ struct StreamTx {
     window: u64,
     /// Frames sent and not yet acknowledged.
     frames: BTreeMap<u64, SentPacket>,
-    /// A retransmission timer runs for this stream.
+    /// A retransmission timer task exists for this stream.
     probing: bool,
+    /// That task waits for frames to be sent (nothing is unacknowledged).
+    parked: bool,
     /// When a frame was last sent or acknowledged.
     last_activity: Instant,
     /// Retransmission timeouts in a row without an acknowledgement.
@@ -86,6 +88,7 @@ impl StreamTx {
             window: INITIAL_WINDOW,
             frames: BTreeMap::new(),
             probing: false,
+            parked: false,
             last_activity: now,
             backoff: 0,
         }
@@ -142,6 +145,8 @@ pub struct PeerState {
     tx: Mutex<HashMap<u16, StreamTx>>,
     /// Woken when an acknowledgement makes room on a stream, or when this state retires.
     tx_notify: tokio::sync::Notify,
+    /// Wakes parked retransmission timers when frames are sent, or when this state retires.
+    pub(crate) probe_notify: tokio::sync::Notify,
     /// Set once this state no longer carries its session.
     retired: AtomicBool,
     /// When we last sent to / heard from the peer; written on every datagram, so a
@@ -248,6 +253,7 @@ impl PeerState {
             their_session_id: Mutex::new(None),
             tx: Mutex::new(HashMap::new()),
             tx_notify: tokio::sync::Notify::new(),
+            probe_notify: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
             last_sent: Stamp::now(),
             last_seen: Stamp::now(),
@@ -387,10 +393,17 @@ impl PeerState {
             tx.last_activity = now;
         }
         let arm = count > 0 && !tx.probing;
+        let wake = count > 0 && tx.probing && tx.parked;
         if arm {
             tx.probing = true;
         }
+        if count > 0 {
+            tx.parked = false;
+        }
         drop(streams);
+        if wake {
+            self.probe_notify.notify_waiters();
+        }
         if count > 0 {
             self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.last_sent.touch();
@@ -471,7 +484,9 @@ impl PeerState {
         let (Some((&oldest, first)), Some((&newest, last))) =
             (tx.frames.first_key_value(), tx.frames.last_key_value())
         else {
-            tx.probing = false;
+            // The task waits for the next send instead of ending, so sending one message
+            // after another never starts a task per message.
+            tx.parked = true;
             return Probe::Idle;
         };
         let wait = pto.saturating_mul(1 << tx.backoff.min(16)).min(max);
@@ -496,6 +511,7 @@ impl PeerState {
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.tx_notify.notify_waiters();
+        self.probe_notify.notify_waiters();
     }
 
     /// Count one more stream with receive state; `false` when `max` are counted already.
@@ -1378,8 +1394,8 @@ mod tests {
             Probe::Idle
         ));
         assert!(
-            peer.try_queue(0, 1, 64, stream_frame).arm_probe,
-            "a stopped timer is started again"
+            !peer.try_queue(0, 1, 64, stream_frame).arm_probe,
+            "a parked timer is woken, not started again"
         );
     }
 
