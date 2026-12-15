@@ -87,8 +87,6 @@ const MIN_RECV_WINDOW: usize = 1_024;
 /// Longest an acknowledgement waits for more frames to cover.
 const ACK_DELAY: Duration = Duration::from_millis(5);
 
-/// Window-update acknowledgements repeated after the window reopens, in case one is lost.
-const ACK_REPEATS: u8 = 3;
 
 /// Receive side of one (peer, stream).
 pub(crate) struct StreamRx {
@@ -118,7 +116,8 @@ impl StreamRx {
                 timers.nack_backoff = 0;
             }
             if reopened {
-                timers.ack_repeats = ACK_REPEATS;
+                timers.reopened = Some(now);
+                timers.update_repeats = 0;
             }
             let due = if advanced >= ack_every || reopened {
                 now
@@ -158,8 +157,13 @@ struct RxTimers {
     ack_due: Option<Instant>,
     /// What the last `Ack` reported: next expected sequence number and window.
     acked: (u64, u32),
-    /// Window-update `Ack`s still to repeat.
-    ack_repeats: u8,
+    /// When the window last reopened from nearly closed and nothing has arrived since.  A
+    /// sender stopped by the closed window has nothing in flight to provoke another `Ack`,
+    /// so the update is repeated (backing off) until frames arrive or the peer could have
+    /// timed out: losing every repeat would otherwise stall the stream for good.
+    reopened: Option<Instant>,
+    /// Window updates repeated since it reopened.
+    update_repeats: u32,
     /// When the missing frames are asked for again; `None` without a gap.
     nack_due: Option<Instant>,
     /// NACKs in a row without progress.
@@ -2579,7 +2583,7 @@ async fn ingest_reliable(
     peer.track_recv_held(before.0, after);
     peer.track_assemblies(before.1, rx.frag.open());
     if ingested.accepted {
-        rx.timers.ack_repeats = 0;
+        rx.timers.reopened = None;
     }
     let now = Instant::now();
     let nack = if ingested.missing.is_empty() {
@@ -2642,6 +2646,7 @@ fn deliver_ready(
 /// still missing (resent with backoff until they arrive).
 async fn fire_rx_timers(inner: &Arc<EngineInner>, recv_states: &mut RecvStates) {
     let now = Instant::now();
+    let repeat_for = inner.config.effective_peer_timeout();
     let mut out: Vec<(PeerAddr, Frame)> = Vec::new();
     let mut wake: Option<Instant> = None;
     let timed = std::mem::take(&mut recv_states.timed);
@@ -2673,10 +2678,15 @@ async fn fire_rx_timers(inner: &Arc<EngineInner>, recv_states: &mut RecvStates) 
             ));
             timers.acked = (next, window);
             timers.ack_due = None;
-            if timers.ack_repeats > 0 {
-                let shift = u32::from(ACK_REPEATS - timers.ack_repeats);
-                timers.ack_repeats -= 1;
+            if timers
+                .reopened
+                .is_some_and(|at| now.saturating_duration_since(at) < repeat_for)
+            {
+                let shift = timers.update_repeats.min(16);
+                timers.update_repeats = timers.update_repeats.saturating_add(1);
                 timers.ack_due = Some(now + pto.saturating_mul(1 << shift).min(TAIL_PROBE_MAX));
+            } else {
+                timers.reopened = None;
             }
         }
         if timers.nack_due.is_some_and(|d| d <= now) {

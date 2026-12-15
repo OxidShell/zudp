@@ -110,7 +110,7 @@ Cumulative acknowledgement and flow control on one stream.
 
 - `next`: every sequence number below it was received (delivered or buffered for delivery).
 - `window`: frames the receiver takes from `next` on; the sender never has a frame at or beyond `next + window` in flight.
-- Sent when `next` advances by an eighth of the receive window, or when the window reopens from below that, at once; otherwise within 5 ms (`ACK_DELAY`) of anything new to acknowledge, and within 5 ms of a duplicate (the sender is probing, so the last Ack may be lost). A window that reopens is advertised three more times, a probe timeout apart and doubling, in case the update is lost.
+- Sent when `next` advances by an eighth of the receive window, or when the window reopens from below that, at once; otherwise within 5 ms (`ACK_DELAY`) of anything new to acknowledge, and within 5 ms of a duplicate (the sender is probing, so the last Ack may be lost). A window that reopens is advertised again a probe timeout later, doubling up to 1 s, until a new frame arrives or for one peer timeout: a sender the closed window stopped has nothing in flight to provoke another Ack, so losing every update would otherwise stall the stream for good.
 - An Ack for frames the sender never sent, or older than one already received, is ignored. On a secured socket it only travels inside a Secure frame.
 
 ### Ping — `0x03`
