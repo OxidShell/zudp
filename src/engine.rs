@@ -242,7 +242,7 @@ impl EngineInner {
             self.make_room(addr);
         }
         let fresh = Arc::new(match self.peers.get(&addr) {
-            Some(old) => PeerState::with_addr(old.addr_arc()),
+            Some(old) => PeerState::replacing(&old),
             None => PeerState::new(addr),
         });
         if let Some(old) = self.peers.insert(addr, fresh.clone()) {
@@ -280,11 +280,9 @@ impl EngineInner {
             %new,
             "peer cap reached — evicting least-recently-seen peer"
         );
-        self.forget_peer(evict);
-        self.emit(PeerEvent::Disconnected {
-            addr: evict,
-            reason: DisconnectReason::Evicted,
-        });
+        if let Some(old) = self.forget_peer(evict) {
+            self.disconnected(&old, evict, DisconnectReason::Evicted);
+        }
         true
     }
 
@@ -323,6 +321,12 @@ impl EngineInner {
         }
     }
 
+    /// `old`, at `addr`, is gone for `reason`: tell its connection and every listener.
+    pub fn disconnected(&self, old: &PeerState, addr: PeerAddr, reason: DisconnectReason) {
+        old.end(reason);
+        self.emit(PeerEvent::Disconnected { addr, reason });
+    }
+
     /// Publish a lifecycle event; nobody listening is fine.
     pub fn emit(&self, event: PeerEvent) {
         let _ = self.events.send(event);
@@ -338,12 +342,7 @@ impl EngineInner {
         };
         #[cfg(feature = "security")]
         self.send_close(&old, crate::CloseReason::Removed);
-        #[cfg(not(feature = "security"))]
-        drop(old);
-        self.emit(PeerEvent::Disconnected {
-            addr,
-            reason: DisconnectReason::Removed,
-        });
+        self.disconnected(&old, addr, DisconnectReason::Removed);
         true
     }
 
@@ -362,10 +361,7 @@ impl EngineInner {
         }
         self.unindex(peer);
         self.send_close(peer, crate::CloseReason::Removed);
-        self.emit(PeerEvent::Disconnected {
-            addr,
-            reason: DisconnectReason::Removed,
-        });
+        self.disconnected(peer, addr, DisconnectReason::Removed);
         true
     }
 
@@ -1510,10 +1506,7 @@ fn run_background(
             {
                 inner.unindex(&peer);
                 tracing::info!(target: "zudp::engine", peer = %addr, "peer timed out");
-                inner.emit(PeerEvent::Disconnected {
-                    addr,
-                    reason: DisconnectReason::TimedOut,
-                });
+                inner.disconnected(&peer, addr, DisconnectReason::TimedOut);
             }
             continue;
         }
@@ -2424,10 +2417,7 @@ fn on_close(inner: &EngineInner, peer: &Arc<PeerState>, reason: crate::CloseReas
     // A rekey or re-handshake still in flight would open the session again.
     inner.pending.lock().remove(&addr);
     tracing::info!(target: "zudp::engine", peer = %addr, ?reason, "remote closed the session");
-    inner.emit(PeerEvent::Disconnected {
-        addr,
-        reason: DisconnectReason::Closed(reason),
-    });
+    inner.disconnected(peer, addr, DisconnectReason::Closed(reason));
 }
 
 /// `true` when `addr` is the punched direct path of a relayed session.

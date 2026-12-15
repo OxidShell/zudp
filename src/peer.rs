@@ -16,11 +16,11 @@ use tokio::sync::oneshot;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 
-use crate::PeerAddr;
 use crate::cc::CongestionCtrl;
 use crate::frame::MAX_NACK_SEQS;
 #[cfg(feature = "security")]
 use crate::security::SecureChannel;
+use crate::{PeerAddr, event::DisconnectReason};
 
 /// A fully encoded frame retained for NACK-triggered retransmission.
 pub struct SentPacket {
@@ -46,6 +46,8 @@ pub enum Opened {
 pub struct PeerState {
     /// Current remote address; updated transparently on network migration.
     addr: Arc<RwLock<PeerAddr>>,
+    /// Set once the peer is dropped (not merely reset).
+    ending: Ending,
     /// Unique per `PeerState`; receive state tagged with another generation is stale.
     pub generation: u64,
     /// Engine instance id the remote puts in its Pings and Pongs.  A different id from the
@@ -123,18 +125,37 @@ pub struct PeerState {
     announced: std::sync::atomic::AtomicBool,
 }
 
+/// Why a peer's sessions ended, once they did; shared by every state of one peer for as
+/// long as it is reset rather than dropped.
+pub(crate) type Ending = Arc<tokio::sync::watch::Sender<Option<DisconnectReason>>>;
+
+/// What a [`ZudpConn`](crate::ZudpConn) follows of its peer: the address it is at now, and
+/// the end of its session.  Unlike the event broadcast, the end can never be missed.
+pub(crate) struct Live {
+    pub addr: Arc<RwLock<PeerAddr>>,
+    pub ended: tokio::sync::watch::Receiver<Option<DisconnectReason>>,
+}
+
 impl PeerState {
     #[must_use]
     pub fn new(addr: PeerAddr) -> Self {
-        Self::with_addr(Arc::new(RwLock::new(addr)))
+        Self::continuing(
+            Arc::new(RwLock::new(addr)),
+            Arc::new(tokio::sync::watch::Sender::new(None)),
+        )
     }
 
-    /// A fresh session state that keeps tracking the same live address handle, so a
+    /// A fresh session state that keeps tracking the same live address and end, so a
     /// [`ZudpConn`](crate::ZudpConn) survives its peer being reset.
     #[must_use]
-    pub fn with_addr(addr: Arc<RwLock<PeerAddr>>) -> Self {
+    pub fn replacing(old: &PeerState) -> Self {
+        Self::continuing(old.addr.clone(), old.ending.clone())
+    }
+
+    fn continuing(addr: Arc<RwLock<PeerAddr>>, ending: Ending) -> Self {
         Self {
             addr,
+            ending,
             generation: random_u64(),
             their_session_id: Mutex::new(None),
             next_seqs: Mutex::new(HashMap::new()),
@@ -185,9 +206,17 @@ impl PeerState {
         *self.addr.read()
     }
 
-    /// Shared handle to the live address so `ZudpConn` tracks migrations automatically.
-    pub fn addr_arc(&self) -> Arc<RwLock<PeerAddr>> {
-        self.addr.clone()
+    /// The live address and end of this peer, for a [`ZudpConn`](crate::ZudpConn).
+    pub(crate) fn live(&self) -> Live {
+        Live {
+            addr: self.addr.clone(),
+            ended: self.ending.subscribe(),
+        }
+    }
+
+    /// The peer is gone, for `reason`.
+    pub fn end(&self, reason: DisconnectReason) {
+        self.ending.send_replace(Some(reason));
     }
 
     /// Update the stored address after the remote migrates to a new network.

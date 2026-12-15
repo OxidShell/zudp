@@ -229,7 +229,7 @@ impl ZudpSender {
     /// # Errors
     /// As [`ZudpSocket::connect`].
     pub async fn connect(&self, peer: SocketAddr) -> Result<PeerAddr, Error> {
-        Ok(*self.inner.connect(peer).await?.read())
+        Ok(*self.inner.connect(peer).await?.addr.read())
     }
 
     /// Open a session with a direct peer whose key is known; see
@@ -243,7 +243,7 @@ impl ZudpSender {
         peer: SocketAddr,
         key: [u8; 32],
     ) -> Result<PeerAddr, Error> {
-        Ok(*self.inner.connect_with_key(peer, key).await?.read())
+        Ok(*self.inner.connect_with_key(peer, key).await?.addr.read())
     }
 
     /// Open a relayed session; see [`ZudpSocket::connect_via`].
@@ -256,7 +256,7 @@ impl ZudpSender {
         relay: SocketAddr,
         target: [u8; 32],
     ) -> Result<PeerAddr, Error> {
-        Ok(*self.inner.connect_via(relay, target).await?.read())
+        Ok(*self.inner.connect_via(relay, target).await?.addr.read())
     }
 
     /// Accept new relayed sessions from `relay`; see [`Zudp::accept_relayed_from`].
@@ -1167,7 +1167,7 @@ impl Inner {
     ///
     /// With security on, the handshake is Noise XX: it learns the remote's key, so a pinned
     /// key that does not match fails at once with [`Error::KeyMismatch`].
-    async fn connect(&self, peer: SocketAddr) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+    async fn connect(&self, peer: SocketAddr) -> Result<peer::Live, Error> {
         #[cfg(feature = "security")]
         if self.engine.secured() && self.config.handshake_mode == HandshakeMode::IkOnly {
             return Err(Error::KeyRequired {
@@ -1182,11 +1182,7 @@ impl Inner {
     }
 
     #[cfg(feature = "security")]
-    async fn connect_with_key(
-        &self,
-        peer: SocketAddr,
-        key: [u8; 32],
-    ) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+    async fn connect_with_key(&self, peer: SocketAddr, key: [u8; 32]) -> Result<peer::Live, Error> {
         let handle = PeerAddr::Direct(reachable(peer));
         if let Some(existing) = self.established(handle)
             && existing.remote_static_key() != Some(key)
@@ -1201,16 +1197,16 @@ impl Inner {
         peer: SocketAddr,
         #[cfg(feature = "security")] how: handshake::Initiate,
         #[cfg(not(feature = "security"))] _how: (),
-    ) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+    ) -> Result<peer::Live, Error> {
         let peer = reachable(peer);
         let handle = PeerAddr::Direct(peer);
         #[cfg(feature = "security")]
         if let Some(existing) = self.established(handle) {
-            return Ok(existing.addr_arc());
+            return Ok(existing.live());
         }
-        // Pre-create the peer entry so ZudpConn can share the live-address Arc.
+        // Pre-create the peer entry so ZudpConn can share the live address and end.
         let peer_state = self.get_or_create_peer(handle);
-        let live = peer_state.addr_arc();
+        let live = peer_state.live();
         #[cfg(feature = "security")]
         if self.engine.secured() {
             handshake::initiate(&Arc::downgrade(&self.engine), handle, how).await?;
@@ -1239,11 +1235,7 @@ impl Inner {
 
     /// Open an end-to-end session with `target` through the relay at `relay`.
     #[cfg(feature = "security")]
-    async fn connect_via(
-        &self,
-        relay: SocketAddr,
-        target: [u8; 32],
-    ) -> Result<Arc<RwLock<PeerAddr>>, Error> {
+    async fn connect_via(&self, relay: SocketAddr, target: [u8; 32]) -> Result<peer::Live, Error> {
         let relay = reachable(relay);
         if !self.engine.secured() || self.established(PeerAddr::Direct(relay)).is_none() {
             return Err(Error::NoSession {
@@ -1263,7 +1255,7 @@ impl Inner {
         self.engine
             .peers
             .get(&handle)
-            .map(|p| p.addr_arc())
+            .map(|p| p.live())
             .ok_or(Error::HandshakeTimeout { peer: handle })
     }
 
@@ -1747,7 +1739,7 @@ impl<M> ZudpSocket<M> {
     /// `Error::KeyRequired` on an IK-only socket; [`Error::Io`] when the first datagram
     /// cannot be sent.
     pub async fn connect(&self, peer: SocketAddr) -> Result<PeerAddr, Error> {
-        Ok(*self.inner.connect(peer).await?.read())
+        Ok(*self.inner.connect(peer).await?.addr.read())
     }
 
     /// Open a session with the direct peer at `peer` whose static public key is `key`; see
@@ -1762,7 +1754,7 @@ impl<M> ZudpSocket<M> {
         peer: SocketAddr,
         key: [u8; 32],
     ) -> Result<PeerAddr, Error> {
-        Ok(*self.inner.connect_with_key(peer, key).await?.read())
+        Ok(*self.inner.connect_with_key(peer, key).await?.addr.read())
     }
 
     /// Open an end-to-end session with the peer whose static public key is `target`,
@@ -1797,7 +1789,7 @@ impl<M> ZudpSocket<M> {
         relay: SocketAddr,
         target: [u8; 32],
     ) -> Result<PeerAddr, Error> {
-        Ok(*self.inner.connect_via(relay, target).await?.read())
+        Ok(*self.inner.connect_via(relay, target).await?.addr.read())
     }
 
     /// Allow sessions with the static key `key` from now on; `true` when it was not allowed
@@ -2082,41 +2074,46 @@ pub struct ZudpConn<M> {
     socket: ZudpSocket<M>,
     /// Shared with `PeerState.addr`; updated in-place when the remote migrates.
     peer: Arc<RwLock<PeerAddr>>,
-    events: PeerEvents,
+    /// Set once the peer's session ended; a reset session carries on.
+    ended: tokio::sync::watch::Receiver<Option<DisconnectReason>>,
 }
 
 impl<M> ZudpConn<M> {
-    /// The error `recv` ends with when `event` says the session with `peer` is over.
-    fn ended(event: Result<PeerEvent, Error>, peer: PeerAddr) -> Option<Error> {
-        let Ok(PeerEvent::Disconnected { addr, reason }) = event else {
-            return None;
-        };
-        if addr != peer {
-            return None;
-        }
+    /// The error `recv` ends with once the session with the peer at `addr` is over.
+    fn ending(reason: DisconnectReason, addr: PeerAddr) -> Error {
         match reason {
-            DisconnectReason::TimedOut => Some(Error::PeerTimeout { peer: addr }),
-            DisconnectReason::Closed(reason) => Some(Error::PeerClosed { peer: addr, reason }),
+            DisconnectReason::TimedOut => Error::PeerTimeout { peer: addr },
+            DisconnectReason::Closed(reason) => Error::PeerClosed { peer: addr, reason },
             DisconnectReason::Removed | DisconnectReason::Evicted => {
-                Some(Error::PeerRemoved { peer: addr })
+                Error::PeerRemoved { peer: addr }
             }
             // Only relayed peers become unreachable, and only with `security`.
             #[cfg(feature = "security")]
-            DisconnectReason::Unreachable => Some(match addr {
+            DisconnectReason::Unreachable => match addr {
                 PeerAddr::Relayed { key, .. } => Error::Unreachable { key },
                 PeerAddr::Direct(_) => Error::PeerRemoved { peer: addr },
-            }),
+            },
             #[cfg(not(feature = "security"))]
-            DisconnectReason::Unreachable => Some(Error::PeerRemoved { peer: addr }),
+            DisconnectReason::Unreachable => Error::PeerRemoved { peer: addr },
         }
     }
 
-    fn new(socket: ZudpSocket<M>, peer: Arc<RwLock<PeerAddr>>) -> Self {
-        let events = socket.events();
+    /// Resolves once the session ended; cancel safe.
+    async fn session_end(
+        ended: &mut tokio::sync::watch::Receiver<Option<DisconnectReason>>,
+    ) -> Option<DisconnectReason> {
+        // A closed channel means the engine went away; `recv` reports that itself.
+        match ended.wait_for(Option::is_some).await {
+            Ok(reason) => *reason,
+            Err(_) => std::future::pending().await,
+        }
+    }
+
+    fn new(socket: ZudpSocket<M>, live: peer::Live) -> Self {
         Self {
             socket,
-            peer,
-            events,
+            peer: live.addr,
+            ended: live.ended,
         }
     }
 
@@ -2276,9 +2273,9 @@ impl<M> ZudpConn<M> {
             tokio::select! {
                 biased;
                 taken = self.socket.recv_many(out, limit) => { taken?; }
-                event = self.events.recv() => {
-                    if let Some(e) = Self::ended(event, *self.peer.read()) {
-                        return Err(e);
+                reason = Self::session_end(&mut self.ended) => {
+                    if let Some(reason) = reason {
+                        return Err(Self::ending(reason, *self.peer.read()));
                     }
                     continue;
                 }
@@ -2320,9 +2317,9 @@ impl<M> ZudpConn<M> {
             let pkt = tokio::select! {
                 biased;
                 pkt = self.socket.recv() => pkt?,
-                event = self.events.recv() => {
-                    if let Some(e) = Self::ended(event, *self.peer.read()) {
-                        return Err(e);
+                reason = Self::session_end(&mut self.ended) => {
+                    if let Some(reason) = reason {
+                        return Err(Self::ending(reason, *self.peer.read()));
                     }
                     continue;
                 }

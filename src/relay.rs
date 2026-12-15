@@ -257,12 +257,9 @@ fn on_unreachable(engine: &Arc<EngineInner>, handle: PeerAddr) {
         .peers
         .get(&handle)
         .is_some_and(|p| p.direct_path().is_none());
-    if on_relay && engine.forget_peer(handle).is_some() {
+    if on_relay && let Some(old) = engine.forget_peer(handle) {
         tracing::info!(target: "zudp::relay", peer = %handle, "relay reports the peer unreachable");
-        engine.emit(PeerEvent::Disconnected {
-            addr: handle,
-            reason: DisconnectReason::Unreachable,
-        });
+        engine.disconnected(&old, handle, DisconnectReason::Unreachable);
     }
 }
 

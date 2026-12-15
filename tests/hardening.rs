@@ -955,3 +955,32 @@ mod probes {
         assert_eq!(server.engine_stats().dropped_unauthenticated, 1);
     }
 }
+
+#[tokio::test]
+async fn a_conn_learns_its_session_ended_however_many_events_follow() {
+    let server: Socket = lo().port(0).listen().await.unwrap();
+    let mut conn = lo()
+        .port(0)
+        .peer_timeout(Duration::from_millis(300))
+        .connect::<Vec<u8>>(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let conn_addr = conn.local_addr().unwrap();
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // More lifecycle events than the event channel holds, after the end of the session.
+    for host in 2..8u8 {
+        for _ in 0..100 {
+            let sock = UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 3, host), 0))
+                .await
+                .unwrap();
+            sock.send_to(&[0x00], conn_addr).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ended = timeout(Duration::from_secs(1), conn.recv()).await;
+    assert!(
+        matches!(ended, Ok(Err(zudp::Error::PeerTimeout { .. }))),
+        "{ended:?}"
+    );
+}
