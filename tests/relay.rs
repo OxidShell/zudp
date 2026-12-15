@@ -14,7 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use common::{drain, lo};
+use common::{Proxy, drain, lo};
 use parking_lot::Mutex;
 use tokio::time::timeout;
 use zudp::{
@@ -1079,4 +1079,58 @@ async fn a_relay_client_flooding_handshakes_does_not_starve_other_rekeys() {
         v.engine_stats().dropped_rate_limited > 0,
         "the flood was not even charged"
     );
+}
+
+/// A client that moves onto the address of another, stale client session still counts
+/// against its address's session cap.
+#[tokio::test]
+async fn a_session_moved_onto_a_stale_sessions_address_stays_counted() {
+    let limits = RelayLimits::default().max_sessions_per_ipv4(2);
+    let (relay, relay_addr, _) = relay(limits).await;
+    let connect = async |via: &Proxy| {
+        let socket: Socket = lo()
+            .port(0)
+            .security(Keypair::generate())
+            .listen()
+            .await
+            .unwrap();
+        socket.connect(via.addr).await.unwrap();
+        socket
+    };
+    let a_path = Proxy::new(relay_addr, |_, _| true).await;
+    let mut b_path = Proxy::new(relay_addr, |_, _| true).await;
+    let _a = connect(&a_path).await;
+    let b = connect(&b_path).await;
+    // A goes silent and its address is free; B shows up there.
+    let a_addr = a_path.upstream_addr().await;
+    a_path.close().await;
+    b_path.rebind_to(a_addr).await;
+    for i in 0..10u8 {
+        b.send(vec![i], b_path.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        wait_for_moved(&relay, a_addr).await,
+        "B's session did not move onto A's address"
+    );
+    // B is the one session at 127.0.0.1 now: the second newcomer reaches the cap of two.
+    let (_c, _) = client_of(lo(), relay_addr).await;
+    assert_eq!(relay.engine_stats().relay_sessions_evicted, 0);
+    let (_d, _) = client_of(lo(), relay_addr).await;
+    assert_eq!(
+        relay.engine_stats().relay_sessions_evicted,
+        1,
+        "the moved session was not counted"
+    );
+}
+
+async fn wait_for_moved(relay: &Socket, addr: SocketAddr) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if relay.peer_stats(addr).is_some_and(|s| s.rx_bytes >= 10) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
 }

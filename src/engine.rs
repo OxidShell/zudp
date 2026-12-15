@@ -1589,13 +1589,6 @@ fn migrate_peer(
     tracing::info!(target: "zudp::engine", "peer address migrated");
     tracing::debug!(target: "zudp::engine", old = %old_addr, new = %to, "migration");
     peer.migrate_to(to);
-    #[cfg(feature = "relay")]
-    if let Some(node) = &inner.relay
-        && peer.has_channel()
-    {
-        node.untrack_session(old_addr);
-        node.track_session(to);
-    }
     inner
         .peers
         .remove_if(&old_addr, |_, p| Arc::ptr_eq(p, peer));
@@ -1603,6 +1596,14 @@ fn migrate_peer(
         && !Arc::ptr_eq(&placeholder, peer)
     {
         inner.unindex(&placeholder);
+    }
+    // After the state that sat at `to` is gone: its untracking must not take this one's.
+    #[cfg(feature = "relay")]
+    if let Some(node) = &inner.relay
+        && peer.has_channel()
+    {
+        node.untrack_session(old_addr);
+        node.track_session(to);
     }
     recv_states.rekey(old_addr, to);
     peer.set_effective_mtu(0);

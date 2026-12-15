@@ -127,8 +127,13 @@ impl Proxy {
     }
 
     pub async fn rebind(&mut self) {
+        self.rebind_to(SocketAddr::new(LO, 0)).await;
+    }
+
+    /// Like [`rebind`](Self::rebind), with the server seeing the client at `upstream`.
+    pub async fn rebind_to(&mut self, upstream: SocketAddr) {
         self.back_task.abort();
-        let fresh = Arc::new(UdpSocket::bind((LO, 0)).await.unwrap());
+        let fresh = Arc::new(UdpSocket::bind(upstream).await.unwrap());
         *self.back.write().await = fresh.clone();
         self.back_task = spawn_back(
             fresh,
@@ -137,6 +142,13 @@ impl Proxy {
             self.filter.clone(),
             self.paused.clone(),
         );
+    }
+
+    /// Stop forwarding for good and free the address the server sees the client at.
+    pub async fn close(self) {
+        self.back_task.abort();
+        let _ = self.back_task.await;
+        *self.back.write().await = Arc::new(UdpSocket::bind((LO, 0)).await.unwrap());
     }
 
     pub async fn upstream_addr(&self) -> SocketAddr {
