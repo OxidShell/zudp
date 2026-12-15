@@ -25,7 +25,8 @@ impl Keypair {
     /// Never panics in practice; panics only if the OS RNG is unavailable.
     #[must_use]
     pub fn generate() -> Self {
-        let builder = snow::Builder::new(NOISE_PATTERN.parse().expect("valid noise pattern"));
+        let builder =
+            crate::crypto::noise_builder(NOISE_PATTERN.parse().expect("valid noise pattern"));
         let kp = builder.generate_keypair().expect("X25519 keygen");
         let mut public = [0u8; 32];
         let mut private = [0u8; 32];
@@ -54,14 +55,14 @@ impl Drop for Keypair {
 pub(crate) const PROLOGUE: [u8; 5] = [b'z', b'u', b'd', b'p', crate::frame::WIRE_VERSION];
 
 pub fn build_initiator(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
-    snow::Builder::new(NOISE_PATTERN.parse().expect("valid noise pattern"))
+    crate::crypto::noise_builder(NOISE_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
         .prologue(&PROLOGUE)
         .build_initiator()
 }
 
 pub fn build_responder(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
-    snow::Builder::new(NOISE_PATTERN.parse().expect("valid noise pattern"))
+    crate::crypto::noise_builder(NOISE_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
         .prologue(&PROLOGUE)
         .build_responder()
@@ -71,7 +72,7 @@ pub fn build_ik_initiator(
     kp: &Keypair,
     remote_static: &[u8; 32],
 ) -> Result<snow::HandshakeState, snow::Error> {
-    snow::Builder::new(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
+    crate::crypto::noise_builder(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
         .remote_public_key(remote_static)
         .prologue(&PROLOGUE)
@@ -79,7 +80,7 @@ pub fn build_ik_initiator(
 }
 
 pub fn build_ik_responder(kp: &Keypair) -> Result<snow::HandshakeState, snow::Error> {
-    snow::Builder::new(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
+    crate::crypto::noise_builder(NOISE_IK_PATTERN.parse().expect("valid noise pattern"))
         .local_private_key(&kp.private)
         .prologue(&PROLOGUE)
         .build_responder()
@@ -458,17 +459,13 @@ impl SecureChannel {
         Some((nonce, out))
     }
 
-    /// Decrypt `sealed` (ciphertext then tag) in place, authenticated with `nonce`.
-    /// Returns the plaintext length: the plaintext is `sealed[..len]`.
+    /// Decrypt `sealed` (ciphertext then tag) in place, authenticated with `nonce`, with
+    /// the key's lifetime checked at `now`.  Returns the plaintext length: the plaintext is
+    /// `sealed[..len]`.
     ///
     /// `None` when the tag is wrong (wrong key, tampered payload, mismatched nonce) and
     /// when the nonce was already accepted or fell out of the replay window.  Only an
     /// authenticated frame advances the window, so forged frames cannot burn nonces.
-    pub fn open_in_place(&self, nonce: u64, sealed: &mut [u8]) -> Option<usize> {
-        self.open_in_place_at(Instant::now(), nonce, sealed)
-    }
-
-    /// [`open_in_place`](Self::open_in_place) with the key's lifetime checked at `now`.
     pub(crate) fn open_in_place_at(
         &self,
         now: Instant,
@@ -479,7 +476,7 @@ impl SecureChannel {
         self.accept(nonce).then_some(len)
     }
 
-    /// The AEAD half of [`open_in_place`](Self::open_in_place): decrypt and authenticate
+    /// The AEAD half of [`open_in_place_at`](Self::open_in_place_at): decrypt and authenticate
     /// `sealed` in place without touching the replay window, so frames of one session can
     /// be opened on several threads at once.  The caller must pass each authenticated
     /// nonce to [`accept`](Self::accept) before using the plaintext.
@@ -653,7 +650,7 @@ mod tests {
     }
 
     fn open<'a>(ch: &SecureChannel, nonce: u64, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-        let len = ch.open_in_place(nonce, buf)?;
+        let len = ch.open_in_place_at(Instant::now(), nonce, buf)?;
         Some(&buf[..len])
     }
 

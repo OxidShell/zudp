@@ -2134,6 +2134,7 @@ dependencies = [
  "bitcode",
  "bytes",
  "criterion",
+ "curve25519-dalek",
  "dashmap",
  "getrandom 0.4.3",
  "if-addrs",

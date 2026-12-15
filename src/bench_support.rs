@@ -67,7 +67,9 @@ impl Session {
         else {
             return None;
         };
-        let len = self.receiver.open_in_place(nonce, &mut ciphertext)?;
+        let len =
+            self.receiver
+                .open_in_place_at(std::time::Instant::now(), nonce, &mut ciphertext)?;
         ciphertext.truncate(len);
         match Frame::decode(ciphertext) {
             Ok(Frame::Datagram(payload)) => Some(payload.len()),

@@ -27,7 +27,8 @@ security = ["dep:snow", "dep:ring", "dep:zeroize", "dep:rayon"]
 relay = ["security"]
 # Hidden hooks for the `datapath` benchmark; not a stable API.
 bench-internals = ["security"]
-# AWS-LC instead of ring for the transport AEAD, cookies and randomness.  Additive: ring
+# AWS-LC instead of ring for the transport AEAD, cookies and randomness, and instead of
+# curve25519-dalek for the handshakes' X25519.  Additive: ring
 # stays compiled for `security`, and with both present AWS-LC is the one used.  Building
 # AWS-LC needs a C compiler (and CMake on some targets).
 aws-lc-rs = ["security", "dep:aws-lc-rs"]
@@ -54,7 +55,7 @@ if-addrs = { version = "0.15", optional = true }
 quinn-udp = { version = "0.6.3", default-features = false, features = ["tracing"] }
 # Opens the Secure frames of a large receive batch on several cores.
 rayon = { version = "1.12", optional = true }
-# Optional AEAD backend, API-compatible with ring (see the `aws-lc-rs` feature).
+# Optional AEAD and X25519 backend, API-compatible with ring (see the `aws-lc-rs` feature).
 aws-lc-rs = { version = "1.20", optional = true }
 getrandom = "0.4"
 
@@ -75,6 +76,7 @@ tracing-subscriber = "0.3"
 criterion = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
 proptest = "1.12"
+curve25519-dalek = "4.1"
 
 [[test]]
 name = "discovery"
