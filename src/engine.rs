@@ -1753,17 +1753,17 @@ pub(crate) fn arm_retransmit(inner: &Arc<EngineInner>, peer: &Arc<PeerState>, st
     // Weak: a timer must not keep the socket bound after the engine stops.
     let weak = Arc::downgrade(inner);
     let peer = peer.clone();
+    let Some(wake) = peer.probe_waker(stream_id) else {
+        return;
+    };
     tokio::spawn(async move {
         loop {
-            // Enabled before looking, so a send right after the look still wakes it.
-            let sent = peer.probe_notify.notified();
-            tokio::pin!(sent);
-            sent.as_mut().enable();
             if peer.is_retired() || weak.strong_count() == 0 {
                 return;
             }
             match peer.probe(stream_id, probe_timeout(&peer), TAIL_PROBE_MAX) {
-                crate::peer::Probe::Idle => sent.await,
+                // A send after the look leaves a permit, so it is never missed.
+                crate::peer::Probe::Idle => wake.notified().await,
                 crate::peer::Probe::Wait(wait) => tokio::time::sleep(wait).await,
                 crate::peer::Probe::Resend(frames) => {
                     let Some(inner) = weak.upgrade() else {

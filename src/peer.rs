@@ -74,6 +74,9 @@ struct StreamTx {
     probing: bool,
     /// That task waits for frames to be sent (nothing is unacknowledged).
     parked: bool,
+    /// Wakes that task when frames are sent while it is parked, or when the state retires;
+    /// one per stream, so a send never wakes the timers of every other stream.
+    wake: Arc<tokio::sync::Notify>,
     /// When a frame was last sent or acknowledged.
     last_activity: Instant,
     /// Retransmission timeouts in a row without an acknowledgement.
@@ -89,6 +92,7 @@ impl StreamTx {
             frames: BTreeMap::new(),
             probing: false,
             parked: false,
+            wake: Arc::new(tokio::sync::Notify::new()),
             last_activity: now,
             backoff: 0,
         }
@@ -145,8 +149,6 @@ pub struct PeerState {
     tx: Mutex<HashMap<u16, StreamTx>>,
     /// Woken when an acknowledgement makes room on a stream, or when this state retires.
     tx_notify: tokio::sync::Notify,
-    /// Wakes parked retransmission timers when frames are sent, or when this state retires.
-    pub(crate) probe_notify: tokio::sync::Notify,
     /// Set once this state no longer carries its session.
     retired: AtomicBool,
     /// When we last sent to / heard from the peer; written on every datagram, so a
@@ -253,7 +255,6 @@ impl PeerState {
             their_session_id: Mutex::new(None),
             tx: Mutex::new(HashMap::new()),
             tx_notify: tokio::sync::Notify::new(),
-            probe_notify: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
             last_sent: Stamp::now(),
             last_seen: Stamp::now(),
@@ -393,7 +394,9 @@ impl PeerState {
             tx.last_activity = now;
         }
         let arm = count > 0 && !tx.probing;
-        let wake = count > 0 && tx.probing && tx.parked;
+        if count > 0 && tx.probing && tx.parked {
+            tx.wake.notify_one();
+        }
         if arm {
             tx.probing = true;
         }
@@ -401,9 +404,6 @@ impl PeerState {
             tx.parked = false;
         }
         drop(streams);
-        if wake {
-            self.probe_notify.notify_waiters();
-        }
         if count > 0 {
             self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.last_sent.touch();
@@ -506,12 +506,19 @@ impl PeerState {
         Probe::Resend(frames)
     }
 
+    /// What wakes the retransmission timer of `stream_id` (see [`StreamTx::wake`]).
+    pub(crate) fn probe_waker(&self, stream_id: u16) -> Option<Arc<tokio::sync::Notify>> {
+        self.tx.lock().get(&stream_id).map(|tx| tx.wake.clone())
+    }
+
     /// This state no longer carries its session (ended, reset or replaced): senders
-    /// waiting for room give up.
+    /// waiting for room give up and retransmission timers end.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.tx_notify.notify_waiters();
-        self.probe_notify.notify_waiters();
+        for tx in self.tx.lock().values() {
+            tx.wake.notify_one();
+        }
     }
 
     /// Count one more stream with receive state; `false` when `max` are counted already.
@@ -1452,6 +1459,32 @@ mod tests {
             !peer.try_queue(0, 1, 64, stream_frame).arm_probe,
             "a parked timer is woken, not started again"
         );
+    }
+
+    #[tokio::test]
+    async fn a_send_wakes_only_the_timer_of_its_own_stream() {
+        let peer = PeerState::new(PeerAddr::Direct("127.0.0.1:1".parse().unwrap()));
+        for stream in [0, 1] {
+            let _ = peer.try_queue(stream, 1, 64, stream_frame);
+            peer.on_ack(stream, 2, 1024);
+            assert!(matches!(
+                peer.probe(stream, Duration::ZERO, Duration::from_secs(1)),
+                Probe::Idle
+            ));
+        }
+        let woken = |stream| {
+            let wake = peer.probe_waker(stream).unwrap();
+            async move {
+                tokio::time::timeout(Duration::ZERO, wake.notified())
+                    .await
+                    .is_ok()
+            }
+        };
+        let _ = peer.try_queue(0, 1, 64, stream_frame);
+        assert!(woken(0).await);
+        assert!(!woken(1).await, "another stream's parked timer was woken");
+        peer.retire();
+        assert!(woken(1).await, "retiring wakes every timer");
     }
 
     #[tokio::test]
