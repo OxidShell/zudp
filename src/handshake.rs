@@ -878,7 +878,8 @@ const HALF_OPEN_PER_NETWORK: usize = 16;
 /// Room for one more half-open handshake with `from`?  Each relay gets its own budget, a
 /// quarter of `max_peers`, so a relay feeding fake msg1s cannot crowd out direct handshakes
 /// or another relay's; direct handshakes share the full `max_peers`, at most
-/// [`HALF_OPEN_PER_NETWORK`] per source network.  States past the handshake timeout are
+/// [`HALF_OPEN_PER_NETWORK`] per source network, where one that proved its address
+/// replaces the oldest.  States past the handshake timeout are
 /// dropped first, so a full table frees its stale entries at once rather than at the next
 /// background tick.
 fn pending_budget(inner: &EngineInner, pending: &mut PendingMap, from: PeerAddr) -> bool {
@@ -896,12 +897,13 @@ fn pending_budget(inner: &EngineInner, pending: &mut PendingMap, from: PeerAddr)
     }
     match from {
         PeerAddr::Direct(addr) => {
-            let network = crate::rate::network_of(addr.ip());
-            let same_network = |k: &PeerAddr| {
-                k.direct()
-                    .is_some_and(|a| crate::rate::network_of(a.ip()) == network)
-            };
-            count(pending, &direct) < max && count(pending, &same_network) < HALF_OPEN_PER_NETWORK
+            if half_open_from(pending, addr) >= HALF_OPEN_PER_NETWORK {
+                // The engine only lets a first message this far from a full network when
+                // it carries a valid cookie: its sender lives there, and takes the slot of
+                // the oldest unfinished handshake from there.
+                evict_oldest_half_open(pending, addr);
+            }
+            count(pending, &direct) < max
         }
         PeerAddr::Relayed { relay, .. } => {
             count(
@@ -1155,6 +1157,52 @@ pub(crate) fn fail_unreachable(inner: &EngineInner, peer: PeerAddr) -> bool {
     tracing::debug!(target: "zudp::handshake", %peer, "relay reports the target unreachable");
     slot.fail(|| Outcome::Unreachable);
     true
+}
+
+/// Half-open XX responder states held for `from`'s source network.
+fn half_open_from(pending: &PendingMap, from: std::net::SocketAddr) -> usize {
+    let network = crate::rate::network_of(from.ip());
+    pending
+        .iter()
+        .filter(|(addr, _)| {
+            addr.direct()
+                .is_some_and(|a| crate::rate::network_of(a.ip()) == network)
+        })
+        .map(|(_, slot)| slot.responders.len())
+        .sum()
+}
+
+/// Drop the oldest half-open XX responder state of `from`'s source network.
+fn evict_oldest_half_open(pending: &mut PendingMap, from: std::net::SocketAddr) {
+    let network = crate::rate::network_of(from.ip());
+    let oldest = pending
+        .iter()
+        .filter(|(addr, _)| {
+            addr.direct()
+                .is_some_and(|a| crate::rate::network_of(a.ip()) == network)
+        })
+        .flat_map(|(addr, slot)| {
+            slot.responders
+                .iter()
+                .enumerate()
+                .map(move |(i, p)| (p.started, *addr, i))
+        })
+        .min();
+    let Some((_, addr, i)) = oldest else {
+        return;
+    };
+    if let Some(slot) = pending.get_mut(&addr) {
+        slot.responders.remove(i);
+        if slot.is_empty() {
+            pending.remove(&addr);
+        }
+    }
+}
+
+/// `true` when `from`'s source network holds all the half-open XX handshakes it may: a
+/// further first message from there must prove its address with a cookie.
+pub(crate) fn network_half_open_full(inner: &EngineInner, from: std::net::SocketAddr) -> bool {
+    half_open_from(&inner.pending.lock(), from) >= HALF_OPEN_PER_NETWORK
 }
 
 /// `true` when half-open XX responder states fill at least half of what direct handshakes

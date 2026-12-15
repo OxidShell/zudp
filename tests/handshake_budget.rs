@@ -190,3 +190,30 @@ async fn spoofed_handshake_noise_does_not_starve_rekeys() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// Someone filling a network's half-open handshakes (spoofing its address, or sharing it)
+/// cannot lock out a genuine XX client from there: it proves its address with a cookie
+/// and takes the oldest unfinished slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_network_still_admits_a_client_that_proves_its_address() {
+    let server: Socket = lo()
+        .port(0)
+        .security(Keypair::generate())
+        .listen()
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let socks = sockets_on(1, 16).await;
+    for s in &socks {
+        s.send_to(&xx_msg1(), addr).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (msg2, _) = replies(&socks).await;
+    assert_eq!(msg2, 16, "the network's half-open slots are not full");
+    lo().port(0)
+        .security(Keypair::generate())
+        .handshake_timeout(Duration::from_secs(2))
+        .connect::<Vec<u8>>(addr)
+        .await
+        .expect("a genuine client was locked out by half-open handshakes");
+}

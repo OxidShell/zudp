@@ -1946,8 +1946,12 @@ fn initiation_admitted(
         return true;
     }
     // An XX first message leaves half-open state behind: once that state fills half its
-    // table, only senders that prove their address get more of it.
-    if crate::handshake::is_xx_initiation(step) && crate::handshake::half_open_crowded(inner) {
+    // table, or what its source network may hold, only senders that prove their address
+    // get more of it.
+    if crate::handshake::is_xx_initiation(step)
+        && (crate::handshake::half_open_crowded(inner)
+            || crate::handshake::network_half_open_full(inner, from))
+    {
         return false;
     }
     inner.initiation_budget.lock().allow(())
