@@ -175,7 +175,7 @@ let pkt = conn.recv().await?;   // pkt.stream tells which stream delivered
 
 ## Reliability
 
-`send()` is reliable by default: the frame is buffered and retransmitted on NACK.
+`send()` is reliable by default: the frame is kept until the receiver acknowledges it and retransmitted on NACK or by the retransmission timer.  Sends are backpressured: with `sent_buffer` frames (or the receiver's window) unacknowledged on a stream, `send` waits for room, and fails with `Error::NoSession` if the session ends meanwhile.
 `send_unreliable()` sends a Datagram frame — no buffer, no retransmit, ~1 byte overhead.
 
 ```rust
@@ -303,7 +303,7 @@ if let Some(f)   = socket.peer_congestion_factor(peer_addr) { /* … */ }
 
 - `srtt()` / `peer_srtt()` — smoothed RTT as `Option<Duration>` (`None` until first Pong).
 - `congestion_factor()` — `srtt / min_rtt`; below 1.25 = path clear; above 1.25 = bloat.
-- NACK retransmits are automatically paced (up to 10 ms inter-send) when the token bucket is overdrawn; new sends are never delayed.
+- Neither new sends nor retransmissions are delayed by pacing; the flow-control window bounds what is in flight.
 - The 65 KB burst allowance covers typical game state syncs without any pacing delay.
 
 ---

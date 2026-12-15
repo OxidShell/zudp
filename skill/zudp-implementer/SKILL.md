@@ -81,6 +81,7 @@ IntroReq  (0x10): [peer:32B]                                                    
 PathChal. (0x12): [token:u64]                                                              + [0x12]  ← inside Secure only
 PathResp. (0x13): [token:u64]                                                              + [0x13]  ← inside Secure only
 Close     (0x15): [reason:u8]                                                               + [0x15]  ← inside Secure only (1 removed, 2 shutdown)
+Ack       (0x16): [next:u64] [window:u32] [stream_id:u16]                                  + [0x16]
 SessUnkn. (0x0D): [index:u32]                                                               + [0x0D]  ← security feature (wire v5)
 Intro     (0x11): [port:u16] [ip:4B|16B] [0x00 v4|0x01 v6] [peer:32B]                       + [0x11]  ← inside Secure only
 ```
@@ -105,19 +106,23 @@ breaks interoperability.
 - `stream_id = 0` is the default stream.  Stream IDs 0–65 534 are valid.
 
 ### NACK semantics
-- Send a Nack **immediately** when a gap is detected — there is no delayed-ACK timer.
-- Gap detection per stream: you received `seq = N` on stream `S` but `expected[S] = M` where `M < N`.
-  NACK every value in `[M, N)` on stream `S`.
+- Send a Nack **at once** when a frame opens a new gap: it lies past every frame received so far on stream `S`; NACK the values between the highest frame received and it (at most 128).  Never rescan what is buffered: the work stays proportional to the gap.
+- Repeat the missing values (first 128 holes from the next undelivered seq) whenever frames keep arriving behind a hole, at most once per half probe timeout, on a duplicate while frames are missing, and from a timer while the hole lasts: after a probe timeout (`2 × srtt`, clamped 10 ms–1 s; 100 ms without an RTT sample), doubling up to 1 s, back to the probe timeout on progress.
 - A Nack body carries `stream_id: u16` (after the seq list, before the type byte), then the seq list.  The seq list must be a multiple of 8 bytes; each 8-byte group is one `u64`.
 - Maximum 128 sequence numbers per Nack frame.
-- On receiving a Nack for stream `S`, retransmit frames from the stream-`S` send buffer for the listed seqs.
-  If a sequence has already been pruned from the send buffer, silently skip it.
+- On receiving a Nack for stream `S`, retransmit the listed unacknowledged frames of stream `S`, each at most once per half probe timeout.  Mark a frame as resent only when it is actually queued for sending.
+
+### Ack and flow control (wire version 6)
+- `Ack (0x16): [next:u64] [window:u32] [stream_id:u16] + [0x16]`: every seq below `next` was received; the receiver takes frames up to `next + window - 1`.
+- Receiver: send one at once when `next` advanced by an eighth of the receive window or the window reopened from below that; otherwise within 5 ms of anything new and of a duplicate.  Repeat a reopened window 3 times, a probe timeout apart and doubling.
+- Sender: keep every frame until an Ack covers it — never evict an unacknowledged frame.  At most `min(sent_buffer, window)` frames are unacknowledged per stream (window 1 024 before the first Ack); a sender without room **waits** (backpressure) and fails only when the session ends.
+- Record a frame before its first transmission, so a failed send leaves no hole: the retransmission timer delivers it.
+- Retransmission timer per stream while frames are unacknowledged: after a probe timeout without an acknowledgement, resend the oldest and the newest unacknowledged frame; double the timeout up to 1 s; reset on progress.  This recovers a lost tail and lost Nacks.
+- The side that did not open a session pings at once, so both ends have an RTT sample.
 
 ### Send buffer
-- Keep the fully-encoded wire bytes for every reliable frame sent, keyed by `(stream_id, seq)`.
-- Use one sorted map per stream (BTreeMap / SortedDict / TreeMap) so pruning old entries is O(log n).
-- Prune all stream buffers older than `sent_prune_age` (default 10 s) on a background tick.
-- **Cap per-stream send buffer at `MAX_SENT_FRAMES_PER_STREAM` (1 024) entries.** When the cap is reached, evict the oldest entry (`pop_first`) before inserting the new one.  A NACK for the evicted sequence cannot be honoured — log a warning but continue normally.  Without the cap, a fast sender on a slow path exhausts memory.
+- Keep the plain encoded frame of every unacknowledged reliable frame, keyed by `(stream_id, seq)` in a sorted map per stream; drop entries below each Ack's `next`.
+- The per-stream cap is the flow-control window above: reaching it makes the sender wait, never evicts.
 
 ### Reorder buffer
 One reorder buffer per `(peer, stream_id)` pair:
@@ -125,7 +130,7 @@ One reorder buffer per `(peer, stream_id)` pair:
 on recv(stream_id, seq, payload):
     expected = expected_seq[stream_id]   # starts at 1
     if seq < expected:         drop (duplicate)
-    if seq > expected:         buffer[seq] = payload; NACK stream_id [expected, seq)
+    if seq > expected:         buffer[seq] = payload; NACK the new gap (highest received, seq)
     if seq == expected:
         deliver payload
         expected_seq[stream_id] += 1
@@ -179,25 +184,27 @@ if tokens < 0: suggest_sleep = min(−tokens / pacing_rate, 10 ms)
 
 **Send-path policy**:
 - New sends (reliable + fragment): consume tokens, **never sleep** — gaming latency budget.
-- NACK retransmits: consume tokens, **sleep up to 10 ms** if overdrawn — retransmit is already late, small delay acceptable. Run in a spawned task so the recv loop is never blocked.
+- NACK retransmits: consume tokens, never sleep — the flow-control window bounds what is in flight, and a retransmission held behind the debt of unpaced new sends stalls the stream.  Run in a spawned task so the recv loop is never blocked.
 - Unreliable datagrams: bypass CC entirely.
 
 **Exposed metrics**: `srtt(): Option<Duration>`, `congestion_factor(): Option<f64>` (= srtt/min_rtt).
 
 ### Per-IP rate limiting
 - One token bucket per source IP address. Tokens refill at `max_pps` per second, cap at `burst = max(max_pps / 5, 1)`.
+- Charge handshake frames only after they decode and pass the free checks (`mac1`), and per source only under load (more than twice `handshake_load_limit` handshake frames per second in total): a spoofer must not be able to starve a session's rekeys.
+- Charge each buffered received frame its payload plus a fixed bookkeeping cost (64 B; 256 B for a fragment, which may open an assembly) against a per-peer and a per-socket receive budget; keep an assembly's pieces in a map, never preallocate `frag_total` slots.
 - Each accepted packet consumes one token.  If the bucket has fewer than one token, the packet is dropped before frame parsing.
 - Prune idle buckets (no traffic for 60 s) on a background tick to prevent unbounded memory growth.
 - Applied on the receive path only — no rate limiting on sends.
 
 ### Peer table cap
 - Track at most `max_peers` distinct remote addresses.
-- When a packet arrives from an unknown address and the table is at capacity, **evict the least-recently-seen peer** (LRU by `last_seen` timestamp) and insert the new one.  The new peer is processed normally; the evicted peer is simply removed from the table (its in-flight NACKs will time out).  Increment a `dropped_peer_cap` counter on each eviction.
+- When a packet arrives from an unknown address and the table is at capacity, **evict the least-recently-seen peer** (LRU by `last_seen`, over a random sample of the table) and insert the new one.  The new peer is processed normally; the evicted peer is simply removed from the table (its in-flight NACKs will time out).  Increment a `dropped_peer_cap` counter on each eviction.
 - Do **not** silently drop the new peer's packet — LRU eviction ensures active peers displace idle ones, which is the correct behaviour under a connection flood.
 
 ### NACK retransmit pool cap
-- Run NACK retransmits in spawned tasks (not in the recv loop) so pacing sleeps don't block receiving.
-- Cap the number of concurrent retransmit tasks at `MAX_RETRANSMIT_TASKS` (32).  If the pool is full when a NACK arrives, log a warning and drop the NACK batch — the remote will re-NACK.  Without the cap, an adversary flooding NACKs can spawn unlimited tasks.
+- Run NACK retransmits in spawned tasks (not in the recv loop) so sends don't block receiving.
+- Cap the number of concurrent retransmit tasks at `MAX_RETRANSMIT_TASKS` (32).  If the pool is full when a NACK arrives, drop the NACK batch without marking its frames as resent — the remote will re-NACK.  Without the cap, an adversary flooding NACKs can spawn unlimited tasks.
 
 ### Inbound channel backpressure
 - The engine delivers decoded payloads to the application via a bounded channel (`INBOUND_CAP = 1 024` slots, about 1 ms at 10 Gbit/s; a deeper queue only adds latency under load).
@@ -318,7 +325,8 @@ Do not mark the implementation done until every item passes.
 - [ ] Cipher: AES-256-GCM when both hellos set capability bit 0, ChaCha20-Poly1305 otherwise; transport keys are the two halves of the Noise split, nonce = 4 zero bytes + counter (LE for ChaCha, BE for AES).
 - [ ] Noise IK (steps 4 and 5) completes in one round trip when the initiator knows the responder key; the initiation carries `[hello][timestamp: u64][rekeys: u32]`; a replayed initiation opens nothing.
 - [ ] Rekey: after `rekey_after` the key initiator runs IK with `rekeys` = the session's remote index; responder stages the new key and only sends with it after a frame arrives under it; no frame is lost; keys die at 1.5 × `rekey_after`.
-- [ ] Every handshake uses the Noise prologue `"zudp" ‖ WIRE_VERSION` (5 bytes).
+- [ ] Every handshake uses the Noise prologue `"zudp" ‖ WIRE_VERSION` (5 bytes; `WIRE_VERSION` is 6).
+- [ ] Reliable streams under 10% random loss, with a lost tail, deliver every message; a sender with a full window waits instead of evicting.
 - [ ] An IK initiation ends with `mac1 = HMAC-SHA256("zudp/5 mac1" ‖ responder static key, noise msg)[..16]`; a responder drops one with a wrong `mac1` before any DH or cookie.
 - [ ] Under load (initiations above the limit) the responder answers with `CookieReply` (0x14) and the initiator resends with the cookie MAC (step bit 7); only initiations whose Noise message is at least 32 B get one.
 - [ ] A responder holds an IK session aside until a frame under its keys arrives; only then it becomes the peer at that address (one-way initiations evict nobody and replace no session).

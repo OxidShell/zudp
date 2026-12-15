@@ -147,8 +147,18 @@ stalls under loss. A large reliable message leaves the same way: its fragments a
 back to back and handed to the kernel a run at a time (a 1 MB message is about 20 segmented
 sends instead of 740 single ones), and `send_many` does the same for a burst of reliable
 messages. Retransmissions are framed again from the message's own bytes, so the send buffer
-holds no second copy. New reliable frames are not paced: a sender that outruns its receiver
-loses frames to the receiver's buffers and recovers them by NACK, so bulk transfers belong on
+holds no second copy.
+
+Reliable streams are acknowledged and flow-controlled: every frame is kept until the receiver
+acknowledges it, and at most `sent_buffer` frames (default 1 024, and never more than the
+receiver's window) are in flight per stream. A sender with no room waits, so `send`,
+`send_many` and `send_stream` are backpressured: they return once the receiver made room, or
+fail with `Error::NoSession` when the session ends. Losses are recovered by NACKs (sent when a
+gap appears and repeated on a timer while it lasts) and by a retransmission timer that resends
+the oldest and newest unacknowledged frames after a probe timeout without acknowledgement, so a
+lost tail or lost NACKs never stall a stream. Through a path losing 10% of its datagrams, a
+1 MB message arrives in about 0.1 s on loopback and 20 000 messages of 1.2 kB in about 0.4 s
+(`tests/loss.rs`). New reliable frames are not paced; bulk transfers still belong on
 unreliable datagrams with their own congestion control.
 
 ## Congestion control
@@ -158,7 +168,7 @@ Built-in BBR-lite per peer — RTT-based, not loss-based, so it detects queue bu
 - RTT measured from Ping/Pong echo timestamps; EWMA smoothed.
 - Pacing rate adjusts: backs off when `srtt > 1.25 × min_rtt`, probes up otherwise.
 - 65 KB burst allowance covers typical game state syncs without any delay.
-- NACK retransmits are paced (up to 10 ms inter-send); new sends are never delayed.
+- Neither new sends nor retransmissions are delayed by pacing; the flow-control window bounds what is in flight.
 
 ```rust
 // query congestion state on a conn
@@ -212,18 +222,19 @@ Zudp::default().rate_limit(500.0) …
 // reach the key exchange; real peers pay one extra round trip.
 Zudp::default().handshake_load_limit(1000.0) …
 
-// Peer table cap — evicts the least recently seen of a sample of peers when full.
+// Peer table cap — evicts the least recently seen of a random sample of peers when full.
 // Only installed sessions count: an IK session waits aside until its first frame
 // proves its address, so one-way initiations cannot push peers out.
 Zudp::default().max_peers(512) …
 
-// Per peer: streams with receive state (default 1 024) and received bytes held out of
-// order, for the application or in incomplete messages (default 16 MiB).
-Zudp::default().max_recv_streams(256).recv_buffer(4 << 20) …
+// Per peer: streams with receive state (default 1 024) and memory held for frames out of
+// order, waiting for the application or in incomplete messages (default 16 MiB); for all
+// peers together (default 256 MiB).  Each frame counts its payload plus its bookkeeping.
+Zudp::default().max_recv_streams(256).recv_buffer(4 << 20).recv_buffer_total(64 << 20) …
 
 ```
 
-Every per-source limiter tracks at most 65 536 sources; beyond that, untracked sources share one budget. The address of an installed secure session gets a handshake budget of its own, so rekeys of many sessions behind one NAT address never starve. A Nack lists at most 128 sequence numbers, and each NACKed frame is resent at most once per half round trip. `MtuAck` replies are limited to 10 per second per source network.
+Every per-source limiter tracks at most 65 536 sources; beyond that, untracked sources share one budget. Handshake frames are charged only once they decode, and per source only under load; under load the address of an installed secure session has a handshake budget of its own, so rekeys of many sessions behind one NAT address never starve. A source network holds at most 16 half-open XX handshakes, and once half-open handshakes fill half their table every XX first message needs a cookie. A Nack lists at most 128 sequence numbers, and each NACKed frame is resent at most once per half round trip. `MtuAck` replies are limited to 10 per second per source network.
 
 Logs at `info`, `warn` and `error` never carry peer addresses; those appear only at `debug` and `trace`.
 
@@ -372,19 +383,23 @@ alice.punch(bob_handle)?;
 
 ### Relay node
 
-A relay node is a secure socket with `.relay_node(limits, policy)`. It only ever sends to static keys that hold a session with it — never to an address a client names — so it cannot be used to reflect traffic. Budgets apply per client key, per source network (an IPv4 address or an IPv6 /64) and for the whole node; a frame has to fit all three. Sessions are capped per source network and per IPv6 /48, and a full session table makes room in its heaviest prefix: a newcomer whose prefix is at least as heavy as any other displaces its own prefix's least recently seen session, otherwise the least recently seen session among the prefixes tied for the most sessions goes. A flood from one allocation therefore displaces its own sessions first; a client elsewhere is only displaced once its prefix holds as many sessions as the heaviest one. IPv4 is accounted per address: users behind one carrier-grade NAT share one budget (the alternative, per /24, would lump even more strangers together). Handshakes are budgeted per network (/64), so rotating addresses inside an allocation buys nothing. A client's pending introductions are released when its session ends.
+A relay node is a secure socket with `.relay_node(limits, policy)`. It only ever sends to static keys that hold a session with it — never to an address a client names — so it cannot be used to reflect traffic. Budgets apply per client key, per source network (an IPv4 address or an IPv6 /64) and per prefix (IPv6 /48 or IPv4 address) for every frame a client sends; only frames the policy allows to a connected target are then charged to the whole node, and while the node's budget runs low the prefixes that used most of their own are turned away first. Sessions are capped per IPv6 /64, per IPv4 address (512 by default, for carrier-grade NAT) and per IPv6 /48, and a full session table makes room in its heaviest prefix (an IPv4 address weighs its sessions divided by 8): a newcomer whose prefix weighs at least as much as any other displaces its own prefix's least recently seen session, otherwise one of the heaviest prefixes pays. A flood from one allocation therefore displaces its own sessions first. Handshakes are budgeted as on any socket, so rotating addresses inside an allocation buys nothing. A client's pending introductions are released when its session ends.
 
 | Limit (`RelayLimits`) | Default | When exceeded |
 |---|---|---|
 | `packet_rate` / `byte_rate` per client key | 2 000 frames/s (burst 400), 4 MB/s (burst 1 MB) | dropped, `relay_dropped_rate_limited` |
 | `ip_packet_rate` / `ip_byte_rate` per source network | 4 000 frames/s (burst 800), 8 MB/s (burst 2 MB) | dropped, `relay_dropped_rate_limited` |
-| `total_packet_rate` / `total_byte_rate` whole node | 50 000 frames/s (burst 10 000), 50 MB/s (burst 10 MB) | dropped, `relay_dropped_rate_limited` |
+| `prefix_packet_rate` / `prefix_byte_rate` per IPv6 /48 (IPv4 address) | 8 000 frames/s (burst 1 600), 16 MB/s (burst 4 MB) | dropped, `relay_dropped_rate_limited` |
+| `total_packet_rate` / `total_byte_rate` whole node | 50 000 frames/s (burst 10 000), 50 MB/s (burst 10 MB); heavy prefixes shed first below a quarter of the burst | dropped, `relay_dropped_rate_limited` |
 | `max_inner(bytes)` | 1 500 | dropped, `relay_dropped_oversize` |
-| `max_sessions_per_ip(per_network, per_prefix)` | 64 per /64 (or IPv4 address), 256 per IPv6 /48 | that scope's least recently seen session evicted, `relay_sessions_evicted` |
+| `max_sessions_per_ip(per_network, per_prefix)` | 64 per IPv6 /64, 256 per IPv6 /48 | that scope's least recently seen session evicted, `relay_sessions_evicted` |
+| `max_sessions_per_ipv4(sessions)` | 512 per IPv4 address | that address's least recently seen session evicted, `relay_sessions_evicted` |
 | full session table (`max_peers`) | 1 024 | the heaviest prefix's least recently seen session evicted, `relay_sessions_evicted` |
-| pending introductions | 16 per client, 64 per network, 256 per IPv6 /48 (own oldest evicted), 4 096 total (heaviest prefix makes room) | — |
+| introduction requests | 4/s (burst 16) per client key; pending: 16 per client, 64 per network, 256 per IPv6 /48 (own oldest evicted), 4 096 total (heaviest prefix makes room) | ignored |
+| `Unreachable` answers | 10/s (burst 20) per client key | not sent |
 | `max_peers` (socket-wide) | 1 024 | LRU eviction of clients |
-| handshakes per source network (socket-wide) | 20/s | dropped, `dropped_rate_limited` |
+| relayed handshake initiations (client side) | 5/s per relayed peer; 20/s per relay for peers without a session | dropped, `dropped_rate_limited` |
+| handshakes per source network (socket-wide, under load) | 20/s | dropped, `dropped_rate_limited` |
 
 The policy (`RelayPolicy`, or any `Fn(&[u8; 32], &[u8; 32]) -> bool`) is consulted for every relayed frame and introduction and can be replaced at runtime with `socket.set_relay_policy(Some(Arc::new(policy)))`; `None` relays nothing.
 
@@ -424,9 +439,13 @@ while let Ok(event) = events.recv().await {
 
 Direct connections work for client→server topologies where the server has a public IP. Peers that are both behind NAT connect through a relay node (see [Relay and NAT traversal](#relay-and-nat-traversal)).
 
-## Wire version 5
+## Wire version 6
 
-`WIRE_VERSION` is 5; peers on another version ignore each other's handshakes. Changes from 4:
+`WIRE_VERSION` is 6; peers on another version ignore each other's handshakes. Changes from 5:
+
+- Reliable streams are acknowledged and flow-controlled: `Ack` (`0x16`: `[next: u64][window: u32][stream_id: u16]`) reports the first sequence number not received and how many frames the receiver takes from there. A sender keeps every frame until it is acknowledged, never has more than the window in flight, and waits for room, so a version 5 receiver, which never acknowledges, would stall it: the version changes. Without security there is no version check, so plain sockets of both versions must not be mixed.
+
+Changes from 4 to 5:
 
 - Every Noise handshake uses the prologue `"zudp" ‖ WIRE_VERSION`, so keys of two wire versions never match whatever the version byte says.
 - An IK initiation ends with a 16-byte `mac1` keyed by the responder's static key (WireGuard's `mac1`): without it the responder does no Diffie-Hellman and sends nothing, not even a cookie.

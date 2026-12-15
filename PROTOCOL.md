@@ -1,6 +1,6 @@
 # ZUDP Protocol Specification
 
-Wire version 5 — the wire format is not yet stable.
+Wire version 6 — the wire format is not yet stable.
 
 ---
 
@@ -8,7 +8,7 @@ Wire version 5 — the wire format is not yet stable.
 
 ZUDP is a UDP-based protocol that adds optional reliability, ordered delivery, transparent fragmentation, keepalives, end-to-end relayed sessions with hole punching for NAT traversal, and LAN peer discovery on top of raw UDP datagrams.
 
-Every packet is a single UDP datagram. The protocol has no handshake, no connection state at the network level, and no acknowledgement of received packets — only negative acknowledgement (NACK) of missing ones.
+Every packet is a single UDP datagram. Without security the protocol has no handshake. Reliable streams are acknowledged cumulatively (`Ack`, which also carries the receiver's window) and missing frames are asked for with negative acknowledgements (`Nack`).
 
 ---
 
@@ -50,10 +50,11 @@ All multi-byte integers are **big-endian**.
 | `0x13` | PathResponse *(inside Secure only)* | 9 B |
 | `0x14` | CookieReply | 33 B |
 | `0x15` | Close *(inside Secure only)* | 2 B |
+| `0x16` | Ack | 15 B |
 
 ### Wire version
 
-The session protocol is versioned by `WIRE_VERSION` (currently **5**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Version 4 shortened session indexes to 32 bits, made the handshake negotiate the transport cipher (AES-256-GCM or ChaCha20-Poly1305), added Noise IK (steps 4 and 5) with rekeying, and cookies for handshakes under load (`CookieReply`, the cookie MAC flag on the step byte). Version 5 binds the wire version into every Noise handshake through the prologue `"zudp" ‖ WIRE_VERSION` (5 bytes), ends every IK initiation with a 16-byte `mac1` keyed by the responder's static key (see *Handshake*), and extends path validation (`PathChallenge` / `PathResponse`) to direct sessions that change address (see *Network Migration*). Discovery has its own `proto_ver` (see *Discovery*).
+The session protocol is versioned by `WIRE_VERSION` (currently **6**), carried in every Handshake frame. A responder ignores handshakes from another version, so mismatched peers fail with `HandshakeTimeout` instead of exchanging garbage. Version 2 added the handshake `step`/`version` bytes, the session index in Secure frames and the SessionUnknown frame. Version 3 removed the plaintext `Relay` frame, added the relay frames `Via`, `ViaFrom`, `Unreachable`, `IntroRequest`, `Intro`, `PathChallenge` and `PathResponse` (all only valid inside a Secure frame), and an anti-replay window on Secure frames. Version 4 shortened session indexes to 32 bits, made the handshake negotiate the transport cipher (AES-256-GCM or ChaCha20-Poly1305), added Noise IK (steps 4 and 5) with rekeying, and cookies for handshakes under load (`CookieReply`, the cookie MAC flag on the step byte). Version 5 binds the wire version into every Noise handshake through the prologue `"zudp" ‖ WIRE_VERSION` (5 bytes), ends every IK initiation with a 16-byte `mac1` keyed by the responder's static key (see *Handshake*), and extends path validation (`PathChallenge` / `PathResponse`) to direct sessions that change address (see *Network Migration*). Version 6 adds the `Ack` frame and flow control on reliable streams (see *Reliability*): a sender keeps every frame until it is acknowledged and never has more in flight than the receiver's window, so a receiver that never acknowledged would stall it; peers of version 5 and 6 therefore must not talk. The `mac1` label keeps its `zudp/5` text: it only separates domains, and the prologue binds the version. Discovery has its own `proto_ver` (see *Discovery*).
 
 Frames that only ever travel inside a Secure frame can be added within a wire version when ignoring them is harmless. A receiver opens the Secure frame first (authentication, replay window, liveness, roaming), then decodes the inner frame; an inner frame type it does not know fails to decode and is dropped with a log line, and nothing else changes. `Close` (`0x15`) was added this way in wire version 4: a peer that does not know it ignores the notice and notices the end of the session by its peer timeout, as before. Frames a receiver must understand, and anything that changes the handshake or the Secure framing, still need a new version.
 
@@ -96,8 +97,21 @@ Negative acknowledgement. Requests retransmission of one or more sequence number
 - `stream_id`: identifies which stream's sequence space the listed numbers belong to.
 - The `seq` body must be a multiple of 8 bytes; each 8-byte group is one `u64` sequence number.
 - Maximum sequences per Nack: 128 (`MAX_NACK_SEQS`). A Nack listing more is rejected whole.
-- Nacks are sent immediately when a gap is detected in the received sequence space for a stream.
-- The sender retransmits the buffered frame (the same bytes, sealed again) for each requested sequence number, each frame at most once per half probe timeout (`srtt`, clamped to 5 ms–500 ms; 50 ms before the first RTT sample) however often and however many times it is listed: a receiver repeats its Nack for every frame that arrives after a gap, and repeats must not multiply what is sent. Frames older than `sent_prune_age` (default 10 s) have been pruned and cannot be retransmitted.
+- A Nack is sent at once when a frame opens a new gap (it names that gap only, so the work is proportional to the gap, not to what is buffered), again whenever frames keep arriving behind a hole (at most once per half probe timeout), and from a timer while the hole lasts: after a probe timeout (`2 × srtt`, clamped to 10 ms–1 s; 100 ms before the first RTT sample), doubling up to 1 s, and back to the probe timeout when the stream makes progress. A duplicate of a frame already received also prompts a Nack when frames are missing.
+- The sender retransmits the buffered frame (the same bytes, sealed again) for each requested sequence number, each frame at most once per half probe timeout however often and however many times it is listed, so repeated Nacks never multiply what is sent. A frame is only marked as resent when it is queued for sending; a Nack that finds the retransmit pool full is left for the receiver's next one. Unacknowledged frames are never pruned: they stay until acknowledged or until the session ends.
+
+### Ack — `0x16`
+
+Cumulative acknowledgement and flow control on one stream.
+
+```
+[next: u64] [window: u32] [stream_id: u16] [0x16]
+```
+
+- `next`: every sequence number below it was received (delivered or buffered for delivery).
+- `window`: frames the receiver takes from `next` on; the sender never has a frame at or beyond `next + window` in flight.
+- Sent when `next` advances by an eighth of the receive window, or when the window reopens from below that, at once; otherwise within 5 ms (`ACK_DELAY`) of anything new to acknowledge, and within 5 ms of a duplicate (the sender is probing, so the last Ack may be lost). A window that reopens is advertised three more times, a probe timeout apart and doubling, in case the update is lost.
+- An Ack for frames the sender never sent, or older than one already received, is ignored. On a secured socket it only travels inside a Secure frame.
 
 ### Ping — `0x03`
 
@@ -137,7 +151,7 @@ One slice of a fragmented reliable message on a specific stream. Messages exceed
 - `frag_idx`: zero-based index of this fragment within the message (0 ≤ `frag_idx` < `frag_total`).
 - `seq`: each fragment occupies its own slot in the per-stream reliable sequence space, just like a Stream frame. The reassembler is triggered only after all `frag_total` sequence numbers have been delivered in order on the stream.
 
-Reassembly uses a pre-allocated `Vec<Option<Bytes>>` of length `frag_total`. A fragment whose `frag_total` differs from the one its message started with is dropped. Each held fragment is a copy of its own (a slice would pin the whole receive buffer it arrived in). When all slots are filled the fragments are concatenated in index order. Incomplete assemblies are pruned after `sent_prune_age`.
+Reassembly keeps the pieces received so far in a map ordered by `frag_idx`, so an assembly costs what has arrived, never what its sender announced. A fragment whose `frag_total` differs from the one its message started with is dropped. Each held fragment is a copy of its own (a slice would pin the whole receive buffer it arrived in). When all slots are filled the fragments are concatenated in index order. Incomplete assemblies are pruned after `sent_prune_age`.
 
 ### Relay frames — `0x06`, `0x0E`–`0x11` *(feature: `security`)*
 
@@ -175,9 +189,9 @@ A relayed frame carries 62 bytes more than a direct one (`Via`/`ViaFrom` header 
 
 A client with a secure session to relay node R opens a session with key `T` through R (`connect_via(R, T)`): the Noise IK handshake (the initiator knows `T`) and all subsequent Secure frames of that session travel as `inner` bytes. Each end addresses the other as `PeerAddr::Relayed { relay: R, key }`; the handle stays the same for the whole session. Reliability, fragmentation, congestion control, keepalives, timeouts and peer events work as for direct peers. Pinned keys apply to relayed handshakes exactly as to direct ones. An `Unreachable` answer fails a pending handshake with `Error::Unreachable`, and ends an established session that has no direct path with `PeerEvent::Disconnected { reason: Unreachable }`.
 
-**Accepted relays.** A client processes `ViaFrom` only from relays it accepted for inbound sessions (`accept_relayed_from`), or for sessions it opened through that relay itself (a pending or established handshake with that handle); everything else is dropped (`dropped_relay_unaccepted`). Relayed handshake initiations (msg1) are limited to 20/s per relay, each relay has its own budget of half-open handshakes (`max_peers / 4`, at least 8) separate from direct ones, and established sessions through one relay may take at most `max_peers / 2` slots (the least recently seen of them is evicted). Installing any session respects `max_peers` (LRU eviction).
+**Accepted relays.** A client processes `ViaFrom` only from relays it accepted for inbound sessions (`accept_relayed_from`), or for sessions it opened through that relay itself (a pending or established handshake with that handle); everything else is dropped (`dropped_relay_unaccepted`). Relayed handshake initiations (msg1) are limited to 5/s per relayed peer (relay and key, which the relay vouches for) and, for peers without a session or handshake with us, to 20/s per relay in total, so one client flooding through a relay cannot starve the others' rekeys; each relay has its own budget of half-open handshakes (`max_peers / 4`, at least 8) separate from direct ones, and established sessions through one relay may take at most `max_peers / 2` slots (the least recently seen of them is evicted). Installing any session respects `max_peers` (LRU eviction).
 
-**Hole punching.** Punching is only started for approved peers: keys pinned with `pin_remote_key`, or keys the application approved with `punch(peer)`. For those, both ends send `IntroRequest { peer }` to R after installing the session (again every 30 s while their traffic still goes through R; `punch` asks at once). R only answers when both requests are present within 10 s and its policy allows the pair: it sends each side `Intro { peer, addr }` with the public address it observes for the other. A client accepts an `Intro` only within 10 s of its own request for that peer (once per request), runs one punch campaign per peer at a time, and refuses unspecified, multicast and broadcast addresses, port 0, and private / link-local (loopback) addresses unless the relay's own address is private (loopback). Each side then sends up to 10 encrypted Pings, 100 ms apart, of the end-to-end session straight to `addr`.
+**Hole punching.** Punching is only started for approved peers: keys pinned with `pin_remote_key`, or keys the application approved with `punch(peer)`. For those, both ends send `IntroRequest { peer }` to R after installing the session (again every 30 s while their traffic still goes through R; `punch` asks at once). R only answers when both requests are present within 10 s and its policy allows the pair: it sends each side `Intro { peer, addr }` with the public address it observes for the other. A client accepts an `Intro` only within 10 s of its own request for that peer (once per request), runs one punch campaign per peer at a time, and refuses unspecified, multicast and broadcast addresses, `0.0.0.0/8` and `240.0.0.0/4`, port 0, and private / link-local (loopback) addresses unless the relay's own address is private (loopback). An IPv4 address embedded in an IPv6 one (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16`) is judged as that IPv4 address, and the deprecated site-local `fec0::/10` counts as private. Each side then sends up to 10 encrypted Pings, 100 ms apart, of the end-to-end session straight to `addr`.
 
 Once punched, *everything* of the session — data, NACKs, retransmits, tail-loss probes, keepalives, Pongs, SessionUnknown hints — goes over the direct path, so the session keeps working, loss recovery included, even if the relay disappears. Handshake messages (including re-handshakes) always go through the relay. A new session with the same handle (the peer restarted) starts on the relay again and reports `PathChanged { path: Relayed(R) }` before its `Reset`.
 
@@ -190,7 +204,7 @@ PathChallenge : [token: u64] [0x12]
 PathResponse  : [token: u64] [0x13]
 ```
 
-**Relay node.** A socket built with `relay_node(limits, policy)` keeps an index from static key to session and forwards `Via` frames as `ViaFrom` frames to the session of the named key. It never sends to an address a client supplies, so it cannot reflect traffic. Without a policy (`set_relay_policy(None)`) it relays nothing. Every frame is charged to three packet+byte token buckets — per client key, per source network (IPv4 address or IPv6 /64) and for the whole node (defaults: 2 000/s burst 400 and 4 MB/s burst 1 MB; 4 000/s burst 800 and 8 MB/s burst 2 MB; 50 000/s burst 10 000 and 50 MB/s burst 10 MB). Inner frames above `max_inner` (1 500 B) are dropped. Pending introduction requests are capped at 16 per client, 64 per network and 256 per IPv6 /48 (IPv4 address), a new one evicting that scope's own oldest; a repeated request only refreshes the pending one. At 4 096 in total, room is made in the heaviest prefix the same way as for sessions. At most 64 secure sessions are kept per source network and 256 per IPv6 /48 (`max_sessions_per_ip(per_network, per_prefix)`); a new one evicts that scope's least recently seen session. When the session table (`max_peers`) is full, room is made in the heaviest prefix (IPv6 /48, IPv4 address): the newcomer's own prefix when it is at least as heavy as any other, otherwise the least recently seen session among the prefixes tied for the most sessions. A flood from one allocation therefore displaces its own sessions first; a session elsewhere is only displaced once its prefix is as heavy as the heaviest. IPv4 is accounted per address: users behind one carrier-grade NAT share one budget. Handshakes are rate-limited per source network (/64). The relay can always end a relayed session early (`Unreachable`, forged `SessionUnknown`), which is no more than it could do by dropping traffic.
+**Relay node.** A socket built with `relay_node(limits, policy)` keeps an index from static key to session and forwards `Via` frames as `ViaFrom` frames to the session of the named key. It never sends to an address a client supplies, so it cannot reflect traffic. Without a policy (`set_relay_policy(None)`) it relays nothing. Every frame a client sends is charged to packet+byte token buckets per client key, per source network (IPv4 address or IPv6 /64) and per prefix (IPv6 /48, IPv4 address) (defaults: 2 000/s burst 400 and 4 MB/s burst 1 MB; 4 000/s burst 800 and 8 MB/s burst 2 MB; 8 000/s burst 1 600 and 16 MB/s burst 4 MB). Only a frame the policy allows to a connected target is then charged to the whole node's budget (50 000/s burst 10 000 and 50 MB/s burst 10 MB); while that budget is below a quarter of its burst, a prefix that has used more than half of its own burst is turned away first, so one allocation cannot take the node. `Unreachable` answers are limited to 10/s (burst 20) per client key. Inner frames above `max_inner` (1 500 B) are dropped. Introduction requests are limited to 4/s (burst 16) per client key; pending ones are capped at 16 per client, 64 per network and 256 per IPv6 /48 (IPv4 address), a new one evicting that scope's own oldest; a repeated request only refreshes the pending one. At 4 096 in total, room is made in the heaviest prefix (the newcomer's own when it is at least as heavy as any other). Each step looks at one scope's requests only. At most 64 secure sessions are kept per IPv6 /64, 512 per IPv4 address (`max_sessions_per_ipv4`: carrier-grade NAT puts many users behind one address) and 256 per IPv6 /48 (`max_sessions_per_ip(per_network, per_prefix)`); a new one evicts that scope's least recently seen session. When the session table (`max_peers`) is full, room is made in the heaviest prefix, an IPv4 address weighing its sessions divided by 8 (a shared address is not one site): the newcomer's own prefix when it weighs at least as much as any other, otherwise one of the heaviest. Sessions are indexed by network and prefix, so making room looks at those scopes only. A flood from one allocation therefore displaces its own sessions first. Handshakes are budgeted as on any socket (see *Per-IP rate limiting*). The relay can always end a relayed session early (`Unreachable`, forged `SessionUnknown`), which is no more than it could do by dropping traffic.
 
 ### Handshake — `0x09` *(feature: `security`)*
 
@@ -330,33 +344,27 @@ Up to 65 535 independent reliable streams are supported per peer pair (stream ID
 
 **No head-of-line blocking**: packet loss on stream 1 does not affect delivery on stream 0. NACKs carry the `stream_id` so retransmission is targeted to the correct stream's send buffer.
 
-### Send buffer
+### Send buffer and flow control
 
-The sender keeps a `BTreeMap<seq, (plain_frame, sent_at)>` per (peer, stream). Entries are inserted on send and pruned when older than `sent_prune_age` (default 10 s). The **plain** (pre-encryption) wire frame is stored, so NACK retransmits can re-encrypt with a fresh nonce (nonce reuse is forbidden).
+The sender keeps every reliable frame of a (peer, stream) until an `Ack` covers it: the **plain** (pre-encryption) frame, so a retransmission is sealed again under a fresh nonce. A frame is recorded before it is first sent, so one whose first transmission fails (an I/O error, a key that just expired) is still delivered by retransmission and never leaves a hole in the sequence space.
+
+At most `min(sent_buffer, window)` frames (`sent_buffer` default 1 024; `window` from the receiver's last Ack, 1 024 before the first) are unacknowledged per stream. A sender with no room waits: `send`, `send_many`, `send_stream` and friends are **backpressured** and return once the receiver made room (they fail with `Error::NoSession` if the session ends meanwhile). A batch send hands what it has sealed to the kernel before it waits, so the frames the receiver must acknowledge are on their way.
 
 ### Receive reorder buffer
 
-The receiver keeps a `BTreeMap<seq, Inbound>` per (peer, stream) and an `expected_seq` counter (starts at 1) per stream:
+The receiver keeps a `BTreeMap<seq, Inbound>` per (peer, stream), an `expected_seq` counter (starts at 1; the next frame handed to the application) and the first sequence number not received yet (`next` in its Acks):
 
 - Frame at `seq == expected_seq`: deliver immediately, then drain consecutive buffered entries.
-- Frame at `seq > expected_seq`: NACK the first 128 seqs in `[expected_seq, seq)` not already buffered, buffer this frame.
+- Frame at `seq > expected_seq`: buffer it; when it lies past every frame received so far, NACK the new gap (at most 128 seqs).
 - Frame at `seq ≥ expected_seq + window` (window = `max(sent_buffer, 1024)`): dropped, so a forged sequence number cannot make the receiver track an unbounded gap.
-- In-order payloads are handed to the application only when the inbound channel has room; otherwise they stay buffered and delivery resumes as soon as the application reads again (no reliable data is dropped for backpressure).
+- In-order payloads are handed to the application only when the inbound channel has room; otherwise they stay buffered and delivery resumes as soon as the application reads again (no reliable data is dropped for backpressure). The advertised window shrinks meanwhile, which holds the sender back.
 - Until a plain-mode peer's instance id is known, only the next in-order frame is accepted, so frames from a previous incarnation of the remote are neither buffered nor NACKed.
 - After a gap stays unresolved for `sent_prune_age`, only the missing seqs are skipped; frames buffered after the hole are still delivered.
-- Frame at `seq < expected_seq`: duplicate — silently discard.
+- Frame at `seq < expected_seq`, or already buffered: duplicate — discarded (it prompts an Ack, and a Nack while frames are missing).
 
-Nacks are sent immediately on gap detection; there is no delayed-NACK timer.
+### Retransmission timer
 
-### Tail loss probe
-
-A gap is only detected when a later frame arrives, so losing the last frames of a burst (or
-the retransmits of an earlier gap) would otherwise stall the stream until the application
-sends again. After each reliable send the sender arms one probe task per (peer, stream):
-once the stream has been idle for a probe timeout (`2 × srtt`, clamped to 10 ms–1 s; 100 ms
-before the first RTT sample), it re-sends the newest buffered frame of that stream, up to 3
-times with doubling backoff. The receiver needs nothing new: a duplicate is discarded, a
-missing tail frame is delivered, and a hole before it is NACKed.
+A gap is only detected when a later frame arrives, so losing the last frames of a burst, and every Nack, would otherwise stall the stream. While a stream has unacknowledged frames, a probe timeout (`2 × srtt`, clamped to 10 ms–1 s; 100 ms before the first RTT sample) without any acknowledgement resends the oldest and the newest unacknowledged frame, the timeout doubling up to 1 s until an Ack makes progress. The oldest fills the hole a lost frame left; the newest makes the receiver acknowledge and NACK what is still missing. The side that did not open a session pings at once when it is installed, so both ends time recovery by a measured RTT.
 
 ### Limits
 
@@ -366,16 +374,18 @@ missing tail frame is delivered, and a hole before it is NACKed.
 | `MAX_FRAGMENTS` | 65 535 fragments per message (`u16::MAX`) |
 | `MAX_FRAG_RECV` | 1 024 — `frag_total` values above this are rejected (fragment bomb mitigation) |
 | `MAX_CONCURRENT_ASSEMBLIES` | 64 — max concurrent incomplete fragment assemblies per (peer, stream) |
+| `MAX_ASSEMBLIES_PER_PEER` | 256 — incomplete fragment assemblies per peer over all its streams |
 | `max_recv_streams` | 1 024 (configurable) — streams one peer may have receive state for; frames on further streams are dropped |
-| `recv_buffer` | 16 MiB (configurable) — received bytes held for one peer (out of order, waiting for the application, incomplete messages); a reliable frame beyond it is dropped and recovered by retransmission |
-| `MAX_SENT_FRAMES_PER_STREAM` | 1 024 — per-stream send buffer cap; oldest frame evicted when full |
-| `MAX_RETRANSMIT_TASKS` | 32 — max concurrent NACK retransmit tasks; overflow batches are dropped |
+| `recv_buffer` | 16 MiB (configurable) — memory held for what one peer sent (out of order, waiting for the application, incomplete messages). Each buffered frame is charged its payload plus 64 B (a fragment 256 B, enough for the assembly it may open), so frames without payload are not free; a reliable frame beyond it is dropped and recovered by retransmission |
+| `recv_buffer_total` | 256 MiB (configurable) — the same, for all peers of the socket together |
+| `sent_buffer` | 1 024 (configurable) — unacknowledged frames per stream; senders wait for room (see *Send buffer and flow control*) |
+| `MAX_RETRANSMIT_TASKS` | 32 — concurrent NACK retransmit tasks; a Nack arriving while all are busy is left for its repeat, its frames not marked as resent |
 | `INBOUND_CAP` | 1 024 — bounded inbound channel slots (about 1 ms at 10 Gbit/s); reliable frames wait in the reorder buffer when full, unreliable datagrams are dropped |
 | Default MTU | 1 400 B |
 | Default `sent_prune_age` | 10 s |
 | Default `keepalive_interval` | 5 s |
 | Default `max_peers` | 1 024 |
-| Default `max_pps_per_ip` | 1 000 (burst: 200); handshakes have a separate 20/s budget; Secure frames and established peers are exempt |
+| Default `max_pps_per_ip` | 1 000 (burst: 200); handshakes have separate budgets (see *Per-IP rate limiting*); Secure frames and established peers are exempt |
 | Default `handshake_timeout` | 5 s |
 | Default `peer_timeout` | 3 × `keepalive_interval` |
 | Socket send/recv buffer | 4 MiB each |
@@ -420,7 +430,7 @@ The discovery protocol version (`proto_ver`) is a separate `u16` field in both P
 2. Scanner sends a Probe to every target on `discovery_port`: `255.255.255.255`, `127.0.0.1` (advertisers on the same host, even where the OS blocks LAN broadcast), the directed broadcast of each IPv4 interface (when the route for `255.255.255.255` points elsewhere, e.g. a VPN), and any extra targets the application configured (unicast hosts on networks that drop broadcast).
 3. Every advertising node listening on the same port receives a probe. A target that cannot be sent to is reported once as `ProbeFailed` and does not stop the scan.
 4. Each advertiser validates `app_id` and `proto_ver`; if both match, and the probe comes from a loopback, private (RFC 1918, IPv6 ULA) or link-local address (any address with `answer_public_sources(true)`), it sends a unicast Beacon back to the probe's source address, at most `BEACONS_PER_SEC` (10) per second per source address. A beacon is larger than a probe, so an advertiser reachable from the internet would otherwise reflect traffic at forged sources.
-5. The scanner receives the Beacon, decodes the meta, and records the peer, deduped by `data_addr` and by `instance`: one advertiser answering several targets from different source addresses is one peer.
+5. The scanner receives the Beacon, decodes the meta, and records the peer, deduped by `data_addr` and by `instance`: one advertiser answering several targets from different source addresses is one peer. A beacon whose meta does not decode, or exceeds 4 KiB, records nothing; a scanner takes at most 50 beacons per second per source IP, keeps at most 16 data addresses per source IP and 1 024 peers in all, and copies what it keeps out of its receive buffer.
 6. The scanner re-probes at `probe_interval` (default 5 s) to catch peers that join later.
 
 ### Advertise task
@@ -447,7 +457,7 @@ Each `Discovery::advertise`, `scan_stream`, and `scan_once` call binds its own s
 
 `Noise_IK_25519_ChaChaPoly_BLAKE2s` — the WireGuard pattern — when the initiator already knows the responder's static key: `connect_with_key(addr, key)`, sessions through a relay (`connect_via` names the target by its key) and every rekey. One round trip instead of one and a half; the first message is already encrypted to the responder and authenticates the initiator. A peer that does not hold the key cannot read it and never answers, so a wrong key ends in `HandshakeTimeout` rather than `KeyMismatch`.
 
-IK's first message can be replayed (it does not depend on anything the responder sent), so the responder keeps, per initiator static key, the newest initiation timestamp with that initiation and its response (at most `2 × max_peers` keys; a full table forgets the record made longest ago, never by timestamp, which the initiator chooses). The live session an initiation opened keeps its timestamp too, so a record the table forgot still stops a replay against that session. A byte-identical copy of the newest initiation gets the cached response again (its response was lost); anything not newer is ignored. Timestamps in the future are accepted: only the key holder can choose one, and rejecting them would lock out devices with a wrong clock.
+IK's first message can be replayed (it does not depend on anything the responder sent), so the responder keeps, per initiator static key, the newest initiation timestamp with that initiation and its response (at most `2 × max_peers` keys; a full table forgets the record made longest ago, never by timestamp, which the initiator chooses). The live session an initiation opened keeps its timestamp too, so a record the table forgot still stops a replay against that session. A byte-identical copy of the newest initiation gets the cached response again (its response was lost); anything not newer is ignored. Timestamps in the future are accepted: only the key holder can choose one, and rejecting them would lock out devices with a wrong clock. The price, as with WireGuard: a device whose clock ran ahead and was then set back is not accepted again until its clock passes the timestamp the responder holds, or the responder forgets it (its table is full of newer records, or the live session ended).
 
 **Unconfirmed IK sessions.** One IK initiation proves its sender holds a key, not that it receives at the address it came from. So the session an IK initiation opens toward a responder (direct, not through a relay) is unconfirmed: it opens Secure frames, but it is not a peer, takes no slot of the peer table, evicts nobody and replaces no live session at that address until a frame sealed under its keys arrives, which needs the response sent to that address. Then it becomes the peer at that address (`PeerEvent::Connected`, or `Reset` over a previous session). The initiator sends an encrypted Ping right after the response, so this takes one round trip. Unconfirmed sessions are kept for up to `peer_timeout`, at most 32 per source network and `max_peers` in total, the oldest going first. A replayed or forged-source initiation therefore never opens or resets a session. A rekey of a live session (same key) is not affected.
 
@@ -496,7 +506,7 @@ The initiator is always the node that called `Zudp::connect()`. The responder is
 - msg1 lost: the initiator resends msg1.
 - msg2 lost: the initiator resends msg1; a responder that sees a byte-identical msg1 resends its cached msg2.
 - msg3 lost: the initiator resends msg3 together with the confirming Ping until the responder answers.
-- A msg1 that does not match a half-open state of the responder gets a half-open state of its own (the remote restarted mid-handshake, or someone forged it); up to 4 are kept per address, the oldest making room, and msg3 completes whichever one it belongs to. Nothing unauthenticated displaces another handshake. Half-open states expire after `handshake_timeout`.
+- A msg1 that does not match a half-open state of the responder gets a half-open state of its own (the remote restarted mid-handshake, or someone forged it); up to 4 are kept per address, the oldest making room, and msg3 completes whichever one it belongs to. Nothing unauthenticated displaces another handshake. Direct half-open states are capped at `max_peers` in total and 16 per source network (IPv4 address or IPv6 /64); a full table drops states past `handshake_timeout` at once rather than at the next background tick, and once half of it is taken, XX first messages need a cookie. Half-open states expire after `handshake_timeout`.
 - A reply (msg2 or IK response) that does not decrypt is ignored; the initiator's state is unchanged, so a forged one costs nothing.
 - If both sides initiate at once, the one whose first-message ephemeral key is larger stays initiator (XX and IK alike). The loser answers the winner's first message but keeps its own dial: only a session authenticated with the key it dialed (IK) or with a key it admits (XX) settles that dial, and `connect_with_key` returns only once a session with exactly the requested key holds the address.
 - IK initiation lost: resent unchanged; IK response lost: the initiator resends the same initiation and the responder resends its cached response. An IK `connect_with_key()` returns as soon as the response arrives — the response proves the responder holds the session — after sending an encrypted Ping under the new keys.
@@ -558,19 +568,19 @@ These limits are enforced by the engine on the receiving path and require no coo
 A token-bucket rate limiter is maintained per source IP address for traffic nobody has vouched for. Tokens refill at `max_pps` per second up to `burst` (default: `max_pps / 5`, minimum 1). Each accepted packet consumes one token; packets that arrive when the bucket is empty are silently dropped. The rate limiter is applied before frame parsing (it only looks at the type byte) — malformed or oversized packets are still subject to the limit.
 
 - Default: `max_pps = 1 000`, `burst = 200`.
-- `Secure` frames are never budgeted: they authenticate themselves, a frame for an unknown index costs one map lookup and earns at most a rate-limited `SessionUnknown`, and throttling them would cap established tunnels.
+- `Secure` frames are never budgeted: they authenticate themselves, a frame for an unknown index costs two map lookups (installed sessions, then the indexes held by handshakes in progress) and earns at most a rate-limited `SessionUnknown`, and throttling them would cap established tunnels.
 - Nothing from an established peer is budgeted either: a source with a Noise session, a punched direct path, or (on a socket without security) a peer whose Ping, and with it its engine instance id, was seen.
-- Handshake frames have their own bucket per source network (IPv4 address or IPv6 /64), 20/s with a burst of 20, so a data flood cannot starve a reconnect and address rotation inside one allocation buys nothing.
-- Above `handshake_load_limit` initiations per second in total, an initiation must carry a cookie MAC proving its source address before any key exchange happens (see *CookieReply*), so floods from spoofed addresses across many networks cost one HMAC each.
+- Handshake frames are charged only once they decode and pass the checks that cost nothing (an IK initiation's `mac1`), so junk that merely ends in the handshake type byte costs no budget. While handshake frames arrive within the load budget (twice `handshake_load_limit` per second across all sources) none is charged per source, as with WireGuard: a spoofer that knows a session's address cannot starve its rekeys. Above it (under load), each source network (IPv4 address or IPv6 /64) gets 20 handshake frames per second, so a data flood cannot starve a reconnect and address rotation inside one allocation buys nothing.
+- Above `handshake_load_limit` initiations per second in total, or while half-open XX states fill half of what direct handshakes may hold, an initiation (an XX first message in the second case) must carry a cookie MAC proving its source address before any key exchange happens (see *CookieReply*), so floods from spoofed addresses across many networks cost one HMAC each.
 - `max_pps = 0` disables both.
 - Idle buckets (no traffic for 60 s) are pruned to bound memory. Each limiter tracks at most 65 536 sources: a full table first forgets buckets that have refilled completely (at most every 100 ms), and while it is still full, sources it cannot track share one bucket. Memory and work per packet stay bounded whatever the sources.
-- The address of an installed secure session gets a handshake budget of its own (20/s) instead of its network's, so rekeys of thousands of sessions behind one NAT address never starve.
+- Under load, the address of an installed secure session gets a handshake budget of its own (20/s) instead of its network's, so rekeys of thousands of sessions behind one NAT address never starve.
 
 ### Peer table cap
 
 The engine tracks at most `max_peers` distinct remote addresses in its peer table. When a packet arrives from an unknown address and the table is at capacity, the **least-recently-seen** peer is evicted (LRU by `last_seen` timestamp) to make room, and the new peer is inserted normally. The `dropped_peer_cap` counter is incremented each time an eviction occurs; it is accessible via `EngineStats`.
 
-This bounds memory usage at any load while preserving service to genuinely active peers — idle peers are displaced before active ones. A full table compares a sample of 64 peers (sampled LRU) instead of scanning all of them, so making room costs the same at any table size. Only installed sessions are in the table: an unconfirmed IK session (see *Security*) cannot push anyone out.
+This bounds memory usage at any load while preserving service to genuinely active peers — idle peers are displaced before active ones. A full table compares a sample of 64 consecutive peers from a random point of the table (whose order is its keys' hash order), instead of comparing all of them. Only installed sessions are in the table: an unconfirmed IK session (see *Security*) cannot push anyone out.
 
 - Default: `max_peers = 1 024`.
 
@@ -627,10 +637,11 @@ The 10 ms cap ensures congestion never completely stalls a retransmit.
 |---|---|---|
 | New reliable send (`send`, `send_stream`) | yes | **never** — gaming latency budget |
 | Fragmented send (`send` > MTU) | yes | **never** — burst allowance covers typical sizes |
-| NACK retransmit | yes | **yes** (up to 10 ms) — retransmits tolerate small delay |
+| NACK retransmit | yes | never — the flow-control window bounds what is in flight, and a retransmission held behind the debt new sends ran up would stall the stream |
+| Retransmission timer probe | yes | never |
 | Unreliable datagram | no | never |
 
-Retransmit pacing is performed in a dedicated spawned task so the engine receive loop is never stalled.
+Retransmissions are sent from a spawned task so the engine receive loop is never stalled.
 
 ### Exposed metrics
 
