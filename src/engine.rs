@@ -633,6 +633,7 @@ async fn run(
             }
 
             _ = ticker.tick() => {
+                handshake_limiter.tick_prune();
                 run_background(
                     &inner, &mut recv_states, &mut rate_limiter, keepalive_interval, sent_prune_age,
                 );

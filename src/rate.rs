@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     hash::Hash,
     net::{IpAddr, Ipv6Addr},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// The network a source address is accounted to: the IPv4 address itself, or the /64 of
@@ -62,15 +62,56 @@ fn masked(ip: IpAddr, bits: u32) -> IpAddr {
 /// Tokens refill at `max_pps` per second up to `burst`.  Each allowed packet
 /// consumes one token.  A packet is dropped if fewer than one token is available.
 ///
+/// Keys are chosen by remotes (forged source addresses included), so at most `max_keys`
+/// are tracked.  A bucket that has refilled completely says nothing a fresh one would not,
+/// so a full table first forgets those; while it is still full, untracked keys share one
+/// overflow bucket.  Memory and work per packet stay bounded whatever the sources.
+///
 /// Not `Sync` by design — owned exclusively by the engine task, zero lock overhead.
 pub(crate) struct RateLimiter<K = IpAddr> {
-    buckets: HashMap<K, (Instant, f64)>,
+    buckets: HashMap<K, Bucket>,
     max_pps: f64,
     burst: f64,
-    /// Most keys tracked; a new key beyond it replaces the least recently used one.
     max_keys: usize,
+    /// Budget shared by the keys a full table cannot track.
+    overflow: Bucket,
+    /// When a full table was last swept for refilled buckets.
+    swept: Option<Instant>,
     /// Monotonic tick counter; prune runs every `PRUNE_INTERVAL_TICKS` ticks.
     ticks: u32,
+}
+
+/// When a bucket was last charged, and the tokens it had left.
+#[derive(Clone, Copy)]
+struct Bucket {
+    last: Instant,
+    tokens: f64,
+}
+
+impl Bucket {
+    fn full(burst: f64, now: Instant) -> Self {
+        Self {
+            last: now,
+            tokens: burst,
+        }
+    }
+
+    /// Tokens available at `now`.
+    fn refilled(self, now: Instant, max_pps: f64, burst: f64) -> f64 {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        (self.tokens + max_pps * elapsed).min(burst)
+    }
+
+    fn take(&mut self, now: Instant, max_pps: f64, burst: f64) -> bool {
+        self.tokens = self.refilled(now, max_pps, burst);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// How many background ticks between bucket prune passes.
@@ -79,49 +120,66 @@ pub(crate) struct RateLimiter<K = IpAddr> {
 /// 48 ticks ≈ 60 s — matches the idle-bucket threshold.
 const PRUNE_INTERVAL_TICKS: u32 = 48;
 
+/// Sources a limiter of the receive loop tracks at once (about 4 MiB each at most).
+pub(crate) const MAX_TRACKED_SOURCES: usize = 65_536;
+
+/// A full table is swept for refilled buckets at most this often, so a flood of new keys
+/// costs one scan per interval, not one per packet.
+const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
+
 impl<K: Hash + Eq + Clone> RateLimiter<K> {
     pub(crate) fn new(max_pps: f64, burst: f64) -> Self {
+        let now = Instant::now();
         Self {
             buckets: HashMap::new(),
             max_pps,
             burst,
-            max_keys: usize::MAX,
+            max_keys: MAX_TRACKED_SOURCES,
+            overflow: Bucket::full(burst, now),
+            swept: None,
             ticks: 0,
         }
     }
 
-    /// Track at most `max_keys` keys, for keys a remote chooses (untrusted, unbounded).
+    /// Track at most `max_keys` keys.
     #[cfg(any(feature = "security", test))]
     pub(crate) fn capped(mut self, max_keys: usize) -> Self {
-        self.max_keys = max_keys;
+        self.max_keys = max_keys.max(1);
         self
     }
 
     /// Returns `true` if the packet from `key` is allowed, `false` if throttled.
     pub(crate) fn allow(&mut self, key: K) -> bool {
         let now = Instant::now();
-        if self.buckets.len() >= self.max_keys
-            && !self.buckets.contains_key(&key)
-            && let Some(oldest) = self
-                .buckets
-                .iter()
-                .min_by_key(|(_, (last, _))| *last)
-                .map(|(k, _)| k.clone())
+        let (max_pps, burst) = (self.max_pps, self.burst);
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            return bucket.take(now, max_pps, burst);
+        }
+        if self.buckets.len() >= self.max_keys {
+            self.sweep(now);
+            if self.buckets.len() >= self.max_keys {
+                return self.overflow.take(now, max_pps, burst);
+            }
+        }
+        self.buckets
+            .entry(key)
+            .or_insert(Bucket::full(burst, now))
+            .take(now, max_pps, burst)
+    }
+
+    /// Forget every bucket that has refilled completely, at most once per
+    /// [`SWEEP_INTERVAL`].
+    fn sweep(&mut self, now: Instant) {
+        if self
+            .swept
+            .is_some_and(|at| now.saturating_duration_since(at) < SWEEP_INTERVAL)
         {
-            // A forgotten key restarts with a full bucket: being evicted only ever makes a
-            // source more welcome, so filling the map cannot lock anyone out.
-            self.buckets.remove(&oldest);
+            return;
         }
-        let (last, tokens) = self.buckets.entry(key).or_insert((now, self.burst));
-        let elapsed = now.duration_since(*last).as_secs_f64();
-        *tokens = (*tokens + self.max_pps * elapsed).min(self.burst);
-        *last = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        self.swept = Some(now);
+        let (max_pps, burst) = (self.max_pps, self.burst);
+        self.buckets
+            .retain(|_, b| b.refilled(now, max_pps, burst) < burst);
     }
 
     /// Drop buckets idle for more than 60 s.  Call once per background tick;
@@ -131,9 +189,14 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
         if !self.ticks.is_multiple_of(PRUNE_INTERVAL_TICKS) {
             return;
         }
-        if let Some(cutoff) = Instant::now().checked_sub(std::time::Duration::from_mins(1)) {
-            self.buckets.retain(|_, (last, _)| *last > cutoff);
+        if let Some(cutoff) = Instant::now().checked_sub(Duration::from_mins(1)) {
+            self.buckets.retain(|_, b| b.last > cutoff);
         }
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.buckets.len()
     }
 }
 
@@ -157,20 +220,29 @@ mod tests {
     }
 
     #[test]
-    fn a_full_capped_limiter_forgets_its_oldest_key() {
+    fn a_full_limiter_keeps_its_keys_and_shares_one_budget_among_the_rest() {
         let mut limiter = RateLimiter::<u32>::new(0.0, 1.0).capped(2);
         assert!(limiter.allow(1));
         assert!(limiter.allow(2));
         assert!(!limiter.allow(2), "known keys keep their own budget");
+        assert!(limiter.allow(3), "the shared budget lets a newcomer in");
+        assert!(!limiter.allow(4), "and only as much as one key's budget");
+        assert_eq!(limiter.tracked(), 2);
+    }
+
+    #[test]
+    fn a_flood_of_keys_stays_within_the_cap_and_refilled_buckets_make_room() {
+        let mut limiter = RateLimiter::<u32>::new(1_000_000.0, 2.0).capped(64);
+        for key in 0..100_000 {
+            let _ = limiter.allow(key);
+            assert!(limiter.tracked() <= 64);
+        }
+        std::thread::sleep(SWEEP_INTERVAL);
         assert!(
-            limiter.allow(3),
-            "a new key is never locked out by a full map"
+            limiter.allow(u32::MAX),
+            "refilled buckets were not forgotten"
         );
-        assert_eq!(limiter.buckets.len(), 2);
-        assert!(
-            !limiter.buckets.contains_key(&1),
-            "the oldest key made room"
-        );
+        assert!(limiter.tracked() <= 2, "{}", limiter.tracked());
     }
 
     #[test]
