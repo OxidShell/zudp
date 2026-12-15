@@ -14,7 +14,10 @@ use crate::Error;
 ///    both ends have AES instructions, ChaCha20-Poly1305 otherwise).
 /// 5: the Noise prologue binds the wire version; IK initiations end in a MAC keyed by the
 ///    responder's static key; path validation also guards direct sessions moving address.
-pub const WIRE_VERSION: u8 = 5;
+/// 6: reliable streams are acknowledged (`Ack`) and flow-controlled: a sender keeps every
+///    frame until it is acknowledged and never has more in flight than the receiver's
+///    window, so a receiver must answer with `Ack` frames.
+pub const WIRE_VERSION: u8 = 6;
 
 /// Maximum number of sequence numbers encoded in a single Nack frame.
 pub const MAX_NACK_SEQS: usize = 128;
@@ -59,6 +62,12 @@ pub const MAX_NACK_SEQS: usize = 128;
 /// PathResponse  : [token: u64 BE][0x13]                                           (9 bytes)
 /// ```
 ///
+/// Flow control and loss recovery on a reliable stream:
+///
+/// ```text
+/// Ack           : [next: u64][window: u32][stream_id: u16][0x16]                    (15 bytes)
+/// ```
+///
 /// Session teardown, only ever sent inside a `Secure` frame (a plaintext one is dropped):
 ///
 /// ```text
@@ -100,6 +109,7 @@ const TYPE_PATH_RESPONSE: u8 = 0x13;
 const TYPE_COOKIE_REPLY: u8 = 0x14;
 #[cfg(feature = "security")]
 const TYPE_CLOSE: u8 = 0x15;
+const TYPE_ACK: u8 = 0x16;
 
 /// Set on a Handshake frame's step byte when a cookie MAC precedes it.
 #[cfg(feature = "security")]
@@ -231,6 +241,13 @@ pub enum Frame {
     },
     /// Negative acknowledgement — request retransmission of the listed sequences on a stream.
     Nack { stream_id: u16, seqs: Vec<u64> },
+    /// Cumulative acknowledgement on a stream: every sequence number below `next` arrived,
+    /// and the receiver takes frames up to `next + window - 1`.
+    Ack {
+        stream_id: u16,
+        next: u64,
+        window: u32,
+    },
     /// Keepalive probe.  `session_id` is the sender's own session ID so the receiver can
     /// recognise this peer if it migrates to a new address before the next Ping arrives.
     Ping { echo: u64, session_id: u64 },
@@ -349,6 +366,18 @@ impl Frame {
                 }
                 buf.put_u16(stream_id);
                 buf.put_u8(TYPE_NACK);
+                buf.freeze()
+            }
+            Frame::Ack {
+                stream_id,
+                next,
+                window,
+            } => {
+                let mut buf = BytesMut::with_capacity(15);
+                buf.put_u64(next);
+                buf.put_u32(window);
+                buf.put_u16(stream_id);
+                buf.put_u8(TYPE_ACK);
                 buf.freeze()
             }
             Frame::Ping { echo, session_id } => {
@@ -539,6 +568,26 @@ impl Frame {
                     .map(|c| u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
                     .collect();
                 Ok(Frame::Nack { stream_id, seqs })
+            }
+
+            TYPE_ACK => {
+                let stream_id = pop_u16(&mut data).ok_or(Error::FrameTruncated {
+                    frame: "ack",
+                    field: "stream_id",
+                })?;
+                let window = pop_u32(&mut data).ok_or(Error::FrameTruncated {
+                    frame: "ack",
+                    field: "window",
+                })?;
+                let next = pop_u64(&mut data).ok_or(Error::FrameTruncated {
+                    frame: "ack",
+                    field: "next",
+                })?;
+                Ok(Frame::Ack {
+                    stream_id,
+                    next,
+                    window,
+                })
             }
 
             TYPE_PING => {

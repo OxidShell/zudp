@@ -1,14 +1,14 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 #[cfg(feature = "security")]
-use std::{net::SocketAddr, sync::atomic::AtomicBool};
+use std::net::SocketAddr;
 
 use tokio::sync::oneshot;
 
@@ -49,12 +49,69 @@ impl SentFrame {
     }
 }
 
-/// A reliable frame retained for NACK-triggered retransmission.
+/// A reliable frame kept until the receiver acknowledges it.
 pub(crate) struct SentPacket {
     pub frame: SentFrame,
-    pub sent_at: Instant,
     /// When a NACK last had it sent again.
     pub retransmitted: Option<Instant>,
+}
+
+/// Window assumed until the receiver's first acknowledgement: every receiver takes at
+/// least this many frames past the next one it expects.
+pub(crate) const INITIAL_WINDOW: u64 = 1_024;
+
+/// Send side of one reliable stream.
+struct StreamTx {
+    /// Next sequence number to hand out; streams start at 1.
+    next_seq: u64,
+    /// Every frame below this was acknowledged.
+    acked: u64,
+    /// Frames the receiver takes from `acked` on.
+    window: u64,
+    /// Frames sent and not yet acknowledged.
+    frames: BTreeMap<u64, SentPacket>,
+    /// A retransmission timer runs for this stream.
+    probing: bool,
+    /// When a frame was last sent or acknowledged.
+    last_activity: Instant,
+    /// Retransmission timeouts in a row without an acknowledgement.
+    backoff: u32,
+}
+
+impl StreamTx {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_seq: 1,
+            acked: 1,
+            window: INITIAL_WINDOW,
+            frames: BTreeMap::new(),
+            probing: false,
+            last_activity: now,
+            backoff: 0,
+        }
+    }
+
+    /// Frames that may be queued now with at most `cap` unacknowledged.
+    fn room(&self, cap: usize) -> u64 {
+        let cap = u64::try_from(cap).unwrap_or(u64::MAX).max(1);
+        let limit = self.acked.saturating_add(self.window.min(cap));
+        limit.saturating_sub(self.next_seq)
+    }
+}
+
+/// Frames handed out by [`PeerState::queue`].
+pub(crate) struct Queued {
+    /// Sequence numbers and frames, in order; all recorded for retransmission.
+    pub frames: Vec<(u64, SentFrame)>,
+    /// The stream's retransmission timer is not running: the caller starts it.
+    pub arm_probe: bool,
+}
+
+/// See [`PeerState::probe`].
+pub(crate) enum Probe {
+    Idle,
+    Wait(Duration),
+    Resend(Vec<(u64, SentFrame)>),
 }
 
 /// Who opened a secure session, and with which Noise pattern.
@@ -80,10 +137,13 @@ pub struct PeerState {
     /// Engine instance id the remote puts in its Pings and Pongs.  A different id from the
     /// same address means the remote process restarted.
     their_session_id: Mutex<Option<u64>>,
-    /// Per-stream sequence counters; each stream starts at 1 and advances independently.
-    next_seqs: Mutex<HashMap<u16, u64>>,
-    /// Per-stream send buffers for NACK-triggered retransmission.
-    pub sent: Mutex<HashMap<u16, BTreeMap<u64, SentPacket>>>,
+    /// Send side of each reliable stream: sequence counter, unacknowledged frames and
+    /// the receiver's window.
+    tx: Mutex<HashMap<u16, StreamTx>>,
+    /// Woken when an acknowledgement makes room on a stream, or when this state retires.
+    tx_notify: tokio::sync::Notify,
+    /// Set once this state no longer carries its session.
+    retired: AtomicBool,
     /// When we last sent to / heard from the peer; written on every datagram, so a
     /// [`Stamp`] rather than a lock.
     last_sent: Stamp,
@@ -138,13 +198,14 @@ pub struct PeerState {
     pub tx_bytes: AtomicU64,
     /// Number of frames retransmitted due to NACKs from this peer.
     pub retransmit_count: AtomicU64,
-    /// Streams with a tail-loss probe task running (see `engine::arm_tail_probe`).
-    pub tail_probe_armed: Mutex<HashSet<u16>>,
     /// Streams this session has receive state for (written by the engine task only).
     recv_streams: AtomicUsize,
-    /// Received payload bytes held for this session: out of order, waiting for the
-    /// application, or part of an incomplete message (written by the engine task only).
+    /// Memory charged for what is received from this session: out of order, waiting for
+    /// the application, or part of an incomplete message (written by the engine task only).
     recv_held: AtomicUsize,
+    /// Incomplete fragmented messages from this session, over all its streams (written by
+    /// the engine task only).
+    assemblies: AtomicUsize,
     /// Timestamp of the IK initiation that opened or last rekeyed this session; 0 for none.
     #[cfg(feature = "security")]
     ik_timestamp: AtomicU64,
@@ -185,8 +246,9 @@ impl PeerState {
             ending,
             generation: random_u64(),
             their_session_id: Mutex::new(None),
-            next_seqs: Mutex::new(HashMap::new()),
-            sent: Mutex::new(HashMap::new()),
+            tx: Mutex::new(HashMap::new()),
+            tx_notify: tokio::sync::Notify::new(),
+            retired: AtomicBool::new(false),
             last_sent: Stamp::now(),
             last_seen: Stamp::now(),
             cc: Mutex::new(CongestionCtrl::new()),
@@ -219,9 +281,9 @@ impl PeerState {
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             retransmit_count: AtomicU64::new(0),
-            tail_probe_armed: Mutex::new(HashSet::new()),
             recv_streams: AtomicUsize::new(0),
             recv_held: AtomicUsize::new(0),
+            assemblies: AtomicUsize::new(0),
             #[cfg(feature = "security")]
             ik_timestamp: AtomicU64::new(0),
             announced: std::sync::atomic::AtomicBool::new(false),
@@ -243,6 +305,7 @@ impl PeerState {
 
     /// The peer is gone, for `reason`.
     pub fn end(&self, reason: DisconnectReason) {
+        self.retire();
         self.ending.send_replace(Some(reason));
     }
 
@@ -260,86 +323,125 @@ impl PeerState {
         *self.their_session_id.lock() = Some(id);
     }
 
-    /// Allocate the next sequence number for `stream_id`.  Each stream starts at 1.
-    pub fn alloc_seq(&self, stream_id: u16) -> u64 {
-        self.alloc_seqs(stream_id, 1)
-    }
-
-    /// Allocate `count` consecutive sequence numbers for `stream_id`; returns the first.
-    pub fn alloc_seqs(&self, stream_id: u16, count: u64) -> u64 {
-        let mut map = self.next_seqs.lock();
-        let counter = map.entry(stream_id).or_insert(1);
-        let seq = *counter;
-        *counter += count;
-        seq
-    }
-
-    pub(crate) fn record_sent(
+    /// Queue up to `want` reliable frames on `stream_id`, waiting while the stream has no
+    /// room: at most `cap` frames (and never more than the receiver's advertised window)
+    /// are unacknowledged at once.  `build` makes the frame for each sequence number
+    /// handed out; every queued frame is recorded for retransmission before this returns,
+    /// so a frame whose first transmission fails is still delivered by retransmission.
+    ///
+    /// # Errors
+    /// [`Error::NoSession`](crate::Error::NoSession) once this session state is gone
+    /// (ended, reset or replaced) while waiting for room.
+    pub(crate) async fn queue(
         &self,
         stream_id: u16,
-        seq: u64,
-        frame: SentFrame,
-        max_frames: usize,
-    ) {
-        self.record_sent_many(stream_id, [(seq, frame)], max_frames);
-    }
-
-    /// [`record_sent`](Self::record_sent) for frames sent together, under one lock.
-    pub(crate) fn record_sent_many(
-        &self,
-        stream_id: u16,
-        frames: impl IntoIterator<Item = (u64, SentFrame)>,
-        max_frames: usize,
-    ) {
-        let sent_at = Instant::now();
-        let mut bytes = 0;
-        let mut map = self.sent.lock();
-        let stream_buf = map.entry(stream_id).or_default();
-        for (seq, frame) in frames {
-            if stream_buf.len() >= max_frames
-                && let Some((evicted_seq, _)) = stream_buf.pop_first()
-            {
-                tracing::warn!(
-                    target: "zudp::peer",
-                    stream_id,
-                    evicted_seq,
-                    cap = max_frames,
-                    "sent buffer full — evicting oldest frame (NACK for it will not retransmit)"
-                );
+        want: u64,
+        cap: usize,
+        mut build: impl FnMut(u64) -> SentFrame,
+    ) -> Result<Queued, crate::Error> {
+        loop {
+            let room = self.tx_notify.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            if self.retired.load(Ordering::Acquire) {
+                return Err(crate::Error::NoSession { peer: self.addr() });
             }
+            let queued = self.try_queue(stream_id, want, cap, &mut build);
+            if !queued.frames.is_empty() {
+                return Ok(queued);
+            }
+            room.await;
+        }
+    }
+
+    /// [`queue`](Self::queue) without waiting: queues nothing when the stream has no room.
+    pub(crate) fn try_queue(
+        &self,
+        stream_id: u16,
+        want: u64,
+        cap: usize,
+        mut build: impl FnMut(u64) -> SentFrame,
+    ) -> Queued {
+        let now = Instant::now();
+        let mut streams = self.tx.lock();
+        let tx = streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamTx::new(now));
+        let count = tx.room(cap).min(want);
+        let mut frames = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        let mut bytes = 0u64;
+        for seq in tx.next_seq..tx.next_seq + count {
+            let frame = build(seq);
             bytes += frame.len() as u64;
-            stream_buf.insert(
+            tx.frames.insert(
                 seq,
                 SentPacket {
-                    frame,
-                    sent_at,
+                    frame: frame.clone(),
                     retransmitted: None,
                 },
             );
+            frames.push((seq, frame));
         }
-        drop(map);
-        self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.last_sent.touch();
+        tx.next_seq += count;
+        if count > 0 {
+            tx.last_activity = now;
+        }
+        let arm = count > 0 && !tx.probing;
+        if arm {
+            tx.probing = true;
+        }
+        drop(streams);
+        if count > 0 {
+            self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.last_sent.touch();
+        }
+        Queued {
+            frames,
+            arm_probe: arm,
+        }
     }
 
-    /// The buffered frames of `stream_id` a NACK for `seqs` asks for, each at most once per
-    /// `interval`: a receiver repeats a NACK for every frame that arrives after a gap, and
-    /// a duplicated or repeated NACK must not multiply what is sent.
+    /// The receiver acknowledged everything on `stream_id` below `next` and takes `window`
+    /// frames from there.  Frees the acknowledged frames and wakes senders waiting for
+    /// room.  An acknowledgement of frames never sent is ignored.
+    pub(crate) fn on_ack(&self, stream_id: u16, next: u64, window: u32) {
+        let mut streams = self.tx.lock();
+        let Some(tx) = streams.get_mut(&stream_id) else {
+            return;
+        };
+        if next > tx.next_seq || next < tx.acked {
+            return;
+        }
+        if next > tx.acked {
+            tx.frames = tx.frames.split_off(&next);
+            tx.acked = next;
+            tx.backoff = 0;
+            tx.last_activity = Instant::now();
+        }
+        tx.window = u64::from(window);
+        drop(streams);
+        self.tx_notify.notify_waiters();
+    }
+
+    /// The unacknowledged frames of `stream_id` a NACK for `seqs` asks for, each at most
+    /// once per `interval`: a receiver repeats its NACKs, and a duplicated or repeated NACK
+    /// must not multiply what is sent.  Only call it when the frames will be sent: they
+    /// are marked as retransmitted now.
     pub fn frames_for_retransmit(
         &self,
         stream_id: u16,
         seqs: &[u64],
         interval: Duration,
     ) -> Vec<(u64, SentFrame)> {
-        let mut map = self.sent.lock();
-        let Some(stream_buf) = map.get_mut(&stream_id) else {
-            return vec![];
-        };
         let now = Instant::now();
+        let mut streams = self.tx.lock();
+        let Some(tx) = streams.get_mut(&stream_id) else {
+            return Vec::new();
+        };
         let frames: Vec<(u64, SentFrame)> = seqs
             .iter()
             .filter_map(|seq| {
-                let packet = stream_buf.get_mut(seq)?;
+                let packet = tx.frames.get_mut(seq)?;
                 if packet
                     .retransmitted
                     .is_some_and(|at| now.duration_since(at) < interval)
@@ -350,25 +452,50 @@ impl PeerState {
                 Some((*seq, packet.frame.clone()))
             })
             .collect();
+        drop(streams);
         self.retransmit_count
             .fetch_add(frames.len() as u64, Ordering::Relaxed);
         frames
     }
 
-    /// The most recently sent frame still buffered on `stream_id`: `(seq, plain_frame, sent_at)`.
-    pub(crate) fn newest_sent(&self, stream_id: u16) -> Option<(u64, SentFrame, Instant)> {
-        let map = self.sent.lock();
-        let (seq, packet) = map.get(&stream_id)?.last_key_value()?;
-        Some((*seq, packet.frame.clone(), packet.sent_at))
+    /// What the retransmission timer of `stream_id` does now, given the probe timeout
+    /// `pto`: nothing is unacknowledged (the timer stops), wait a while longer, or resend
+    /// the oldest and the newest unacknowledged frames after `pto` (doubling each time,
+    /// up to `max`) without any acknowledgement.
+    pub(crate) fn probe(&self, stream_id: u16, pto: Duration, max: Duration) -> Probe {
+        let now = Instant::now();
+        let mut streams = self.tx.lock();
+        let Some(tx) = streams.get_mut(&stream_id) else {
+            return Probe::Idle;
+        };
+        let (Some((&oldest, first)), Some((&newest, last))) =
+            (tx.frames.first_key_value(), tx.frames.last_key_value())
+        else {
+            tx.probing = false;
+            return Probe::Idle;
+        };
+        let wait = pto.saturating_mul(1 << tx.backoff.min(16)).min(max);
+        let since = now.saturating_duration_since(tx.last_activity);
+        if since < wait {
+            return Probe::Wait(wait - since);
+        }
+        let mut frames = vec![(oldest, first.frame.clone())];
+        if newest != oldest {
+            frames.push((newest, last.frame.clone()));
+        }
+        tx.backoff = tx.backoff.saturating_add(1);
+        tx.last_activity = now;
+        drop(streams);
+        self.retransmit_count
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        Probe::Resend(frames)
     }
 
-    pub fn prune_sent(&self, max_age: Duration) {
-        if let Some(cutoff) = Instant::now().checked_sub(max_age) {
-            let mut map = self.sent.lock();
-            for stream_buf in map.values_mut() {
-                stream_buf.retain(|_, p| p.sent_at > cutoff);
-            }
-        }
+    /// This state no longer carries its session (ended, reset or replaced): senders
+    /// waiting for room give up.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.tx_notify.notify_waiters();
     }
 
     /// Count one more stream with receive state; `false` when `max` are counted already.
@@ -381,7 +508,28 @@ impl PeerState {
         true
     }
 
-    /// Received payload bytes held for this session.
+    /// Incomplete fragmented messages from this session.
+    #[must_use]
+    pub fn assemblies(&self) -> usize {
+        self.assemblies.load(Ordering::Relaxed)
+    }
+
+    /// A stream's incomplete messages went from `before` to `after`.
+    pub fn track_assemblies(&self, before: usize, after: usize) {
+        if before != after {
+            let open = self.assemblies.load(Ordering::Relaxed);
+            self.assemblies
+                .store((open + after).saturating_sub(before), Ordering::Relaxed);
+        }
+    }
+
+    /// `true` once this state no longer carries its session.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Memory charged for what is received from this session.
     #[must_use]
     pub fn recv_held(&self) -> usize {
         self.recv_held.load(Ordering::Relaxed)
@@ -825,12 +973,22 @@ pub enum Inbound {
     },
 }
 
+/// What a buffered frame costs beyond its payload: the map entry and the allocation it
+/// was copied into.
+pub(crate) const ENTRY_COST: usize = 64;
+
+/// What a buffered fragment costs beyond its payload: as much as it may cost once it
+/// moves into its message's assembly (see [`crate::frag`]), so a receive budget checked
+/// when a fragment arrives also covers the assembly it opens.
+pub(crate) const FRAGMENT_COST: usize = 256;
+
 impl Inbound {
-    /// Payload bytes it carries.
+    /// Memory it is charged for while buffered: payload and bookkeeping.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub fn cost(&self) -> usize {
         match self {
-            Self::Data(data) | Self::Fragment { data, .. } => data.len(),
+            Self::Data(data) => data.len() + ENTRY_COST,
+            Self::Fragment { data, .. } => data.len() + FRAGMENT_COST,
         }
     }
 
@@ -854,6 +1012,17 @@ impl Inbound {
     }
 }
 
+/// What [`RecvState::ingest`] did with a frame.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Ingested {
+    /// Buffered for delivery.
+    pub accepted: bool,
+    /// Already received (or delivered) before.
+    pub duplicate: bool,
+    /// Sequence numbers newly found missing before it (at most [`MAX_NACK_SEQS`]).
+    pub missing: Vec<u64>,
+}
+
 /// Per-(peer, stream) receive state, owned exclusively by the engine task.
 ///
 /// Frames are buffered by sequence number and handed out in order through
@@ -861,8 +1030,13 @@ impl Inbound {
 /// room to deliver it.
 pub struct RecvState {
     expected_seq: u64,
+    /// First sequence number not received yet: everything from `expected_seq` up to it
+    /// is buffered.  What an `Ack` reports.
+    contig: u64,
+    /// Highest sequence number received so far, or `contig - 1`.
+    highest: u64,
     buf: BTreeMap<u64, Inbound>,
-    /// Payload bytes in `buf`.
+    /// Memory charged for `buf` (see [`Inbound::cost`]).
     held: usize,
     /// Frames at or beyond `expected_seq + window` are dropped: they cannot be requested back
     /// into place anyway, and accepting them would let one forged sequence number make the
@@ -878,6 +1052,8 @@ impl RecvState {
     pub fn new(window: usize) -> Self {
         Self {
             expected_seq: 1,
+            contig: 1,
+            highest: 0,
             buf: BTreeMap::new(),
             held: 0,
             window: u64::try_from(window).unwrap_or(u64::MAX).max(1),
@@ -887,21 +1063,26 @@ impl RecvState {
 
     /// Buffer a reliable payload received at `seq`.
     ///
-    /// Returns the sequence numbers still missing before `seq` (at most
-    /// [`MAX_NACK_SEQS`]); already-buffered ones are not asked for again.  With
-    /// `allow_reorder == false` only the next in-order frame is accepted.
-    pub fn ingest(&mut self, seq: u64, payload: Inbound, allow_reorder: bool) -> Vec<u64> {
-        if seq < self.expected_seq
-            || seq - self.expected_seq >= self.window
-            || (seq != self.expected_seq && !allow_reorder)
-            || self.buf.contains_key(&seq)
-        {
-            return vec![];
+    /// Reports the sequence numbers newly found missing before `seq`: only the gap between
+    /// the highest frame received so far and `seq`, so the work is proportional to the gap,
+    /// not to what is buffered.  With `allow_reorder == false` only the next in-order frame
+    /// is accepted.
+    pub fn ingest(&mut self, seq: u64, payload: Inbound, allow_reorder: bool) -> Ingested {
+        if seq < self.expected_seq || self.buf.contains_key(&seq) {
+            return Ingested {
+                duplicate: true,
+                ..Ingested::default()
+            };
         }
-        let nack_seqs = (self.expected_seq..seq)
-            .filter(|missing| !self.buf.contains_key(missing))
-            .take(MAX_NACK_SEQS)
-            .collect();
+        if seq - self.expected_seq >= self.window || (seq != self.expected_seq && !allow_reorder) {
+            return Ingested::default();
+        }
+        let top = self.highest.saturating_add(1).max(self.contig);
+        let missing = if seq > top {
+            (top..seq).take(MAX_NACK_SEQS).collect()
+        } else {
+            Vec::new()
+        };
         // A frame that waits for others gets a copy of its own: a slice would pin the whole
         // receive buffer it arrived in for as long as the gap lasts.
         let payload = if seq == self.expected_seq {
@@ -909,10 +1090,58 @@ impl RecvState {
         } else {
             payload.detached()
         };
-        self.held += payload.len();
+        self.held += payload.cost();
         self.buf.insert(seq, payload);
+        self.highest = self.highest.max(seq);
+        while self.buf.contains_key(&self.contig) {
+            self.contig += 1;
+        }
         self.refresh_gap();
-        nack_seqs
+        Ingested {
+            accepted: true,
+            duplicate: false,
+            missing,
+        }
+    }
+
+    /// Up to `limit` sequence numbers missing between the next undelivered frame and the
+    /// highest one received, oldest first.
+    #[must_use]
+    pub fn missing(&self, limit: usize) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut cursor = self.contig;
+        for &seq in self.buf.range(self.contig..).map(|(seq, _)| seq) {
+            while cursor < seq && out.len() < limit {
+                out.push(cursor);
+                cursor += 1;
+            }
+            if out.len() >= limit {
+                break;
+            }
+            cursor = seq + 1;
+        }
+        out
+    }
+
+    /// `true` while something before the highest received frame is missing.
+    #[must_use]
+    pub fn has_gap(&self) -> bool {
+        self.contig <= self.highest
+    }
+
+    /// What to acknowledge: the first sequence number not received yet, and how many
+    /// frames from there this receiver takes.
+    #[must_use]
+    pub fn ack(&self) -> (u64, u32) {
+        let limit = self.expected_seq.saturating_add(self.window);
+        let window = limit.saturating_sub(self.contig);
+        (self.contig, u32::try_from(window).unwrap_or(u32::MAX))
+    }
+
+    /// Frames taken past the next one the application gets.
+    #[must_use]
+    pub fn window(&self) -> u64 {
+        self.window
     }
 
     /// `true` when the next in-order payload is buffered.
@@ -924,8 +1153,9 @@ impl RecvState {
     /// Take the next in-order payload, if it has arrived.
     pub fn pop_ready(&mut self) -> Option<Inbound> {
         let next = self.buf.remove(&self.expected_seq)?;
-        self.held -= next.len();
+        self.held -= next.cost();
         self.expected_seq += 1;
+        self.contig = self.contig.max(self.expected_seq);
         self.refresh_gap();
         Some(next)
     }
@@ -938,7 +1168,7 @@ impl RecvState {
         }
     }
 
-    /// Payload bytes buffered.
+    /// Memory charged for buffered frames.
     #[must_use]
     pub fn held(&self) -> usize {
         self.held
@@ -958,6 +1188,10 @@ impl RecvState {
         }
         if let Some((&first, _)) = self.buf.first_key_value() {
             self.expected_seq = first;
+            self.contig = self.contig.max(first);
+            while self.buf.contains_key(&self.contig) {
+                self.contig += 1;
+            }
         }
         self.gap_since = None;
         true
@@ -1011,11 +1245,17 @@ mod tests {
     }
 
     #[test]
-    fn nack_skips_seqs_already_buffered() {
+    fn nacks_name_only_the_new_gap() {
         let mut recv = RecvState::new(1024);
-        assert_eq!(recv.ingest(3, data(), true), vec![1, 2]);
-        assert_eq!(recv.ingest(5, data(), true), vec![1, 2, 4], "3 is buffered");
-        assert!(recv.ingest(1, data(), true).is_empty());
+        assert_eq!(recv.ingest(3, data(), true).missing, vec![1, 2]);
+        assert_eq!(
+            recv.ingest(5, data(), true).missing,
+            vec![4],
+            "1 and 2 asked already"
+        );
+        assert!(recv.ingest(1, data(), true).missing.is_empty());
+        assert_eq!(recv.missing(10), vec![2, 4]);
+        assert_eq!(recv.ack(), (2, 1023));
         assert_eq!(
             drain(&mut recv),
             1,
@@ -1026,17 +1266,33 @@ mod tests {
     #[test]
     fn huge_sequence_number_is_dropped_without_allocating() {
         let mut recv = RecvState::new(1024);
-        assert!(recv.ingest(u64::MAX - 1, data(), true).is_empty());
-        assert!(recv.ingest(1 << 40, data(), true).is_empty());
+        assert!(!recv.ingest(u64::MAX - 1, data(), true).accepted);
+        assert!(!recv.ingest(1 << 40, data(), true).accepted);
         assert!(recv.buf.is_empty());
-        assert!(recv.ingest(1, data(), true).is_empty());
+        assert!(recv.ingest(1, data(), true).missing.is_empty());
         assert_eq!(drain(&mut recv), 1);
     }
 
     #[test]
     fn nack_list_is_capped() {
         let mut recv = RecvState::new(4096);
-        assert_eq!(recv.ingest(4000, data(), true).len(), MAX_NACK_SEQS);
+        assert_eq!(recv.ingest(4000, data(), true).missing.len(), MAX_NACK_SEQS);
+        assert_eq!(recv.missing(MAX_NACK_SEQS).len(), MAX_NACK_SEQS);
+    }
+
+    #[test]
+    fn filling_a_long_buffered_run_costs_no_scan() {
+        // Frames 2.. arrive while 1 is missing: each new one extends the run and asks
+        // for nothing, however long the run already is.
+        let mut recv = RecvState::new(1 << 20);
+        assert_eq!(recv.ingest(2, data(), true).missing, vec![1]);
+        for seq in 3..100_000 {
+            assert!(recv.ingest(seq, data(), true).missing.is_empty());
+        }
+        assert_eq!(recv.missing(128), vec![1]);
+        assert_eq!(recv.ack().0, 1);
+        recv.ingest(1, data(), true);
+        assert_eq!(recv.ack().0, 100_000);
     }
 
     #[test]
@@ -1046,7 +1302,7 @@ mod tests {
         recv.ingest(2, data(), true);
         assert!(recv.has_ready());
         assert!(
-            recv.ingest(1, data(), true).is_empty(),
+            recv.ingest(1, data(), true).duplicate,
             "duplicate of a buffered frame"
         );
         assert_eq!(drain(&mut recv), 2);
@@ -1056,7 +1312,7 @@ mod tests {
     #[test]
     fn in_order_only_rejects_out_of_order() {
         let mut recv = RecvState::new(1024);
-        assert!(recv.ingest(2, data(), false).is_empty());
+        assert!(!recv.ingest(2, data(), false).accepted);
         assert!(!recv.has_ready());
         recv.ingest(1, data(), false);
         assert_eq!(drain(&mut recv), 1);
@@ -1069,5 +1325,69 @@ mod tests {
         recv.ingest(4, data(), true);
         assert!(recv.prune_gap(Duration::ZERO));
         assert_eq!(drain(&mut recv), 2);
+    }
+
+    fn stream_frame(seq: u64) -> SentFrame {
+        SentFrame {
+            payload: Bytes::from_static(b"x"),
+            trailer: crate::frame::ReliableTrailer::Stream { seq, stream_id: 0 },
+        }
+    }
+
+    #[test]
+    fn senders_stop_at_the_window_and_acks_reopen_it() {
+        let peer = PeerState::new(PeerAddr::Direct("127.0.0.1:1".parse().unwrap()));
+        let first = peer.try_queue(0, 10, 4, stream_frame);
+        assert_eq!(first.frames.len(), 4, "cap of 4 unacknowledged frames");
+        assert!(first.arm_probe);
+        assert!(peer.try_queue(0, 1, 4, stream_frame).frames.is_empty());
+        // The receiver got 1 and 2 and takes 10 more from 3: room for 2 more under the cap.
+        peer.on_ack(0, 3, 10);
+        let more = peer.try_queue(0, 10, 4, stream_frame);
+        assert_eq!(more.frames.iter().map(|f| f.0).collect::<Vec<_>>(), [5, 6]);
+        assert!(!more.arm_probe, "the timer still runs");
+        // A window smaller than the cap wins; an ack of frames never sent is ignored.
+        peer.on_ack(0, 4, 2);
+        assert_eq!(peer.try_queue(0, 10, 4, stream_frame).frames.len(), 0);
+        peer.on_ack(0, 99, 100);
+        assert_eq!(peer.try_queue(0, 10, 4, stream_frame).frames.len(), 0);
+    }
+
+    #[test]
+    fn the_retransmission_timer_resends_the_oldest_and_newest_until_acked() {
+        let peer = PeerState::new(PeerAddr::Direct("127.0.0.1:1".parse().unwrap()));
+        let _ = peer.try_queue(0, 5, 64, stream_frame);
+        let Probe::Resend(frames) = peer.probe(0, Duration::ZERO, Duration::from_secs(1)) else {
+            panic!("nothing resent");
+        };
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 5]);
+        assert!(matches!(
+            peer.probe(0, Duration::from_secs(60), Duration::from_secs(60)),
+            Probe::Wait(_)
+        ));
+        peer.on_ack(0, 6, 1024);
+        assert!(matches!(
+            peer.probe(0, Duration::ZERO, Duration::from_secs(1)),
+            Probe::Idle
+        ));
+        assert!(
+            peer.try_queue(0, 1, 64, stream_frame).arm_probe,
+            "a stopped timer is started again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_sender_gives_up_when_the_state_retires() {
+        let peer = Arc::new(PeerState::new(PeerAddr::Direct(
+            "127.0.0.1:1".parse().unwrap(),
+        )));
+        let _ = peer.try_queue(0, 1, 1, stream_frame);
+        let waiting = {
+            let peer = peer.clone();
+            tokio::spawn(async move { peer.queue(0, 1, 1, stream_frame).await.map(|_| ()) })
+        };
+        tokio::task::yield_now().await;
+        peer.retire();
+        assert!(waiting.await.unwrap().is_err());
     }
 }

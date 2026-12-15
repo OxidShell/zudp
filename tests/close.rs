@@ -213,6 +213,10 @@ async fn a_close_from_an_old_session_does_not_end_a_new_one() {
     let (on, log) = (capture.clone(), captured.clone());
     let proxy = Proxy::new(server.local_addr().unwrap(), move |dir, wire| {
         if dir == common::Dir::ToServer && on.load(Ordering::Relaxed) {
+            // A sealed `Close` is 31 bytes; anything else still in flight (a Pong) passes.
+            if wire.len() != 31 {
+                return true;
+            }
             log.lock().push(wire.to_vec());
             return false;
         }

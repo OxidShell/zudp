@@ -38,8 +38,6 @@ const CLOSE_COPIES: usize = 3;
 /// prevents memory/CPU runaway when a peer floods NACKs faster than retransmits drain.
 const MAX_RETRANSMIT_TASKS: usize = 32;
 
-/// Tail-loss probes sent per idle period before giving up (backoff doubles each time).
-const TAIL_PROBES: u32 = 3;
 /// Probe timeout bounds: `2 × srtt`, clamped; [`TAIL_PROBE_DEFAULT`] before the first RTT sample.
 const TAIL_PROBE_MIN: Duration = Duration::from_millis(10);
 const TAIL_PROBE_MAX: Duration = Duration::from_secs(1);
@@ -80,8 +78,17 @@ pub(crate) const MTU_ACKS_PER_SEC: f64 = 10.0;
 /// Peers a full table compares to pick the one to evict.
 const EVICTION_SAMPLE: usize = 64;
 
+/// Incomplete fragmented messages one peer may have open over all its streams.
+const MAX_ASSEMBLIES_PER_PEER: usize = 256;
+
 /// Smallest per-stream receive window, whatever `sent_buffer_frames` is set to.
 const MIN_RECV_WINDOW: usize = 1_024;
+
+/// Longest an acknowledgement waits for more frames to cover.
+const ACK_DELAY: Duration = Duration::from_millis(5);
+
+/// Window-update acknowledgements repeated after the window reopens, in case one is lost.
+const ACK_REPEATS: u8 = 3;
 
 /// Receive side of one (peer, stream).
 pub(crate) struct StreamRx {
@@ -89,16 +96,143 @@ pub(crate) struct StreamRx {
     generation: u64,
     recv: RecvState,
     frag: FragAssembler,
+    timers: RxTimers,
 }
 
 impl StreamRx {
-    /// Received payload bytes this stream holds.
+    /// Memory this stream is charged for.
     fn held(&self) -> usize {
         self.recv.held() + self.frag.held()
     }
+
+    /// Plan the stream's acknowledgement and NACK after it changed at `now`, given the
+    /// peer's probe timeout `pto`.  Returns when its timer must fire next, if at all.
+    fn plan(&mut self, now: Instant, pto: Duration, duplicate: bool) -> Option<Instant> {
+        let (next, window) = self.recv.ack();
+        let timers = &mut self.timers;
+        let ack_every = (self.recv.window() / 8).max(1);
+        if (next, window) != timers.acked {
+            let advanced = next.saturating_sub(timers.acked.0);
+            let reopened = u64::from(timers.acked.1) < ack_every && window > timers.acked.1;
+            if advanced > 0 {
+                timers.nack_backoff = 0;
+            }
+            if reopened {
+                timers.ack_repeats = ACK_REPEATS;
+            }
+            let due = if advanced >= ack_every || reopened {
+                now
+            } else {
+                now + ACK_DELAY
+            };
+            timers.ack_due = Some(timers.ack_due.map_or(due, |d| d.min(due)));
+        } else if duplicate {
+            // The sender is probing: our last acknowledgement may be lost.
+            let due = now + ACK_DELAY;
+            timers.ack_due = Some(timers.ack_due.map_or(due, |d| d.min(due)));
+        }
+        if self.recv.has_gap() {
+            // Frames keep arriving behind a hole: ask for what is missing again, at most
+            // once per half probe timeout (the sender resends a frame no more often).
+            let renack = if timers
+                .last_nack
+                .is_none_or(|at| now.saturating_duration_since(at) >= pto / 2)
+            {
+                now
+            } else {
+                timers.last_nack.unwrap_or(now) + pto
+            };
+            timers.nack_due = Some(timers.nack_due.map_or(renack, |d| d.min(renack)));
+        } else {
+            timers.nack_due = None;
+            timers.nack_backoff = 0;
+        }
+        timers.next_due()
+    }
 }
 
-pub(crate) type RecvStates = HashMap<(PeerAddr, u16), StreamRx>;
+/// Acknowledgement and NACK timers of one receive stream.
+#[derive(Default)]
+struct RxTimers {
+    /// When an `Ack` is due; `None` while nothing new needs acknowledging.
+    ack_due: Option<Instant>,
+    /// What the last `Ack` reported: next expected sequence number and window.
+    acked: (u64, u32),
+    /// Window-update `Ack`s still to repeat.
+    ack_repeats: u8,
+    /// When the missing frames are asked for again; `None` without a gap.
+    nack_due: Option<Instant>,
+    /// NACKs in a row without progress.
+    nack_backoff: u32,
+    /// When the last NACK left.
+    last_nack: Option<Instant>,
+}
+
+impl RxTimers {
+    fn next_due(&self) -> Option<Instant> {
+        match (self.ack_due, self.nack_due) {
+            (Some(a), Some(n)) => Some(a.min(n)),
+            (a, n) => a.or(n),
+        }
+    }
+}
+
+/// Receive state of every (peer, stream), and the streams whose timers are armed.
+#[derive(Default)]
+pub(crate) struct RecvStates {
+    streams: HashMap<(PeerAddr, u16), StreamRx>,
+    /// Streams with an acknowledgement or NACK due.
+    timed: std::collections::HashSet<(PeerAddr, u16)>,
+    /// Earliest due timer among `timed`.
+    wake: Option<Instant>,
+    /// Memory charged for every stream: what the socket-wide receive budget limits.
+    held: usize,
+}
+
+impl RecvStates {
+    /// Arm the timer of `key` for `due`.
+    fn arm(&mut self, key: (PeerAddr, u16), due: Option<Instant>) {
+        if let Some(due) = due {
+            self.timed.insert(key);
+            self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
+        }
+    }
+
+    /// Account for a stream whose charged memory went from `before` to `after`.
+    fn track(&mut self, before: usize, after: usize) {
+        self.held = (self.held + after).saturating_sub(before);
+    }
+
+    /// Keep only the streams `keep` accepts.
+    fn retain(&mut self, mut keep: impl FnMut(&(PeerAddr, u16), &mut StreamRx) -> bool) {
+        let held = &mut self.held;
+        self.streams.retain(|key, rx| {
+            let kept = keep(key, rx);
+            if !kept {
+                *held = held.saturating_sub(rx.held());
+            }
+            kept
+        });
+    }
+
+    /// Move every stream of `from` to `to`, dropping whatever `to` had.
+    fn rekey(&mut self, from: PeerAddr, to: PeerAddr) {
+        self.retain(|(addr, _), _| *addr != to);
+        let moved: Vec<u16> = self
+            .streams
+            .keys()
+            .filter(|(a, _)| *a == from)
+            .map(|(_, s)| *s)
+            .collect();
+        for sid in moved {
+            if let Some(state) = self.streams.remove(&(from, sid)) {
+                let due = state.timers.next_due();
+                self.streams.insert((to, sid), state);
+                self.arm((to, sid), due);
+            }
+        }
+    }
+}
 
 /// One of our session indexes: the peer it names and the key that opens its frames.
 #[cfg(feature = "security")]
@@ -331,6 +465,7 @@ impl EngineInner {
     }
 
     pub fn unindex(&self, old: &Arc<PeerState>) {
+        old.retire();
         #[cfg(feature = "security")]
         for index in old.local_indices() {
             self.by_index
@@ -505,6 +640,7 @@ impl EngineInner {
     }
 
     /// `true` while `peer` is still the live state for its address.
+    #[cfg(feature = "security")]
     pub fn is_current(&self, peer: &Arc<PeerState>) -> bool {
         self.peers
             .get(&peer.addr())
@@ -603,7 +739,7 @@ async fn run(
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     // Keyed by (peer_addr, stream_id) so each stream has independent reorder + reassembly.
-    let mut recv_states: RecvStates = HashMap::new();
+    let mut recv_states = RecvStates::default();
     let keepalive_interval = inner.config.keepalive_interval;
     let sent_prune_age = inner.config.sent_prune_age;
 
@@ -652,6 +788,7 @@ async fn run(
             time::Instant::now()
         };
         let paused = queue_low_since.is_some() && time::Instant::now() < read_resumes;
+        let rx_timer = recv_states.wake.map(time::Instant::from_std);
 
         tokio::select! {
             biased;
@@ -736,6 +873,10 @@ async fn run(
                         }
                     }
                 }
+            }
+
+            () = time::sleep_until(rx_timer.unwrap_or_else(time::Instant::now)), if rx_timer.is_some() => {
+                fire_rx_timers(&inner, &mut recv_states).await;
             }
 
             permit = inbound_tx.reserve(), if inner.delivery_stalled.load(Ordering::Relaxed) => {
@@ -1076,49 +1217,62 @@ async fn dispatch_frame(
         }
 
         Frame::Nack { stream_id, seqs } => {
-            if let Some(peer) = inner.peers.get(&from).map(|r| r.value().clone()) {
-                let to_retransmit =
-                    peer.frames_for_retransmit(stream_id, &seqs, probe_timeout(&peer) / 2);
-                if !to_retransmit.is_empty() {
-                    if retransmit_tasks.len() >= MAX_RETRANSMIT_TASKS {
-                        tracing::warn!(
-                            target: "zudp::engine", stream_id,
-                            cap = MAX_RETRANSMIT_TASKS,
-                            "retransmit pool full — dropping NACK batch"
-                        );
-                    } else {
-                        // Spawn so the engine recv loop isn't stalled by CC pacing sleeps.
-                        let sock = inner.get_socket();
-                        let wires: Vec<(u64, Bytes, SocketAddr)> = to_retransmit
-                            .into_iter()
-                            .filter_map(|(seq, frame)| {
-                                let (wire, dest) = inner
-                                    .outbound(&peer, seal_owned(inner, &peer, frame.plain())?)?;
-                                Some((seq, wire, dest))
-                            })
-                            .collect();
-                        retransmit_tasks.spawn(async move {
-                            for (seq, wire, dest) in wires {
-                                // Extract delay before awaiting — MutexGuard is not Send.
-                                let delay = peer.cc.lock().consume(wire.len());
-                                if let Some(d) = delay {
-                                    tokio::time::sleep(d).await;
-                                }
-                                tracing::debug!(
-                                    target: "zudp::engine",
-                                    peer = %from, seq, stream_id,
-                                    "retransmit on NACK"
-                                );
-                                if let Err(e) = sock.send_to(&wire, dest).await {
-                                    tracing::warn!(
-                                        target: "zudp::engine",
-                                        "retransmit failed: {e}"
-                                    );
-                                }
-                            }
-                        });
+            let Some(peer) = inner.peers.get(&from).map(|r| r.value().clone()) else {
+                return;
+            };
+            // Frames are only marked as resent once they will be: a NACK that finds the
+            // pool full leaves them to the receiver's next NACK.
+            if retransmit_tasks.len() >= MAX_RETRANSMIT_TASKS {
+                tracing::debug!(
+                    target: "zudp::engine", stream_id,
+                    cap = MAX_RETRANSMIT_TASKS,
+                    "retransmit pool full — NACK left for its repeat"
+                );
+                return;
+            }
+            let to_retransmit =
+                peer.frames_for_retransmit(stream_id, &seqs, probe_timeout(&peer) / 2);
+            if to_retransmit.is_empty() {
+                return;
+            }
+            // Spawn so the engine recv loop isn't stalled by CC pacing sleeps.
+            let sock = inner.get_socket();
+            let wires: Vec<(u64, Bytes, SocketAddr)> = to_retransmit
+                .into_iter()
+                .filter_map(|(seq, frame)| {
+                    let (wire, dest) =
+                        inner.outbound(&peer, seal_owned(inner, &peer, frame.plain())?)?;
+                    Some((seq, wire, dest))
+                })
+                .collect();
+            retransmit_tasks.spawn(async move {
+                for (seq, wire, dest) in wires {
+                    // Counted, not delayed: the flow-control window already bounds what is
+                    // in flight, and a retransmission held back behind the debt new sends
+                    // ran up would only stall the stream.
+                    let _ = peer.cc.lock().consume(wire.len());
+                    tracing::trace!(
+                        target: "zudp::engine",
+                        peer = %from, seq, stream_id,
+                        "retransmit on NACK"
+                    );
+                    if let Err(e) = sock.send_to(&wire, dest).await {
+                        tracing::debug!(target: "zudp::engine", "retransmit failed: {e}");
                     }
                 }
+            });
+        }
+
+        Frame::Ack {
+            stream_id,
+            next,
+            window,
+        } => {
+            if let Some(peer) = known
+                .cloned()
+                .or_else(|| inner.peers.get(&from).map(|r| r.value().clone()))
+            {
+                peer.on_ack(stream_id, next, window);
             }
         }
 
@@ -1359,17 +1513,7 @@ fn migrate_peer(
     {
         inner.unindex(&placeholder);
     }
-    recv_states.retain(|(addr, _), _| *addr != to);
-    let moved: Vec<u16> = recv_states
-        .keys()
-        .filter(|(a, _)| *a == old_addr)
-        .map(|(_, s)| *s)
-        .collect();
-    for sid in moved {
-        if let Some(state) = recv_states.remove(&(old_addr, sid)) {
-            recv_states.insert((to, sid), state);
-        }
-    }
+    recv_states.rekey(old_addr, to);
     peer.set_effective_mtu(0);
     if let PeerAddr::Direct(addr) = to {
         spawn_mtu_probe(inner, addr);
@@ -1507,52 +1651,34 @@ impl Sealer {
     }
 }
 
-/// Recover from tail loss on a reliable stream.
+/// Start the retransmission timer of `peer`'s `stream_id`: while frames are
+/// unacknowledged, a probe timeout (`2 × srtt`, clamped) without any acknowledgement
+/// resends the oldest and the newest of them, with the timeout doubling up to
+/// [`TAIL_PROBE_MAX`] until something is acknowledged.  The oldest fills the hole a lost
+/// frame left; the newest makes the receiver acknowledge (and NACK what is still missing),
+/// so the stream recovers even when the frames after the loss, and every NACK, were lost
+/// too.
 ///
-/// The receiver only NACKs a gap when a later frame reveals it, so if the last frames of a
-/// burst are lost nothing ever asks for them.  Once `stream_id` goes quiet for a probe
-/// timeout, re-send its newest frame (TCP's tail loss probe): a duplicate is discarded,
-/// a missing tail is delivered, and a hole before it gets requested again as usual.
-///
-/// Call after recording a reliable send.  At most one task runs per (peer, stream).
-pub(crate) fn arm_tail_probe(inner: &Arc<EngineInner>, peer: &Arc<PeerState>, stream_id: u16) {
-    if !peer.tail_probe_armed.lock().insert(stream_id) {
-        return;
-    }
-    // Weak: a probe task must not keep the socket bound after the engine stops.
+/// Call when [`PeerState::queue`] says the timer is not running; it stops by itself once
+/// everything is acknowledged.
+pub(crate) fn arm_retransmit(inner: &Arc<EngineInner>, peer: &Arc<PeerState>, stream_id: u16) {
+    // Weak: a timer must not keep the socket bound after the engine stops.
     let weak = Arc::downgrade(inner);
     let peer = peer.clone();
     tokio::spawn(async move {
-        let mut probed_seq = 0;
-        let mut probes = 0;
         loop {
-            let pto = probe_timeout(&peer);
-            let newest = peer.newest_sent(stream_id);
-            match &newest {
-                Some((_, _, sent_at)) if sent_at.elapsed() < pto => {
-                    tokio::time::sleep(pto.saturating_sub(sent_at.elapsed())).await;
-                }
-                Some((seq, frame, _)) if *seq != probed_seq || probes < TAIL_PROBES => {
-                    if *seq != probed_seq {
-                        probed_seq = *seq;
-                        probes = 0;
-                    }
-                    let Some(inner) = weak.upgrade().filter(|i| i.is_current(&peer)) else {
-                        // Engine gone or the peer was reset: these frames belong to nobody now.
-                        peer.tail_probe_armed.lock().remove(&stream_id);
+            if peer.is_retired() {
+                return;
+            }
+            match peer.probe(stream_id, probe_timeout(&peer), TAIL_PROBE_MAX) {
+                crate::peer::Probe::Idle => return,
+                crate::peer::Probe::Wait(wait) => tokio::time::sleep(wait).await,
+                crate::peer::Probe::Resend(frames) => {
+                    let Some(inner) = weak.upgrade() else {
                         return;
                     };
-                    send_tail_probe(&inner, &peer, frame, stream_id, *seq).await;
-                    drop(inner);
-                    probes += 1;
-                    tokio::time::sleep(pto * 2u32.pow(probes)).await;
-                }
-                _ => {
-                    // Disarm under the lock: a send recorded after this check re-arms.
-                    let mut armed = peer.tail_probe_armed.lock();
-                    if peer.newest_sent(stream_id).map(|n| n.0) == newest.as_ref().map(|n| n.0) {
-                        armed.remove(&stream_id);
-                        return;
+                    for (seq, frame) in frames {
+                        send_tail_probe(&inner, &peer, &frame, stream_id, seq).await;
                     }
                 }
             }
@@ -1581,26 +1707,15 @@ async fn send_tail_probe(
     inner.send_to_peer(peer, wire, "tail loss probe").await;
 }
 
-async fn send_nack_if_needed(
-    nack_seqs: Vec<u64>,
-    stream_id: u16,
-    to: PeerAddr,
-    inner: &Arc<EngineInner>,
-) {
-    if nack_seqs.is_empty() {
-        return;
-    }
-    tracing::debug!(target: "zudp::engine", peer = %to, count = nack_seqs.len(), stream_id, "sending NACK");
-    let nack = Frame::Nack {
-        stream_id,
-        seqs: nack_seqs,
-    };
+/// Send a control frame of the reliability layer (`Ack`, `Nack`) to `to`: sealed in its
+/// session, or in plaintext on a socket without security.
+async fn send_control(inner: &Arc<EngineInner>, to: PeerAddr, frame: Frame) {
     let wire = match inner.peers.get(&to).map(|r| r.value().clone()) {
-        Some(peer) => secure_frame(inner, &peer, nack),
-        None => (!inner.secured()).then(|| nack.encode()),
+        Some(peer) => secure_frame(inner, &peer, frame),
+        None => (!inner.secured()).then(|| frame.encode()),
     };
     let Some(wire) = wire else { return };
-    inner.send_to_addr(to, wire, "nack").await;
+    inner.send_to_addr(to, wire, "reliability control").await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1646,7 +1761,6 @@ fn run_background(
             peer.mark_sent();
             keepalives.push(keepalive);
         }
-        peer.prune_sent(sent_prune_age);
     }
     if !keepalives.is_empty() {
         // One task sends the tick's keepalives in turn, so a socket that is slow to take
@@ -1667,19 +1781,25 @@ fn run_background(
             .get(addr)
             .is_some_and(|p| p.generation == rx.generation)
     });
-    for ((addr, stream_id), rx) in recv_states.iter_mut() {
-        let before = rx.held();
+    let mut held = Vec::new();
+    for ((addr, stream_id), rx) in &mut recv_states.streams {
+        let before = (rx.held(), rx.frag.open());
         rx.frag.prune(sent_prune_age);
         if let Some(peer) = inner.peers.get(addr) {
-            peer.track_recv_held(before, rx.held());
+            peer.track_recv_held(before.0, rx.held());
+            peer.track_assemblies(before.1, rx.frag.open());
         }
+        held.push((before.0, rx.held()));
         if rx.recv.prune_gap(sent_prune_age) {
-            tracing::warn!(
+            tracing::debug!(
                 target: "zudp::engine",
                 stream_id,
                 "gap timeout — missing seq discarded, stream resyncing"
             );
         }
+    }
+    for (before, after) in held {
+        recv_states.track(before, after);
     }
 
     rate_limiter.tick_prune();
@@ -1970,6 +2090,17 @@ fn index_session(
         (PeerAddr::Direct(_), None) => {}
     }
     peer.announce();
+    // The side that did not open the session has no round-trip time yet, and its loss
+    // recovery is timed by it: measure it at once.
+    if !peer.is_initiator()
+        && let Some(ping) = ping_for(inner, peer)
+        && let Some((wire, dest)) = inner.outbound(peer, ping)
+    {
+        let sock = inner.get_socket();
+        tokio::spawn(async move {
+            let _ = sock.send_to(&wire, dest).await;
+        });
+    }
     inner.emit(if had_session {
         PeerEvent::Reset { addr, key }
     } else {
@@ -2249,7 +2380,10 @@ fn drain_all_streams(
     recv_states: &mut RecvStates,
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
 ) {
-    for (&(addr, stream_id), rx) in recv_states.iter_mut() {
+    let now = Instant::now();
+    let mut armed = Vec::new();
+    let mut held = Vec::new();
+    for (&(addr, stream_id), rx) in &mut recv_states.streams {
         let Some(peer) = inner
             .peers
             .get(&addr)
@@ -2258,19 +2392,28 @@ fn drain_all_streams(
         else {
             continue;
         };
-        let before = rx.held();
+        let before = (rx.held(), rx.frag.open());
         deliver_ready(
-            &mut rx.recv,
-            &mut rx.frag,
+            rx,
             &peer,
             addr,
             stream_id,
             inbound_tx,
             &inner.delivery_stalled,
         );
-        peer.track_recv_held(before, rx.held());
+        peer.track_recv_held(before.0, rx.held());
+        peer.track_assemblies(before.1, rx.frag.open());
+        held.push((before.0, rx.held()));
+        armed.push(((addr, stream_id), rx.plan(now, probe_timeout(&peer), false)));
+    }
+    for (before, after) in held {
+        recv_states.track(before, after);
+    }
+    for (key, due) in armed {
+        recv_states.arm(key, due);
     }
 }
+
 /// Buffer one reliable frame, NACK what is missing before it, and deliver whatever is now
 /// in order.
 #[allow(clippy::too_many_arguments)]
@@ -2289,15 +2432,25 @@ async fn ingest_reliable(
         generation: peer.generation,
         recv: RecvState::new(window),
         frag: FragAssembler::new(),
+        timers: RxTimers::default(),
     };
     let max_streams = inner.config.max_recv_streams;
-    let rx = match recv_states.entry((from, stream_id)) {
+    let socket_held = recv_states.held;
+    let cost = inbound.cost();
+    // Over the peer's or the socket's budget the frame is dropped and the sender resends
+    // it once room is made.  The check uses what the frame costs held, bookkeeping
+    // included, so frames without payload are not free.
+    let over_budget = peer.recv_held() + cost > inner.config.recv_buffer_bytes
+        || socket_held + cost > inner.config.recv_buffer_total;
+    let mut stale = 0;
+    let rx = match recv_states.streams.entry((from, stream_id)) {
         std::collections::hash_map::Entry::Occupied(slot) => {
             let rx = slot.into_mut();
             if rx.generation != peer.generation {
                 if !peer.admit_stream(max_streams) {
                     return;
                 }
+                stale = rx.held();
                 *rx = fresh();
             }
             rx
@@ -2310,27 +2463,44 @@ async fn ingest_reliable(
             slot.insert(fresh())
         }
     };
-    if peer.recv_held() + inbound.len() > inner.config.recv_buffer_bytes {
-        tracing::debug!(target: "zudp::engine", stream_id, "receive budget used up — frame dropped");
-        return;
-    }
-    let before = rx.held();
+    let before = (rx.held(), rx.frag.open());
     // Until a plain-mode peer's session is known, its frames may belong to a previous
     // incarnation of the remote, so only accept the very next one: nothing stale gets
     // buffered and nothing gets NACKed from a sender that is about to reset.
     let allow_reorder = inner.secured() || peer.their_session_id().is_some();
-    let nack_seqs = rx.recv.ingest(seq, inbound, allow_reorder);
+    let ingested = if over_budget {
+        tracing::trace!(target: "zudp::engine", stream_id, "receive budget used up — frame dropped");
+        crate::peer::Ingested::default()
+    } else {
+        rx.recv.ingest(seq, inbound, allow_reorder)
+    };
     deliver_ready(
-        &mut rx.recv,
-        &mut rx.frag,
+        rx,
         peer,
         from,
         stream_id,
         inbound_tx,
         &inner.delivery_stalled,
     );
-    peer.track_recv_held(before, rx.held());
-    send_nack_if_needed(nack_seqs, stream_id, from, inner).await;
+    let after = rx.held();
+    peer.track_recv_held(before.0, after);
+    peer.track_assemblies(before.1, rx.frag.open());
+    if ingested.accepted {
+        rx.timers.ack_repeats = 0;
+    }
+    let now = Instant::now();
+    let nack = if ingested.missing.is_empty() {
+        None
+    } else {
+        rx.timers.last_nack = Some(now);
+        Some(ingested.missing)
+    };
+    let due = rx.plan(now, probe_timeout(peer), ingested.duplicate);
+    recv_states.track(before.0 + stale, after);
+    recv_states.arm((from, stream_id), due);
+    if let Some(seqs) = nack {
+        send_control(inner, from, Frame::Nack { stream_id, seqs }).await;
+    }
 }
 
 /// Hand in-order payloads to the application while the inbound channel has room.
@@ -2338,28 +2508,33 @@ async fn ingest_reliable(
 /// A payload is only taken out of the receive buffer once a channel slot is reserved for
 /// it, so a slow application stalls the stream instead of silently losing reliable data.
 fn deliver_ready(
-    recv: &mut RecvState,
-    frag: &mut FragAssembler,
+    rx: &mut StreamRx,
     peer: &PeerState,
     from: PeerAddr,
     stream_id: u16,
     inbound_tx: &mpsc::Sender<(Bytes, PeerAddr, u16)>,
     stalled: &AtomicBool,
 ) {
-    while recv.has_ready() {
+    while rx.recv.has_ready() {
         let Ok(permit) = inbound_tx.try_reserve() else {
             tracing::trace!(target: "zudp::engine", %from, stream_id, "inbound channel full — holding stream");
             stalled.store(true, Ordering::Relaxed);
             return;
         };
-        let complete = match recv.pop_ready() {
+        let complete = match rx.recv.pop_ready() {
             Some(Inbound::Data(bytes)) => Some(bytes),
             Some(Inbound::Fragment {
                 msg_id,
                 frag_idx,
                 frag_total,
                 data,
-            }) => frag.insert(msg_id, frag_idx, frag_total, data),
+            }) => {
+                let may_open = peer.assemblies() < MAX_ASSEMBLIES_PER_PEER;
+                let before = rx.frag.open();
+                let done = rx.frag.insert(msg_id, frag_idx, frag_total, data, may_open);
+                peer.track_assemblies(before, rx.frag.open());
+                done
+            }
             None => None,
         };
         if let Some(bytes) = complete {
@@ -2367,6 +2542,73 @@ fn deliver_ready(
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             permit.send((bytes, from, stream_id));
         }
+    }
+}
+
+/// Fire every receive-stream timer that is due: acknowledgements, and NACKs for frames
+/// still missing (resent with backoff until they arrive).
+async fn fire_rx_timers(inner: &Arc<EngineInner>, recv_states: &mut RecvStates) {
+    let now = Instant::now();
+    let mut out: Vec<(PeerAddr, Frame)> = Vec::new();
+    let mut wake: Option<Instant> = None;
+    let timed = std::mem::take(&mut recv_states.timed);
+    let mut still = std::collections::HashSet::new();
+    for key in timed {
+        let (addr, stream_id) = key;
+        let Some(rx) = recv_states.streams.get_mut(&key) else {
+            continue;
+        };
+        let Some(peer) = inner
+            .peers
+            .get(&addr)
+            .map(|r| r.value().clone())
+            .filter(|p| p.generation == rx.generation)
+        else {
+            continue;
+        };
+        let pto = probe_timeout(&peer);
+        let timers = &mut rx.timers;
+        if timers.ack_due.is_some_and(|d| d <= now) {
+            let (next, window) = rx.recv.ack();
+            out.push((
+                addr,
+                Frame::Ack {
+                    stream_id,
+                    next,
+                    window,
+                },
+            ));
+            timers.acked = (next, window);
+            timers.ack_due = None;
+            if timers.ack_repeats > 0 {
+                let shift = u32::from(ACK_REPEATS - timers.ack_repeats);
+                timers.ack_repeats -= 1;
+                timers.ack_due = Some(now + pto.saturating_mul(1 << shift).min(TAIL_PROBE_MAX));
+            }
+        }
+        if timers.nack_due.is_some_and(|d| d <= now) {
+            let seqs = rx.recv.missing(crate::frame::MAX_NACK_SEQS);
+            if seqs.is_empty() {
+                timers.nack_due = None;
+            } else {
+                timers.last_nack = Some(now);
+                timers.nack_backoff = timers.nack_backoff.saturating_add(1);
+                let wait = pto
+                    .saturating_mul(1 << timers.nack_backoff.min(16))
+                    .min(TAIL_PROBE_MAX);
+                timers.nack_due = Some(now + wait);
+                out.push((addr, Frame::Nack { stream_id, seqs }));
+            }
+        }
+        if let Some(due) = timers.next_due() {
+            still.insert(key);
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
+    }
+    recv_states.timed = still;
+    recv_states.wake = wake;
+    for (to, frame) in out {
+        send_control(inner, to, frame).await;
     }
 }
 
