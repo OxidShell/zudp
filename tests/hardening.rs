@@ -638,3 +638,76 @@ mod reflection {
         assert!(datagrams <= 8, "{datagrams} datagrams for one lost frame");
     }
 }
+
+#[cfg(feature = "security")]
+mod receive_budget {
+    use super::{secure::*, *};
+    use zudp::Keypair;
+
+    fn stream(payload: &[u8], seq: u64, stream_id: u16) -> Vec<u8> {
+        let mut w = zudp::Encode::encode_to_bytes(&payload.to_vec()).unwrap();
+        w.extend_from_slice(&seq.to_be_bytes());
+        w.extend_from_slice(&stream_id.to_be_bytes());
+        w.push(0x01);
+        w
+    }
+
+    async fn delivered(server: &mut Socket) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        while let Ok(Ok(p)) = timeout(Duration::from_millis(300), server.recv()).await {
+            out.push(p.msg);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_open_receive_state_on_every_stream() {
+        let keys = Keypair::generate();
+        let mut server: Socket = lo()
+            .port(0)
+            .security(keys.clone())
+            .max_recv_streams(64)
+            .listen()
+            .await
+            .unwrap();
+        let mut peer = Raw::connect(server.local_addr().unwrap(), &keys.public).await;
+        // Out-of-order frames on many streams, each leaving receive state behind.
+        for stream_id in 1..200u16 {
+            peer.send(&stream(b"held", 2, stream_id)).await;
+        }
+        peer.send(&stream(b"in cap", 1, 1)).await;
+        peer.send(&stream(b"over cap", 1, 150)).await;
+        let got = delivered(&mut server).await;
+        assert!(got.contains(&b"in cap".to_vec()), "{got:?}");
+        assert!(
+            !got.contains(&b"over cap".to_vec()),
+            "a stream past the cap was served"
+        );
+    }
+
+    #[tokio::test]
+    async fn held_frames_stop_at_the_receive_budget() {
+        let keys = Keypair::generate();
+        let mut server: Socket = lo()
+            .port(0)
+            .security(keys.clone())
+            .recv_buffer(64 << 10)
+            .listen()
+            .await
+            .unwrap();
+        let mut peer = Raw::connect(server.local_addr().unwrap(), &keys.public).await;
+        // 400 kB behind a gap at seq 1.
+        let filler = vec![0xee; 1_000];
+        for seq in 2..402u64 {
+            peer.send(&stream(&filler, seq, 0)).await;
+        }
+        peer.send(&stream(b"head", 1, 0)).await;
+        let got = delivered(&mut server).await;
+        assert_eq!(got.first().map(Vec::as_slice), Some(&b"head"[..]));
+        assert!(
+            got.len() <= 66,
+            "{} frames held past a 64 kB budget",
+            got.len()
+        );
+    }
+}

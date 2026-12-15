@@ -501,6 +501,10 @@ pub struct Config {
     /// of 1 024 covers ~1.4 MB per stream; raise this for high-bitrate streams (e.g. set
     /// to 8 192 for 30 fps H.264 video at 5 Mbps, which generates ~450 frags/s).
     pub(crate) sent_buffer_frames: usize,
+    /// Streams one peer may have receive state for.
+    pub(crate) max_recv_streams: usize,
+    /// Received bytes held for one peer before more frames are dropped.
+    pub(crate) recv_buffer_bytes: usize,
     /// How long a Noise handshake may take before it is abandoned.
     pub(crate) handshake_timeout: Duration,
     /// Age at which the side that negotiated a session key replaces it.
@@ -561,6 +565,8 @@ impl Default for Config {
             max_peers: 1_024,
             max_pps_per_ip: 1_000.0,
             sent_buffer_frames: 1_024,
+            max_recv_streams: 1_024,
+            recv_buffer_bytes: 16 << 20,
             handshake_timeout: Duration::from_secs(5),
             #[cfg(feature = "security")]
             rekey_after: Duration::from_secs(120),
@@ -912,6 +918,26 @@ impl Zudp {
     #[must_use]
     pub fn sent_buffer(mut self, frames: usize) -> Self {
         self.config.sent_buffer_frames = frames;
+        self
+    }
+
+    /// Most reliable streams one peer may use toward this socket (default: 1 024).  Frames
+    /// on further streams are dropped, so a peer cannot make the socket keep receive
+    /// state for all 65 535.
+    #[must_use]
+    pub fn max_recv_streams(mut self, streams: usize) -> Self {
+        self.config.max_recv_streams = streams;
+        self
+    }
+
+    /// Most received bytes held for one peer (default: 16 MiB): reliable frames that
+    /// arrived out of order or wait for the application to read, and the fragments of
+    /// incomplete messages.  A reliable frame beyond it is dropped and recovered by the
+    /// sender's retransmission once room is made; a message larger than this can never be
+    /// reassembled.
+    #[must_use]
+    pub fn recv_buffer(mut self, bytes: usize) -> Self {
+        self.config.recv_buffer_bytes = bytes;
         self
     }
 

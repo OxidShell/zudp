@@ -3,7 +3,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -111,6 +111,11 @@ pub struct PeerState {
     pub retransmit_count: AtomicU64,
     /// Streams with a tail-loss probe task running (see `engine::arm_tail_probe`).
     pub tail_probe_armed: Mutex<HashSet<u16>>,
+    /// Streams this session has receive state for (written by the engine task only).
+    recv_streams: AtomicUsize,
+    /// Received payload bytes held for this session: out of order, waiting for the
+    /// application, or part of an incomplete message (written by the engine task only).
+    recv_held: AtomicUsize,
     /// Whether `PeerEvent::Connected` (or `Reset`) was emitted for this state.
     announced: std::sync::atomic::AtomicBool,
 }
@@ -164,6 +169,8 @@ impl PeerState {
             tx_bytes: AtomicU64::new(0),
             retransmit_count: AtomicU64::new(0),
             tail_probe_armed: Mutex::new(HashSet::new()),
+            recv_streams: AtomicUsize::new(0),
+            recv_held: AtomicUsize::new(0),
             announced: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -275,6 +282,31 @@ impl PeerState {
             for stream_buf in map.values_mut() {
                 stream_buf.retain(|_, p| p.sent_at > cutoff);
             }
+        }
+    }
+
+    /// Count one more stream with receive state; `false` when `max` are counted already.
+    pub fn admit_stream(&self, max: usize) -> bool {
+        let streams = self.recv_streams.load(Ordering::Relaxed);
+        if streams >= max {
+            return false;
+        }
+        self.recv_streams.store(streams + 1, Ordering::Relaxed);
+        true
+    }
+
+    /// Received payload bytes held for this session.
+    #[must_use]
+    pub fn recv_held(&self) -> usize {
+        self.recv_held.load(Ordering::Relaxed)
+    }
+
+    /// A stream's held bytes went from `before` to `after`.
+    pub fn track_recv_held(&self, before: usize, after: usize) {
+        if before != after {
+            let held = self.recv_held.load(Ordering::Relaxed);
+            self.recv_held
+                .store((held + after).saturating_sub(before), Ordering::Relaxed);
         }
     }
 
@@ -690,6 +722,35 @@ pub enum Inbound {
     },
 }
 
+impl Inbound {
+    /// Payload bytes it carries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Data(data) | Self::Fragment { data, .. } => data.len(),
+        }
+    }
+
+    /// The same payload in an allocation of its own.
+    #[must_use]
+    fn detached(self) -> Self {
+        match self {
+            Self::Data(data) => Self::Data(Bytes::copy_from_slice(&data)),
+            Self::Fragment {
+                msg_id,
+                frag_idx,
+                frag_total,
+                data,
+            } => Self::Fragment {
+                msg_id,
+                frag_idx,
+                frag_total,
+                data: Bytes::copy_from_slice(&data),
+            },
+        }
+    }
+}
+
 /// Per-(peer, stream) receive state, owned exclusively by the engine task.
 ///
 /// Frames are buffered by sequence number and handed out in order through
@@ -698,6 +759,8 @@ pub enum Inbound {
 pub struct RecvState {
     expected_seq: u64,
     buf: BTreeMap<u64, Inbound>,
+    /// Payload bytes in `buf`.
+    held: usize,
     /// Frames at or beyond `expected_seq + window` are dropped: they cannot be requested back
     /// into place anyway, and accepting them would let one forged sequence number make the
     /// receiver track an unbounded gap.
@@ -713,6 +776,7 @@ impl RecvState {
         Self {
             expected_seq: 1,
             buf: BTreeMap::new(),
+            held: 0,
             window: u64::try_from(window).unwrap_or(u64::MAX).max(1),
             gap_since: None,
         }
@@ -735,6 +799,14 @@ impl RecvState {
             .filter(|missing| !self.buf.contains_key(missing))
             .take(MAX_NACK_SEQS)
             .collect();
+        // A frame that waits for others gets a copy of its own: a slice would pin the whole
+        // receive buffer it arrived in for as long as the gap lasts.
+        let payload = if seq == self.expected_seq {
+            payload
+        } else {
+            payload.detached()
+        };
+        self.held += payload.len();
         self.buf.insert(seq, payload);
         self.refresh_gap();
         nack_seqs
@@ -749,6 +821,7 @@ impl RecvState {
     /// Take the next in-order payload, if it has arrived.
     pub fn pop_ready(&mut self) -> Option<Inbound> {
         let next = self.buf.remove(&self.expected_seq)?;
+        self.held -= next.len();
         self.expected_seq += 1;
         self.refresh_gap();
         Some(next)
@@ -760,6 +833,12 @@ impl RecvState {
         } else if self.gap_since.is_none() {
             self.gap_since = Some(Instant::now());
         }
+    }
+
+    /// Payload bytes buffered.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held
     }
 
     /// Skip a gap that has been unresolved for longer than `max_age`.

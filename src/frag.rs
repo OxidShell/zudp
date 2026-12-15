@@ -28,6 +28,8 @@ struct Assembly {
 /// Reassembles fragmented messages from individual `Fragment` frames.
 pub struct FragAssembler {
     in_flight: HashMap<u32, Assembly>,
+    /// Payload bytes held by incomplete assemblies.
+    held: usize,
 }
 
 impl FragAssembler {
@@ -35,6 +37,7 @@ impl FragAssembler {
     pub fn new() -> Self {
         Self {
             in_flight: HashMap::new(),
+            held: 0,
         }
     }
 
@@ -91,8 +94,11 @@ impl FragAssembler {
             return None;
         }
         let slot = assembly.pieces.get_mut(usize::from(frag_idx))?;
-        if slot.replace(payload).is_none() {
-            assembly.received += 1;
+        // A copy of its own: a held slice would pin the whole receive buffer it came in.
+        self.held += payload.len();
+        match slot.replace(Bytes::copy_from_slice(&payload)) {
+            Some(old) => self.held -= old.len(),
+            None => assembly.received += 1,
         }
 
         if assembly.received < assembly.total {
@@ -102,6 +108,7 @@ impl FragAssembler {
         let assembly = self.in_flight.remove(&msg_id)?;
         // Pre-size the output buffer to avoid reallocs during concat.
         let total_bytes: usize = assembly.pieces.iter().flatten().map(Bytes::len).sum();
+        self.held -= total_bytes;
         let mut out = BytesMut::with_capacity(total_bytes);
         for piece in assembly.pieces.into_iter().flatten() {
             out.extend_from_slice(&piece);
@@ -114,7 +121,20 @@ impl FragAssembler {
         let cutoff = Instant::now()
             .checked_sub(max_age)
             .unwrap_or(Instant::now());
-        self.in_flight.retain(|_, a| a.started_at > cutoff);
+        let held = &mut self.held;
+        self.in_flight.retain(|_, a| {
+            let keep = a.started_at > cutoff;
+            if !keep {
+                *held -= a.pieces.iter().flatten().map(Bytes::len).sum::<usize>();
+            }
+            keep
+        });
+    }
+
+    /// Payload bytes held by incomplete assemblies.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held
     }
 }
 

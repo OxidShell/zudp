@@ -73,6 +73,13 @@ pub(crate) struct StreamRx {
     frag: FragAssembler,
 }
 
+impl StreamRx {
+    /// Received payload bytes this stream holds.
+    fn held(&self) -> usize {
+        self.recv.held() + self.frag.held()
+    }
+}
+
 pub(crate) type RecvStates = HashMap<(PeerAddr, u16), StreamRx>;
 
 /// One of our session indexes: the peer it names and the key that opens its frames.
@@ -1522,7 +1529,11 @@ fn run_background(
             .is_some_and(|p| p.generation == rx.generation)
     });
     for ((addr, stream_id), rx) in recv_states.iter_mut() {
+        let before = rx.held();
         rx.frag.prune(sent_prune_age);
+        if let Some(peer) = inner.peers.get(addr) {
+            peer.track_recv_held(before, rx.held());
+        }
         if rx.recv.prune_gap(sent_prune_age) {
             tracing::warn!(
                 target: "zudp::engine",
@@ -2051,6 +2062,7 @@ fn drain_all_streams(
         else {
             continue;
         };
+        let before = rx.held();
         deliver_ready(
             &mut rx.recv,
             &mut rx.frag,
@@ -2060,6 +2072,7 @@ fn drain_all_streams(
             inbound_tx,
             &inner.delivery_stalled,
         );
+        peer.track_recv_held(before, rx.held());
     }
 }
 /// Buffer one reliable frame, NACK what is missing before it, and deliver whatever is now
@@ -2081,10 +2094,31 @@ async fn ingest_reliable(
         recv: RecvState::new(window),
         frag: FragAssembler::new(),
     };
-    let rx = recv_states.entry((from, stream_id)).or_insert_with(fresh);
-    if rx.generation != peer.generation {
-        *rx = fresh();
+    let max_streams = inner.config.max_recv_streams;
+    let rx = match recv_states.entry((from, stream_id)) {
+        std::collections::hash_map::Entry::Occupied(slot) => {
+            let rx = slot.into_mut();
+            if rx.generation != peer.generation {
+                if !peer.admit_stream(max_streams) {
+                    return;
+                }
+                *rx = fresh();
+            }
+            rx
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            if !peer.admit_stream(max_streams) {
+                tracing::debug!(target: "zudp::engine", stream_id, "stream cap reached — frame dropped");
+                return;
+            }
+            slot.insert(fresh())
+        }
+    };
+    if peer.recv_held() + inbound.len() > inner.config.recv_buffer_bytes {
+        tracing::debug!(target: "zudp::engine", stream_id, "receive budget used up — frame dropped");
+        return;
     }
+    let before = rx.held();
     // Until a plain-mode peer's session is known, its frames may belong to a previous
     // incarnation of the remote, so only accept the very next one: nothing stale gets
     // buffered and nothing gets NACKed from a sender that is about to reset.
@@ -2099,6 +2133,7 @@ async fn ingest_reliable(
         inbound_tx,
         &inner.delivery_stalled,
     );
+    peer.track_recv_held(before, rx.held());
     send_nack_if_needed(nack_seqs, stream_id, from, inner).await;
 }
 
