@@ -510,7 +510,7 @@ impl Discovery {
     /// Start advertising this node on the LAN.
     ///
     /// Binds a discovery socket on `config.discovery_port` and responds to
-    /// incoming [`Frame::Probe`] frames with a [`Frame::Beacon`] carrying `meta`.
+    /// incoming `Probe` frames with a `Beacon` carrying `meta`.
     /// The task runs until the returned [`AdvertiseHandle`] is dropped.
     ///
     /// # Errors
