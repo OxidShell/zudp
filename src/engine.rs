@@ -911,7 +911,10 @@ async fn run(
             queue_low_since = None;
             time::Instant::now()
         };
-        let paused = queue_low_since.is_some() && time::Instant::now() < read_resumes;
+        // A closed channel never drains: reading on drops what arrives.
+        let paused = queue_low_since.is_some()
+            && time::Instant::now() < read_resumes
+            && !inbound_tx.is_closed();
         if recv_states.wake != rx_deadline {
             rx_deadline = recv_states.wake;
             if let Some(at) = rx_deadline {
@@ -1009,6 +1012,7 @@ async fn run(
                 fire_rx_timers(&inner, &mut recv_states).await;
             }
 
+            // On a closed channel this is ready at once and the retry drops what is held.
             permit = inbound_tx.reserve(), if inner.delivery_stalled.load(Ordering::Relaxed) => {
                 drop(permit);
                 inner.delivery_stalled.store(false, Ordering::Relaxed);
@@ -2844,10 +2848,20 @@ fn deliver_ready(
     stalled: &AtomicBool,
 ) {
     while rx.recv.has_ready() {
-        let Ok(permit) = inbound_tx.try_reserve() else {
-            tracing::trace!(target: "zudp::engine", %from, stream_id, "inbound channel full — holding stream");
-            stalled.store(true, Ordering::Relaxed);
-            return;
+        let permit = match inbound_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                tracing::trace!(target: "zudp::engine", %from, stream_id, "inbound channel full — holding stream");
+                stalled.store(true, Ordering::Relaxed);
+                return;
+            }
+            // Nobody reads this socket any more (its receiver was dropped while senders
+            // live on): what arrived in order is dropped, so the stream stays acknowledged
+            // and nothing waits for room that will never come.
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                while rx.recv.pop_ready().is_some() {}
+                return;
+            }
         };
         let complete = match rx.recv.pop_ready() {
             Some(Inbound::Data(bytes)) => Some(bytes),
