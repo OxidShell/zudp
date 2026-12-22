@@ -243,6 +243,9 @@ pub struct PeerState {
     /// For a relayed peer: an introduction we asked for and have not received yet.
     #[cfg(feature = "security")]
     intro_open: Mutex<Option<Instant>>,
+    /// For a relayed peer: a campaign probing addresses the application named is running.
+    #[cfg(feature = "security")]
+    probing: AtomicBool,
     /// For a relayed peer: a punch campaign is running.
     #[cfg(feature = "security")]
     punching: AtomicBool,
@@ -338,6 +341,8 @@ impl PeerState {
             last_intro: Mutex::new(None),
             #[cfg(feature = "security")]
             intro_open: Mutex::new(None),
+            #[cfg(feature = "security")]
+            probing: AtomicBool::new(false),
             #[cfg(feature = "security")]
             punching: AtomicBool::new(false),
             #[cfg(feature = "security")]
@@ -900,6 +905,17 @@ impl PeerState {
     #[cfg(feature = "security")]
     pub fn end_punch(&self) {
         self.punching.store(false, Ordering::Release);
+    }
+
+    /// Claim the single probe campaign of this peer; `false` while one is running.
+    #[cfg(feature = "security")]
+    pub fn begin_probe(&self) -> bool {
+        !self.probing.swap(true, Ordering::AcqRel)
+    }
+
+    #[cfg(feature = "security")]
+    pub fn end_probe(&self) {
+        self.probing.store(false, Ordering::Release);
     }
 
     /// The challenge token to (re)send to the candidate address `addr`, or `None` when it

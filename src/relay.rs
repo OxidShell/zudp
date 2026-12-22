@@ -352,6 +352,74 @@ fn request_intro(engine: &Arc<EngineInner>, peer: &PeerState, cooldown: Duration
     });
 }
 
+/// Addresses one [`probe`] campaign tries.
+const MAX_PROBED: usize = 16;
+
+/// Probe the relayed peer `handle` straight at `candidates`, addresses the application
+/// knows it by.
+///
+/// Unlike an introduction this needs no relay and no locality rule: the relay sees two
+/// clients behind one NAT at one public address, and must not aim probes at our network,
+/// while the application may well know the peer's LAN address.  The path still only moves
+/// after the challenge of [`on_direct`].
+pub(crate) fn probe(
+    engine: &Arc<EngineInner>,
+    handle: PeerAddr,
+    candidates: &[SocketAddr],
+) -> Result<(), crate::Error> {
+    let no_session = || crate::Error::NoSession { peer: handle };
+    let PeerAddr::Relayed { relay, .. } = handle else {
+        return Err(no_session());
+    };
+    let peer = engine
+        .peers
+        .get(&handle)
+        .map(|r| r.value().clone())
+        .filter(|p| p.has_channel())
+        .ok_or_else(no_session)?;
+    if !engine.config.punching || peer.direct_path().is_some() {
+        return Ok(());
+    }
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    for addr in candidates {
+        if targets.len() < MAX_PROBED
+            && addr.port() != 0
+            && *addr != relay
+            && locality(addr.ip()).is_some()
+            && !targets.contains(addr)
+        {
+            targets.push(*addr);
+        }
+    }
+    if targets.is_empty() || !peer.begin_probe() {
+        return Ok(());
+    }
+    tracing::debug!(target: "zudp::relay", peer = %handle, candidates = targets.len(), "probing for a direct path");
+    let weak = Arc::downgrade(engine);
+    tokio::spawn(async move {
+        'campaign: for _ in 0..PUNCH_PROBES {
+            for addr in &targets {
+                let Some(engine) = weak.upgrade().filter(|e| e.is_current(&peer)) else {
+                    break 'campaign;
+                };
+                if peer.direct_path().is_some() {
+                    break 'campaign;
+                }
+                if let Some(ping) = engine::ping_for(&engine, &peer) {
+                    let sock = engine.get_socket();
+                    drop(engine);
+                    if let Err(e) = sock.send_to(&ping, *addr).await {
+                        tracing::debug!(target: "zudp::relay", %addr, "path probe failed: {e}");
+                    }
+                }
+            }
+            tokio::time::sleep(PUNCH_INTERVAL).await;
+        }
+        peer.end_probe();
+    });
+    Ok(())
+}
+
 /// How local an address is: 0 public, 1 private or link-local, 2 loopback; `None` for
 /// addresses no peer can be reached at.  An IPv4 address embedded in an IPv6 one
 /// (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4

@@ -379,6 +379,40 @@ async fn punching_moves_to_direct_and_falls_back_to_the_relay() {
     }
 }
 
+/// Addresses the application names are probed without any introduction; dead ones and the
+/// relay's own cost nothing, and the handle stays.
+#[tokio::test]
+async fn named_addresses_are_probed_without_an_introduction() {
+    let (_relay, relay_addr, _) = relay(RelayLimits::default()).await;
+    let (a, a_key) = client(lo(), relay_addr).await;
+    let (mut b, b_key) = client(lo(), relay_addr).await;
+    let b_addr = b.local_addr().unwrap();
+    let mut a_events = a.events();
+    let mut b_events = b.events();
+    let to_b = a.connect_via(relay_addr, b_key).await.unwrap();
+    let to_a = relayed(relay_addr, a_key);
+
+    let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    a.probe_paths(to_b, &[relay_addr, dead]).unwrap();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert_eq!(a.peer_path(to_b), Some(Path::Relayed(relay_addr)));
+
+    a.probe_paths(to_b, &[dead, b_addr]).unwrap();
+    let direct = |addr: PeerAddr| move |e: &PeerEvent| matches!(e, PeerEvent::PathChanged { addr: a, path: Path::Direct(_) } if *a == addr);
+    wait_for(&mut a_events, Duration::from_secs(2), direct(to_b)).await;
+    wait_for(&mut b_events, Duration::from_secs(2), direct(to_a)).await;
+    assert_eq!(a.peer_path(to_b), Some(Path::Direct(b_addr)));
+    a.send(b"direct".to_vec(), to_b).await.unwrap();
+    let got = drain(&mut b, Duration::from_millis(300)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].from, to_a);
+
+    assert!(matches!(
+        a.probe_paths(PeerAddr::Direct(b_addr), &[b_addr]),
+        Err(Error::NoSession { .. })
+    ));
+}
+
 #[tokio::test]
 async fn pinned_keys_apply_to_relayed_peers() {
     let (_relay, relay_addr, relay_key) = relay(RelayLimits::default()).await;

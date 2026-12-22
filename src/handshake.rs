@@ -1000,6 +1000,63 @@ fn pending_budget(inner: &EngineInner, pending: &mut PendingMap, from: PeerAddr)
     }
 }
 
+/// Dials a reply from an address nobody dialed is tried against.
+const MAX_STRAY_REPLY_DIALS: usize = 16;
+
+/// The dial `payload` answers, with the hello it carries.
+///
+/// Normally the dial of `from`.  A responder bound to the wildcard address answers from
+/// the source its routing picks, though, which on a host with several addresses is often
+/// not the one dialed: an IK reply is then tried against the direct dials of the same
+/// port.  Only the holder of the dialed key can write a reply that decrypts, so the
+/// address it came from is where that peer is.  Forged replies cost key exchanges here, so
+/// those attempts draw on the budget of initiations.
+///
+/// A reply that does not decrypt leaves the handshake as it was (Noise restores its
+/// state), so a forged one changes nothing and the genuine reply still completes it.
+fn answered_dial(
+    inner: &EngineInner,
+    pending: &mut PendingMap,
+    from: PeerAddr,
+    expected: Pattern,
+    payload: &[u8],
+) -> Option<(PeerAddr, Hello)> {
+    let mut buf = [0u8; MSG_BUF];
+    let mut read = |slot: &mut Slot| {
+        let state = slot.initiator.as_mut().filter(|p| p.pattern == expected)?;
+        let n = state.hs.read_message(payload, &mut buf).ok()?;
+        Hello::parse(&buf[..n])
+    };
+    if let Some(hello) = pending.get_mut(&from).and_then(&mut read) {
+        return Some((from, hello));
+    }
+    let PeerAddr::Direct(source) = from else {
+        return None;
+    };
+    if expected != Pattern::Ik {
+        return None;
+    }
+    let same_port = |dialed: &PeerAddr| {
+        *dialed != from && matches!(dialed, PeerAddr::Direct(at) if at.port() == source.port())
+    };
+    let mut candidates = pending
+        .iter_mut()
+        .filter(|(dialed, slot)| {
+            same_port(dialed)
+                && slot
+                    .initiator
+                    .as_ref()
+                    .is_some_and(|p| p.pattern == Pattern::Ik)
+        })
+        .take(MAX_STRAY_REPLY_DIALS)
+        .peekable();
+    candidates.peek()?;
+    if !inner.initiation_budget.lock().allow(()) {
+        return None;
+    }
+    candidates.find_map(|(dialed, slot)| read(slot).map(|hello| (*dialed, hello)))
+}
+
 /// msg2 (XX) or msg5 (IK) arrived for our initiation.
 fn finish_as_initiator(
     inner: &EngineInner,
@@ -1013,33 +1070,24 @@ fn finish_as_initiator(
     } else {
         Pattern::Ik
     };
-    let Some(state) = pending
-        .get_mut(&from)
-        .and_then(|slot| slot.initiator.as_mut())
-        .filter(|p| p.pattern == expected)
-    else {
+    let Some((dialed, theirs)) = answered_dial(inner, pending, from, expected, payload) else {
+        tracing::debug!(target: "zudp::handshake", peer = %from, step, "invalid handshake reply ignored");
         return (None, None);
     };
-    let mut buf = [0u8; MSG_BUF];
-    // A reply that does not decrypt leaves the handshake as it was (Noise restores its
-    // state), so a forged one costs nothing and the genuine reply still completes it.
-    let Some(theirs) = state
-        .hs
-        .read_message(payload, &mut buf)
-        .ok()
-        .and_then(|n| Hello::parse(&buf[..n]))
+    let Some(state) = pending
+        .get_mut(&dialed)
+        .and_then(|slot| slot.initiator.as_mut())
     else {
-        tracing::debug!(target: "zudp::handshake", peer = %from, step, "invalid handshake reply ignored");
         return (None, None);
     };
     let key = remote_static(&state.hs);
     if !key_allowed(inner, key) || !claimed_key_ok(from, key) || !state.settled_by(key) {
         tracing::debug!(target: "zudp::security", "handshake aborted — remote key not accepted");
-        if let Some(slot) = pending.get_mut(&from) {
+        if let Some(slot) = pending.get_mut(&dialed) {
             slot.fail(|| Outcome::KeyMismatch);
             slot.initiator = None;
             if slot.is_empty() {
-                pending.remove(&from);
+                pending.remove(&dialed);
             }
         }
         return (None, None);
@@ -1068,7 +1116,7 @@ fn finish_as_initiator(
     };
     // Our dial is done; the first messages from this address we answered belong to a
     // handshake the remote has given up on.
-    let Some(state) = pending.remove(&from).and_then(|slot| slot.initiator) else {
+    let Some(state) = pending.remove(&dialed).and_then(|slot| slot.initiator) else {
         return (None, None);
     };
     match into_established(inner, state, install, finish.clone()) {

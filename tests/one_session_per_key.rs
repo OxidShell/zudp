@@ -181,6 +181,50 @@ async fn concurrent_dials_of_one_key_at_many_addresses_make_one_session() {
     );
 }
 
+/// A responder on the wildcard address answers every dial from the source its routing
+/// picks (127.0.0.1 here), whichever of its addresses was dialed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reply_from_another_address_of_the_peer_completes_the_dial() {
+    let (a_keys, b_keys) = (Keypair::generate(), Keypair::generate());
+    let mut a = secure(&a_keys).await;
+    let mut b: Socket = lo()
+        .bind_ip("0.0.0.0".parse::<std::net::IpAddr>().unwrap())
+        .port(0)
+        .security(b_keys.clone())
+        .key_policy(KeyPolicy::AllowList)
+        .peer_timeout(Duration::from_secs(30))
+        .listen()
+        .await
+        .unwrap();
+    a.allow_key(b_keys.public).unwrap();
+    b.allow_key(a_keys.public).unwrap();
+    let port = b.local_addr().unwrap().port();
+    let at = |host: u8| SocketAddr::from(([127, 0, 0, host], port));
+
+    // One address the peer never answers from.
+    let single = dial_all(&a, &[at(2)], b_keys.public).await;
+    assert_eq!(single, vec![PeerAddr::Direct(at(1))]);
+    delivered(&a, single[0], &mut b, 50, false).await;
+    assert!(a.revoke_key(b_keys.public).unwrap());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drain(&mut a, Duration::from_millis(50)).await;
+    a.allow_key(b_keys.public).unwrap();
+
+    // Many at once settle on one session.
+    let mut a_events = a.events();
+    let targets: Vec<SocketAddr> = (2..10).map(at).collect();
+    let handles = dial_all(&a, &targets, b_keys.public).await;
+    assert!(
+        handles.iter().all(|h| *h == PeerAddr::Direct(at(1))),
+        "{handles:?}"
+    );
+    delivered(&a, handles[0], &mut b, 200, false).await;
+    delivered(&a, handles[0], &mut b, 200, true).await;
+    let seen = events_within(&mut a_events, Duration::from_millis(500)).await;
+    assert_eq!(connected(&seen).len(), 1, "{seen:?}");
+}
+
 /// Both ends dial each other at once, each at several addresses of the other: both settle
 /// on one session, whichever key is larger.
 #[tokio::test]

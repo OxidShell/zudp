@@ -323,6 +323,25 @@ impl ZudpSender {
         relay::punch(&self.inner.engine, peer.into())
     }
 
+    /// The path traffic to `peer` takes now; see [`ZudpSocket::peer_path`].
+    #[must_use]
+    pub fn peer_path(&self, peer: impl Into<PeerAddr>) -> Option<Path> {
+        self.inner.peer_path(peer.into())
+    }
+
+    /// Probe the relayed `peer` straight at `candidates`; see [`ZudpSocket::probe_paths`].
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::probe_paths`].
+    #[cfg(feature = "security")]
+    pub fn probe_paths(
+        &self,
+        peer: impl Into<PeerAddr>,
+        candidates: &[SocketAddr],
+    ) -> Result<(), Error> {
+        relay::probe(&self.inner.engine, peer.into(), candidates)
+    }
+
     /// Smoothed RTT to `peer` as measured by transport-level Ping/Pong.
     /// Returns `None` until the first Pong has been received.
     #[must_use]
@@ -2271,6 +2290,30 @@ impl<M> ZudpSocket<M> {
     #[cfg(feature = "security")]
     pub fn punch(&self, peer: impl Into<PeerAddr>) -> Result<(), Error> {
         relay::punch(&self.inner.engine, peer.into())
+    }
+
+    /// Probe the relayed `peer` straight at `candidates`, addresses the application learned
+    /// for it by other means (its interfaces' addresses, for example).
+    ///
+    /// [`punch`](Self::punch) only tries the address the relay sees, which leads nowhere
+    /// between two peers behind one NAT. This sends authenticated Pings of the session to
+    /// up to 16 candidates for a second; the first one the peer answers a challenge from
+    /// becomes the session's path ([`PeerEvent::PathChanged`]), under the same handle. One
+    /// end probing is enough unless a firewall in front of the other drops what it did not
+    /// ask for, so both ends should. Does nothing while the peer is on a direct path, while
+    /// a campaign runs, or with [`Zudp::punching`] off.
+    ///
+    /// The candidates learn this socket's address; name only ones the peer reported.
+    ///
+    /// # Errors
+    /// [`Error::NoSession`] when `peer` is not a relayed peer with an established session.
+    #[cfg(feature = "security")]
+    pub fn probe_paths(
+        &self,
+        peer: impl Into<PeerAddr>,
+        candidates: &[SocketAddr],
+    ) -> Result<(), Error> {
+        relay::probe(&self.inner.engine, peer.into(), candidates)
     }
 
     /// Replace this relay node's policy at runtime; `None` relays nothing.  Does nothing on
