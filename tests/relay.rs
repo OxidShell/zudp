@@ -131,6 +131,42 @@ async fn relayed_session_carries_data_both_ways() {
 }
 
 #[tokio::test]
+async fn relay_counts_traffic_per_client_key() {
+    let (relay, relay_addr, _) = relay(RelayLimits::default()).await;
+    let (a, a_key) = client(lo().punching(false), relay_addr).await;
+    let (mut b, b_key) = client(lo().punching(false), relay_addr).await;
+    let mut b_events = b.events();
+    let to_b = a.connect_via(relay_addr, b_key).await.unwrap();
+    wait_for(&mut b_events, Duration::from_secs(1), |e| {
+        matches!(e, PeerEvent::Connected { .. })
+    })
+    .await;
+    // Handshake frames are relayed too; start counting from the data.
+    let _ = relay.take_relay_key_traffic();
+    for _ in 0..5 {
+        a.send(vec![7; 300], to_b).await.unwrap();
+    }
+    let got = drain(&mut b, Duration::from_millis(500)).await;
+    assert_eq!(got.len(), 5);
+
+    let traffic = relay.take_relay_key_traffic();
+    let of = |key: [u8; 32]| *traffic.iter().find(|entry| entry.key == key).unwrap();
+    let (sent, received) = (of(a_key), of(b_key));
+    assert!(sent.sent_packets >= 5, "{sent:?}");
+    assert!(sent.sent_bytes >= 5 * 300, "{sent:?}");
+    assert_eq!(sent.received_packets, received.sent_packets);
+    assert_eq!(received.received_packets, sent.sent_packets);
+    assert_eq!(received.received_bytes, sent.sent_bytes);
+    let forwarded = relay.engine_stats().relay_forwarded_bytes;
+    assert!(forwarded >= sent.sent_bytes + received.sent_bytes);
+    // Taking starts the counts over.
+    assert!(relay.take_relay_key_traffic().is_empty());
+    assert_eq!(relay.engine_stats().relay_key_traffic_untracked, 0);
+    // A socket that is no relay node has nothing to take.
+    assert!(a.take_relay_key_traffic().is_empty());
+}
+
+#[tokio::test]
 async fn relay_only_ever_sees_ciphertext() {
     let (relay, relay_addr, _) = relay(RelayLimits::default()).await;
     let (tap, seen) = recording_tap();

@@ -271,6 +271,28 @@ impl RelayLimits {
 pub type RelayTap =
     Arc<dyn Fn(&[u8; 32], &[u8; 32], &Bytes) -> Vec<([u8; 32], Bytes)> + Send + Sync>;
 
+/// Client keys whose relayed traffic a relay node counts at once (see
+/// [`ZudpSocket::take_relay_key_traffic`](crate::ZudpSocket::take_relay_key_traffic)); frames
+/// of further keys are only counted in `EngineStats::relay_key_traffic_untracked` until the
+/// next take empties the table.
+pub const RELAY_KEY_TRAFFIC_MAX: usize = 65_536;
+
+/// What a relay node forwarded from and to one client key since the last take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelayKeyTraffic {
+    /// The client's static key.
+    pub key: [u8; 32],
+    /// Frames the client sent through the relay.
+    pub sent_packets: u64,
+    /// Inner bytes the client sent through the relay.
+    pub sent_bytes: u64,
+    /// Frames the relay delivered to the client.
+    pub received_packets: u64,
+    /// Inner bytes the relay delivered to the client.
+    pub received_bytes: u64,
+}
+
 /// Relay counters, all monotonic.
 #[derive(Default)]
 pub(crate) struct RelayCounters {
@@ -282,6 +304,7 @@ pub(crate) struct RelayCounters {
     pub denied: AtomicU64,
     pub sessions_evicted: AtomicU64,
     pub introductions: AtomicU64,
+    pub key_traffic_untracked: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -526,6 +549,8 @@ pub(crate) struct RelayNode {
     /// Direct client sessions by source network and by prefix, for the session caps.
     sessions: Mutex<SessionScopes>,
     pub counters: RelayCounters,
+    /// Forwarded frames and bytes per client key since the last take.
+    traffic: Mutex<HashMap<[u8; 32], RelayKeyTraffic>>,
 }
 
 impl fmt::Debug for RelayNode {
@@ -563,6 +588,7 @@ impl RelayNode {
             intros: Mutex::new(IntroTable::default()),
             sessions: Mutex::new(SessionScopes::default()),
             counters: RelayCounters::default(),
+            traffic: Mutex::new(HashMap::new()),
         }
     }
 
@@ -789,7 +815,44 @@ impl RelayNode {
             engine.send_to_peer(&target, wire, "relay forward").await;
             c.forwarded_packets.fetch_add(1, Ordering::Relaxed);
             c.forwarded_bytes.fetch_add(len, Ordering::Relaxed);
+            self.count_traffic(from, to, len);
         }
+    }
+
+    /// Counts one forwarded frame of `bytes` inner bytes from `from` to `to`.
+    fn count_traffic(&self, from: [u8; 32], to: [u8; 32], bytes: u64) {
+        let mut traffic = self.traffic.lock();
+        for (key, sent) in [(from, true), (to, false)] {
+            let full = traffic.len() >= RELAY_KEY_TRAFFIC_MAX;
+            let entry = match traffic.get_mut(&key) {
+                Some(entry) => entry,
+                None if full => {
+                    self.counters
+                        .key_traffic_untracked
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                None => traffic.entry(key).or_insert(RelayKeyTraffic {
+                    key,
+                    ..RelayKeyTraffic::default()
+                }),
+            };
+            if sent {
+                entry.sent_packets += 1;
+                entry.sent_bytes += bytes;
+            } else {
+                entry.received_packets += 1;
+                entry.received_bytes += bytes;
+            }
+        }
+    }
+
+    /// Forwarded traffic per client key since the last take, which empties the table.
+    pub fn take_traffic(&self) -> Vec<RelayKeyTraffic> {
+        let taken = std::mem::take(&mut *self.traffic.lock());
+        let mut traffic: Vec<RelayKeyTraffic> = taken.into_values().collect();
+        traffic.sort_unstable_by_key(|entry| entry.key);
+        traffic
     }
 
     /// `client` asks to be introduced to the client with key `to`.  Addresses are only
@@ -988,6 +1051,42 @@ impl RelayNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_traffic_is_bounded_and_taken_whole() {
+        let node = RelayNode::new(RelayLimits::default(), None);
+        node.count_traffic([1; 32], [2; 32], 100);
+        node.count_traffic([2; 32], [1; 32], 40);
+        {
+            let mut traffic = node.traffic.lock();
+            for i in 0..RELAY_KEY_TRAFFIC_MAX - 2 {
+                let mut key = [0xee; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                traffic.insert(key, RelayKeyTraffic::default());
+            }
+        }
+        // Known keys still count; new ones do not fit.
+        node.count_traffic([1; 32], [3; 32], 10);
+        assert_eq!(
+            node.counters.key_traffic_untracked.load(Ordering::Relaxed),
+            1
+        );
+        let taken = node.take_traffic();
+        assert_eq!(taken.len(), RELAY_KEY_TRAFFIC_MAX);
+        let first = taken.iter().find(|entry| entry.key == [1; 32]).unwrap();
+        assert_eq!(
+            (
+                first.sent_packets,
+                first.sent_bytes,
+                first.received_packets,
+                first.received_bytes
+            ),
+            (2, 110, 1, 40)
+        );
+        assert!(node.take_traffic().is_empty());
+        node.count_traffic([3; 32], [4; 32], 1);
+        assert_eq!(node.take_traffic().len(), 2);
+    }
 
     #[test]
     fn pending_introductions_are_capped_per_client() {

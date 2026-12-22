@@ -89,7 +89,7 @@ pub use handshake::{HandshakeMode, KeyPolicy};
 #[doc(hidden)]
 pub use relay::node::RelayTap;
 #[cfg(feature = "relay")]
-pub use relay::node::{RelayLimits, RelayPolicy};
+pub use relay::node::{RELAY_KEY_TRAFFIC_MAX, RelayKeyTraffic, RelayLimits, RelayPolicy};
 #[cfg(feature = "security")]
 pub use security::{Cipher, Keypair, ReplayWindow};
 pub use socket::{Fragmentation, RecvBufferSizes, SocketHandle};
@@ -390,6 +390,9 @@ pub struct EngineStats {
     pub relay_sessions_evicted: u64,
     /// Relay node: client pairs introduced to each other for hole punching.
     pub relay_introductions: u64,
+    /// Relay node: frame ends (a sender or a receiver) not counted per key because the
+    /// per-key table already held `RELAY_KEY_TRAFFIC_MAX` keys.
+    pub relay_key_traffic_untracked: u64,
 }
 
 /// A message received from a ZUDP socket, together with its origin and stream.
@@ -1923,6 +1926,7 @@ fn relay_stats(engine: &EngineInner) -> EngineStats {
             relay_denied: c.denied.load(Ordering::Relaxed),
             relay_sessions_evicted: c.sessions_evicted.load(Ordering::Relaxed),
             relay_introductions: c.introductions.load(Ordering::Relaxed),
+            relay_key_traffic_untracked: c.key_traffic_untracked.load(Ordering::Relaxed),
             ..EngineStats::default()
         };
     }
@@ -2061,6 +2065,23 @@ impl<M> ZudpSocket<M> {
             dropped_xx_initiations: e.dropped_xx_initiations.load(Ordering::Relaxed),
             ..relay_stats(e)
         }
+    }
+
+    /// Relay node: frames and inner bytes forwarded from and to each client key since the
+    /// last call, which starts the counts over; empty when the socket is not a relay node.
+    ///
+    /// At most [`RELAY_KEY_TRAFFIC_MAX`] keys are counted between two calls; frames of
+    /// further keys are counted in [`EngineStats::relay_key_traffic_untracked`] only, so
+    /// callers take the counts often enough for the keys they serve.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn take_relay_key_traffic(&self) -> Vec<RelayKeyTraffic> {
+        self.inner
+            .engine
+            .relay
+            .as_ref()
+            .map(crate::relay::node::RelayNode::take_traffic)
+            .unwrap_or_default()
     }
 
     /// Return a clonable send handle that shares this socket's underlying state.
