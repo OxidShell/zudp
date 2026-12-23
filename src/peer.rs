@@ -206,6 +206,9 @@ pub struct PeerState {
     last_sent: Stamp,
     /// Pings sent to find out whether the path still works, and when the last one left.
     probes: Mutex<(u32, Instant)>,
+    /// The extra flows its datagrams take while there are many.
+    #[cfg(feature = "security")]
+    pub lanes: crate::lanes::PeerLanes,
     last_seen: Stamp,
     /// RTT-based congestion controller; updated on every Pong.
     pub cc: Mutex<CongestionCtrl>,
@@ -320,6 +323,8 @@ impl PeerState {
             retired: AtomicBool::new(false),
             last_sent: Stamp::now(),
             probes: Mutex::new((0, Instant::now())),
+            #[cfg(feature = "security")]
+            lanes: crate::lanes::PeerLanes::default(),
             last_seen: Stamp::now(),
             cc: Mutex::new(CongestionCtrl::new()),
             effective_mtu: AtomicU32::new(0),

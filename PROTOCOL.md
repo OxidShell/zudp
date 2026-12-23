@@ -51,6 +51,9 @@ All multi-byte integers are **big-endian**.
 | `0x14` | CookieReply | 33 B |
 | `0x15` | Close *(inside Secure only)* | 2 B |
 | `0x16` | Ack | 15 B |
+| `0x17` | LaneDatagram *(inside Secure only)* | 1 B |
+| `0x18` | LaneOpen *(inside Secure only)* | 10 B |
+| `0x19` | LaneAck *(inside Secure only)* | 10 B |
 
 ### Wire version
 
@@ -185,6 +188,22 @@ A relayed frame carries 62 bytes more than a direct one (`Via`/`ViaFrom` header 
 - It ends only the session it was sealed in. The key and index it is opened by belong to that session; a later session with the same peer (same address, same static key) has other keys and other indexes, so a captured `Close` replayed against it finds no session or does not authenticate. Within the session the anti-replay window drops copies already seen, and once it is accepted the session is gone. A relayed `Close` must also come through the relay the session runs through, from the key it names, like every relayed Secure frame.
 - Eviction (peer table full) and peer timeouts send nothing.
 - A `Close` sealed under an IK session the remote opened toward us and has not used yet (see *Unconfirmed IK sessions*) drops it without making it a peer: the remote opened it at the same time as another session with us and keeps the other one.
+
+### Lanes — `0x17`–`0x19` *(feature: `security`)*
+
+```
+LaneDatagram : [payload]                  [0x17]
+LaneOpen     : [token: u64] [lane: u8]    [0x18]
+LaneAck      : [token: u64] [lane: u8]    [0x19]
+```
+
+A sender built with `lanes(count, flow_of)` spreads the unreliable datagrams of a busy session over extra local ports, so networks that cap or route each UDP flow on its own carry more of them. All go to the address the session uses; the receiver needs no setting and keeps no state.
+
+- **Opening.** Once a session sends more than 4 MB/s (measured over 250 ms), each lane sends `LaneOpen` every 500 ms. The remote echoes it as `LaneAck` over the session's own path. A lane carries data while its last confirmation is younger than 1.6 s; flows of any other lane take the session's own port. A Ping leaves from that port with every round, so its NAT mapping and the remote's view of the path stay alive.
+- **Closing.** After 10 s below that rate, or when the session ends or moves to a relay. A session that gets no confirmation for 5 s stops asking for 60 s. A changed address or socket starts over with another `token`.
+- **Order.** `flow_of(payload)` picks the lane, so one flow stays on one lane and in order, except once when its lane opens or closes. Different flows may overtake each other; the replay window (8 192 nonces) covers them all.
+- **Paths.** The source address of a `LaneDatagram` or `LaneOpen` never starts a path validation or migration, and nothing is ever sent to it. Lanes therefore need a remote whose NAT or firewall admits other ports of the sender's address; otherwise they are never confirmed.
+- **Compatibility.** The wire version does not change. A remote that predates lanes drops the unknown frame, never confirms, and gets everything on one flow.
 
 ### Relayed sessions *(feature: `security`)*
 

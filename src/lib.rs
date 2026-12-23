@@ -54,6 +54,8 @@ mod frag;
 mod frame;
 #[cfg(feature = "security")]
 mod handshake;
+#[cfg(feature = "security")]
+mod lanes;
 mod mtu;
 #[cfg(feature = "security")]
 mod opener;
@@ -631,6 +633,9 @@ pub struct Config {
     pub(crate) peer_timeout: Option<Duration>,
     /// Silence after which a path that is sent to counts as dead; `None` = only the timeouts.
     pub(crate) dead_path_after: Option<Duration>,
+    /// Extra flows for busy sessions; see [`Zudp::lanes`].
+    #[cfg(feature = "security")]
+    pub(crate) lanes: Option<lanes::LaneConfig>,
 }
 
 impl Config {
@@ -692,6 +697,8 @@ impl Default for Config {
             handshake_load_limit: 1_000.0,
             peer_timeout: None,
             dead_path_after: None,
+            #[cfg(feature = "security")]
+            lanes: None,
         }
     }
 }
@@ -1146,6 +1153,34 @@ impl Zudp {
         self
     }
 
+    /// Spread the unreliable datagrams of a busy session over up to `count` UDP flows
+    /// besides its own (at most 15), for networks that cap or route each flow on its own.
+    ///
+    /// `flow_of` names the flow a payload belongs to, such as a hash of the addresses and
+    /// ports of a tunneled packet.  Payloads of one flow stay in order on one lane, so a
+    /// single flow gets no faster.  Only [`ZudpSocket::send_unreliable_many`] and its
+    /// [`ZudpSender`] twin spread; everything else keeps to the session's own flow.
+    ///
+    /// Each lane is a local port of its own, opened once a session sends more than about
+    /// 32 Mbit/s and used only while the remote confirms that it arrives.  A remote behind
+    /// a NAT that admits one port, one that predates lanes, and a relayed session keep the
+    /// single flow.  Only the sending end needs this, and only its direction gains.
+    /// Default: off.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn lanes(
+        mut self,
+        count: usize,
+        flow_of: impl Fn(&[u8]) -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        let count = count.min(lanes::MAX_LANES);
+        self.config.lanes = (count > 0).then(|| lanes::LaneConfig {
+            count,
+            flow_of: Arc::new(flow_of),
+        });
+        self
+    }
+
     /// How long [`connect`](Self::connect) (and a re-handshake after the remote lost our
     /// session) keeps retransmitting before giving up with `Error::HandshakeTimeout`.
     /// Default: 5 s.  Half-open responder states are dropped after the same time.
@@ -1310,6 +1345,8 @@ impl Inner {
             delivery_stalled: std::sync::atomic::AtomicBool::new(false),
             unanswered: std::sync::atomic::AtomicBool::new(false),
             sent_unanswered: tokio::sync::Notify::new(),
+            #[cfg(feature = "security")]
+            lane_sockets: lanes::LaneSockets::default(),
             #[cfg(feature = "security")]
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
@@ -1838,6 +1875,15 @@ impl Inner {
         let mtu = self.payload_mtu(&peer);
         let sealer =
             engine::Sealer::for_peer(&self.engine, &peer).ok_or(Error::NoSession { peer: dest })?;
+        #[cfg(feature = "security")]
+        let spread = self
+            .config
+            .lanes
+            .as_ref()
+            .and_then(|config| Some((config, peer.lanes.live(to)?)));
+        #[cfg(feature = "security")]
+        let mut lanes: Vec<DatagramBatch> = Vec::new();
+        let mut bytes = 0;
         let msgs = msgs.into_iter();
         let mut batch = DatagramBatch {
             // Sized for the batch up front: growing it would copy everything sealed so far.
@@ -1864,6 +1910,26 @@ impl Inner {
                 }
                 continue;
             }
+            bytes += batch.buf.len() - start;
+            #[cfg(feature = "security")]
+            if let Some((config, live)) = &spread
+                && let lane = live.lane_of((config.flow_of)(&batch.buf[start..]))
+                && lane > 0
+            {
+                if lanes.len() < lane {
+                    lanes.resize_with(lane, DatagramBatch::default);
+                }
+                let own = &mut lanes[lane - 1];
+                let own_start = own.buf.len();
+                own.buf.extend_from_slice(&batch.buf[start..]);
+                batch.buf.truncate(start);
+                own.buf.put_u8(frame::TYPE_LANE_DATAGRAM);
+                if !sealer.seal_tail(&mut own.buf, own_start) {
+                    return Err(Error::NoSession { peer: dest });
+                }
+                own.lens.push(own.buf.len() - own_start);
+                continue;
+            }
             batch.buf.put_u8(frame::TYPE_DATAGRAM);
             if !sealer.seal_tail(&mut batch.buf, start) {
                 return Err(Error::NoSession { peer: dest });
@@ -1871,7 +1937,23 @@ impl Inner {
             batch.lens.push(batch.buf.len() - start);
         }
         batch.flush(&self.engine, to).await?;
+        #[cfg(feature = "security")]
+        if let Some((_, live)) = &spread {
+            for (lane, mut batch) in (1..).zip(lanes) {
+                let Some(socket) = live.socket(lane) else {
+                    continue;
+                };
+                if let Err(error) = batch.flush_on(socket, to).await {
+                    // The session is fine: only this port is not, and it closes by itself.
+                    tracing::debug!(target: "zudp::lanes", lane, "lane send failed: {error}");
+                }
+            }
+        }
         self.engine.sent_to(&peer);
+        #[cfg(feature = "security")]
+        lanes::sent(&self.engine, &peer, bytes);
+        #[cfg(not(feature = "security"))]
+        let _ = bytes;
         Ok(())
     }
 
@@ -1969,6 +2051,7 @@ const FRAGMENTS_PER_SEND: usize = 128;
 const FRAGMENT_OVERHEAD: usize = 18 + frame::DATAGRAM_OVERHEAD;
 
 /// Sealed datagrams queued back to back for one destination.
+#[derive(Default)]
 struct DatagramBatch {
     buf: BytesMut,
     /// Length of each datagram in `buf`, in order.
@@ -1979,7 +2062,11 @@ impl DatagramBatch {
     /// Send everything queued: each run of equal-sized datagrams (the last one of a run
     /// may be shorter) is one segmented send.
     async fn flush(&mut self, engine: &EngineInner, to: SocketAddr) -> Result<(), Error> {
-        let socket = engine.get_socket();
+        self.flush_on(&engine.get_socket(), to).await
+    }
+
+    /// [`flush`](Self::flush) from `socket`.
+    async fn flush_on(&mut self, socket: &socket::RawSocket, to: SocketAddr) -> Result<(), Error> {
         let mut offset = 0;
         let mut i = 0;
         while i < self.lens.len() {
@@ -2126,7 +2213,8 @@ impl<M> ZudpSocket<M> {
     /// The socket can be replaced later (after the network changed under an ephemeral
     /// port); options that must hold for every socket belong in a
     /// [`Zudp::configure_socket`] hook, and this method is for changing them on the live
-    /// one, such as binding it to another interface after the default route moved.
+    /// one, such as binding it to another interface after the default route moved.  The
+    /// ports of [`Zudp::lanes`] are closed and opened again through that hook.
     ///
     /// # Errors
     /// [`Error::Io`] with what `f` returned, or when the socket's address cannot be read.
@@ -2134,7 +2222,10 @@ impl<M> ZudpSocket<M> {
         &self,
         f: impl FnOnce(&SocketHandle<'_>) -> std::io::Result<R>,
     ) -> Result<R, Error> {
-        Ok(self.inner.engine.get_socket().configure(f)?)
+        let done = self.inner.engine.get_socket().configure(f)?;
+        #[cfg(feature = "security")]
+        self.inner.engine.lane_sockets.close();
+        Ok(done)
     }
 
     /// Smoothed RTT to `peer`.  `None` until the first Pong from that peer.
@@ -2370,6 +2461,25 @@ impl<M> ZudpSocket<M> {
     #[must_use]
     pub fn allowed_keys(&self) -> Option<Vec<[u8; 32]>> {
         self.inner.engine.allowed_keys.snapshot()
+    }
+
+    /// Flows besides its own that `peer`'s datagrams take right now; see [`Zudp::lanes`].
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn peer_lanes(&self, peer: impl Into<PeerAddr>) -> usize {
+        self.inner
+            .engine
+            .peers
+            .get(&peer.into())
+            .map_or(0, |peer| peer.lanes.count())
+    }
+
+    /// Test hook: the local addresses of the open lanes.  Not part of the stable API.
+    #[cfg(feature = "security")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_lane_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.engine.lane_sockets.addresses()
     }
 
     /// The path `peer`'s traffic takes right now: [`Path::Direct`] for direct peers and

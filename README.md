@@ -178,6 +178,22 @@ let socket = Zudp::default()
     .await?;
 ```
 
+### Lanes: several UDP flows for one session
+
+Some networks cap each UDP flow, or send all of it down one of several links. `lanes` spreads the unreliable datagrams of a busy session over extra local ports:
+
+```rust,ignore
+let zudp = Zudp::default()
+    .security(keypair)
+    .lanes(3, |packet| hash_of_addresses_and_ports(packet));
+```
+
+The closure names the flow a payload belongs to; one flow stays in order on one lane, so many flows gain and a single one does not. Only the sender sets it, only `send_unreliable_many` spreads, and a lane is used only while the remote confirms it, so older remotes and NATs that admit one port keep the single flow.
+
+`examples/lanes.rs` measures it. Between two network namespaces with a 200 Mbit/s limit per UDP flow and 1 500 Mbit/s offered over 64 flows: 189 Mbit/s without lanes, 670 with 3, 1 478 with 7. Without a limit 3 lanes cost about 2 % of 26 Gbit/s and 7 about 20 %, because batches get smaller: use few, and only where the network limits flows.
+
+Lanes are about throughput. They lower latency only where a flow hits its own limit (a small packet beside 300 Mbit/s under that limit: 189 ms without lanes, 0.04 ms with 3); on a single full link they change nothing (50 ms either way), and on a free one there is nothing to gain.
+
 ## Congestion control
 
 Built-in BBR-lite per peer — RTT-based, not loss-based, so it detects queue build-up before drops occur.

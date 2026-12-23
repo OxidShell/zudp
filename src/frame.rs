@@ -58,6 +58,9 @@ pub const MAX_NACK_SEQS: usize = 128;
 /// Path validation, only ever sent inside a session whose remote showed up at a new address:
 ///
 /// ```text
+/// LaneDatagram  : [payload][0x17]
+/// LaneOpen      : [token: u64 BE][lane: u8][0x18]                                 (10 bytes)
+/// LaneAck       : [token: u64 BE][lane: u8][0x19]                                 (10 bytes)
 /// PathChallenge : [token: u64 BE][0x12]                                           (9 bytes)
 /// PathResponse  : [token: u64 BE][0x13]                                           (9 bytes)
 /// ```
@@ -110,6 +113,12 @@ const TYPE_COOKIE_REPLY: u8 = 0x14;
 #[cfg(feature = "security")]
 const TYPE_CLOSE: u8 = 0x15;
 const TYPE_ACK: u8 = 0x16;
+#[cfg(feature = "security")]
+pub(crate) const TYPE_LANE_DATAGRAM: u8 = 0x17;
+#[cfg(feature = "security")]
+const TYPE_LANE_OPEN: u8 = 0x18;
+#[cfg(feature = "security")]
+const TYPE_LANE_ACK: u8 = 0x19;
 
 /// Set on a Handshake frame's step byte when a cookie MAC precedes it.
 #[cfg(feature = "security")]
@@ -322,6 +331,16 @@ pub enum Frame {
     /// address of a relayed peer before any traffic moves there.
     #[cfg(feature = "security")]
     PathChallenge { token: u64 },
+    /// A `Datagram` from one of the sender's lanes: where it comes from says nothing about
+    /// the session's path.
+    #[cfg(feature = "security")]
+    LaneDatagram(Bytes),
+    /// Sent from a lane: may it carry data?
+    #[cfg(feature = "security")]
+    LaneOpen { token: u64, lane: u8 },
+    /// Echo of a `LaneOpen`, sent over the session's own path.
+    #[cfg(feature = "security")]
+    LaneAck { token: u64, lane: u8 },
     /// Echo of a `PathChallenge`, sent back to the address the challenge came from.
     #[cfg(feature = "security")]
     PathResponse { token: u64 },
@@ -512,6 +531,17 @@ impl Frame {
             Frame::PathChallenge { token } => token_frame(token, TYPE_PATH_CHALLENGE),
             #[cfg(feature = "security")]
             Frame::PathResponse { token } => token_frame(token, TYPE_PATH_RESPONSE),
+            #[cfg(feature = "security")]
+            Frame::LaneDatagram(payload) => {
+                let mut buf = BytesMut::with_capacity(payload.len() + 1);
+                buf.extend_from_slice(&payload);
+                buf.put_u8(TYPE_LANE_DATAGRAM);
+                buf.freeze()
+            }
+            #[cfg(feature = "security")]
+            Frame::LaneOpen { token, lane } => lane_frame(token, lane, TYPE_LANE_OPEN),
+            #[cfg(feature = "security")]
+            Frame::LaneAck { token, lane } => lane_frame(token, lane, TYPE_LANE_ACK),
             #[cfg(feature = "security")]
             Frame::Close { reason } => Bytes::copy_from_slice(&[reason, TYPE_CLOSE]),
             Frame::MtuProbe { probe_id, padding } => {
@@ -821,6 +851,24 @@ impl Frame {
             }),
 
             #[cfg(feature = "security")]
+            TYPE_LANE_DATAGRAM => Ok(Frame::LaneDatagram(data.freeze())),
+
+            #[cfg(feature = "security")]
+            tag @ (TYPE_LANE_OPEN | TYPE_LANE_ACK) => {
+                let truncated = |field| Error::FrameTruncated {
+                    frame: "lane",
+                    field,
+                };
+                let lane = pop_u8(&mut data).ok_or(truncated("lane"))?;
+                let token = pop_u64(&mut data).ok_or(truncated("token"))?;
+                Ok(if tag == TYPE_LANE_OPEN {
+                    Frame::LaneOpen { token, lane }
+                } else {
+                    Frame::LaneAck { token, lane }
+                })
+            }
+
+            #[cfg(feature = "security")]
             TYPE_CLOSE => Ok(Frame::Close {
                 reason: pop_u8(&mut data).ok_or(Error::FrameTruncated {
                     frame: "close",
@@ -850,6 +898,15 @@ impl Frame {
             tag => Err(Error::UnknownFrameType { tag }),
         }
     }
+}
+
+#[cfg(feature = "security")]
+fn lane_frame(token: u64, lane: u8, tag: u8) -> Bytes {
+    let mut buf = BytesMut::with_capacity(10);
+    buf.put_u64(token);
+    buf.put_u8(lane);
+    buf.put_u8(tag);
+    buf.freeze()
 }
 
 /// `[token: u64][type]`, the shape of both path validation frames.
@@ -1119,6 +1176,13 @@ mod tests {
                         .boxed(),
                     num::u64::ANY
                         .prop_map(|token| Frame::PathChallenge { token })
+                        .boxed(),
+                    bytes(64).prop_map(Frame::LaneDatagram).boxed(),
+                    (num::u64::ANY, num::u8::ANY)
+                        .prop_map(|(token, lane)| Frame::LaneOpen { token, lane })
+                        .boxed(),
+                    (num::u64::ANY, num::u8::ANY)
+                        .prop_map(|(token, lane)| Frame::LaneAck { token, lane })
                         .boxed(),
                     num::u64::ANY
                         .prop_map(|token| Frame::PathResponse { token })

@@ -343,6 +343,9 @@ pub(crate) struct EngineInner {
     pub dropped_relay_unaccepted: AtomicU64,
     /// Secure frames decrypted on several threads at once, ahead of the receive loop.
     pub decrypted_in_parallel: AtomicU64,
+    /// Extra local ports of busy sessions.
+    #[cfg(feature = "security")]
+    pub lane_sockets: crate::lanes::LaneSockets,
     /// Relays allowed to deliver new inbound relayed sessions to us.
     #[cfg(feature = "security")]
     pub inbound_relays: RwLock<std::collections::HashSet<SocketAddr>>,
@@ -1389,6 +1392,34 @@ async fn dispatch_frame(
                 .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if inbound_tx.try_send((payload, from, 0)).is_err() {
                 tracing::debug!(target: "zudp::engine", "inbound channel full — dropping datagram");
+            }
+        }
+
+        #[cfg(feature = "security")]
+        Frame::LaneDatagram(payload) => {
+            let Some(peer) = known else { return };
+            peer.rx_bytes
+                .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if inbound_tx.try_send((payload, from, 0)).is_err() {
+                tracing::debug!(target: "zudp::engine", "inbound channel full — dropping datagram");
+            }
+        }
+
+        #[cfg(feature = "security")]
+        Frame::LaneOpen { token, lane } => {
+            // Answered over the session's path, one frame for one frame: nothing ever goes
+            // to an address only a lane showed.
+            if let Some(peer) = known
+                && let Some(ack) = secure_frame(inner, peer, Frame::LaneAck { token, lane })
+            {
+                inner.send_to_peer(peer, ack, "lane ack").await;
+            }
+        }
+
+        #[cfg(feature = "security")]
+        Frame::LaneAck { token, lane } => {
+            if let Some(peer) = known {
+                peer.lanes.confirmed(token, lane);
             }
         }
 
@@ -3150,6 +3181,13 @@ async fn authenticated_secure(
     // that goes on to be delivered.
     let addr = peer.addr();
     on_authenticated(inner, &peer, &channel);
+    // Neither the source of a lane's frame nor its nonce, which may overtake those of the
+    // session's own flow, says anything about the path.
+    if matches!(frame, Frame::LaneDatagram(_) | Frame::LaneOpen { .. }) {
+        peer.mark_seen_at(now);
+        peer.mark_confirmed();
+        return Some((peer, addr, frame));
+    }
     let newest = channel.advance(nonce);
     peer.mark_seen_at(now);
     peer.mark_confirmed();
