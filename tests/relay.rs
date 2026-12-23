@@ -1266,3 +1266,35 @@ async fn wait_for_moved(relay: &Socket, addr: SocketAddr) -> bool {
     }
     false
 }
+
+#[tokio::test]
+async fn a_dead_direct_path_with_traffic_falls_back_long_before_the_timeout() {
+    let (_relay, relay_addr, _) = relay(RelayLimits::default()).await;
+    let watched = || {
+        lo().keepalive_interval(Duration::from_secs(60))
+            .dead_path_after(Duration::from_millis(300))
+    };
+    let (a, a_key) = client(watched(), relay_addr).await;
+    let (b, b_key) = client(watched(), relay_addr).await;
+    let mut events = a.events();
+    let to_b = a.connect_via(relay_addr, b_key).await.unwrap();
+    a.punch(to_b).unwrap();
+    b.punch(relayed(relay_addr, a_key)).unwrap();
+    wait_for(
+        &mut events,
+        Duration::from_secs(2),
+        |e| matches!(e, PeerEvent::PathChanged { addr, path: Path::Direct(_) } if *addr == to_b),
+    )
+    .await;
+
+    a.debug_block_addr(b.local_addr().unwrap(), true);
+    a.send_unreliable(b"lost".to_vec(), to_b).await.unwrap();
+    wait_for(&mut events, Duration::from_secs(2), |e| {
+        assert!(!matches!(e, PeerEvent::Disconnected { .. }), "{e:?}");
+        *e == PeerEvent::PathChanged {
+            addr: to_b,
+            path: Path::Relayed(relay_addr),
+        }
+    })
+    .await;
+}

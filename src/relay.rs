@@ -635,16 +635,28 @@ fn switch_direct(engine: &EngineInner, peer: &Arc<PeerState>, from: SocketAddr) 
 /// Background upkeep for one relayed peer: fall back to the relay when the direct path
 /// went silent, and retry the introduction while traffic still goes via the relay.
 pub(crate) fn tick(engine: &Arc<EngineInner>, peer: &Arc<PeerState>) {
-    let PeerAddr::Relayed { relay, .. } = peer.addr() else {
+    if !peer.addr().is_relayed() {
         return;
-    };
+    }
     // Well inside the peer timeout, so the relay path takes over before the session dies.
     let direct_timeout = engine.config.effective_peer_timeout() * 3 / 5;
-    let Some(lost) = peer.expire_direct(direct_timeout) else {
-        if peer.direct_path().is_none() {
-            auto_punch(engine, peer);
-        }
-        return;
+    if !leave_direct(engine, peer, direct_timeout) && peer.direct_path().is_none() {
+        auto_punch(engine, peer);
+    }
+}
+
+/// Moves a relayed peer whose direct path was silent for `silence` back to the relay;
+/// `false` when it is not on a direct path, or heard from there since.
+pub(crate) fn leave_direct(
+    engine: &Arc<EngineInner>,
+    peer: &Arc<PeerState>,
+    silence: Duration,
+) -> bool {
+    let PeerAddr::Relayed { relay, .. } = peer.addr() else {
+        return false;
+    };
+    let Some(lost) = peer.expire_direct(silence) else {
+        return false;
     };
     engine.unpunch(lost, peer);
     tracing::info!(target: "zudp::relay", "direct path went silent — back to the relay");
@@ -656,12 +668,13 @@ pub(crate) fn tick(engine: &Arc<EngineInner>, peer: &Arc<PeerState>) {
     if let Some((ping, dest)) =
         engine::ping_for(engine, peer).and_then(|ping| engine.outbound(peer, ping))
     {
-        peer.mark_sent();
+        engine.sent_to(peer);
         let sock = engine.get_socket();
         tokio::spawn(async move {
             let _ = sock.send_to(&ping, dest).await;
         });
     }
+    true
 }
 
 #[cfg(test)]

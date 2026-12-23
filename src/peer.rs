@@ -204,6 +204,8 @@ pub struct PeerState {
     /// When we last sent to / heard from the peer; written on every datagram, so a
     /// [`Stamp`] rather than a lock.
     last_sent: Stamp,
+    /// Pings sent to find out whether the path still works, and when the last one left.
+    probes: Mutex<(u32, Instant)>,
     last_seen: Stamp,
     /// RTT-based congestion controller; updated on every Pong.
     pub cc: Mutex<CongestionCtrl>,
@@ -317,6 +319,7 @@ impl PeerState {
             tx: Mutex::new(HashMap::new()),
             retired: AtomicBool::new(false),
             last_sent: Stamp::now(),
+            probes: Mutex::new((0, Instant::now())),
             last_seen: Stamp::now(),
             cc: Mutex::new(CongestionCtrl::new()),
             effective_mtu: AtomicU32::new(0),
@@ -703,6 +706,32 @@ impl PeerState {
 
     pub fn mark_sent(&self) {
         self.last_sent.touch();
+    }
+
+    /// Whether something was sent after the peer was last heard from.
+    pub fn owes_answer(&self) -> bool {
+        self.last_sent.0.load(Ordering::Relaxed) > self.last_seen.0.load(Ordering::Relaxed)
+    }
+
+    /// Path probes sent since the peer was last heard from.
+    pub fn unanswered_probes(&self) -> u32 {
+        let mut probes = self.probes.lock();
+        if self.since_seen() < probes.1.elapsed() {
+            probes.0 = 0;
+        }
+        probes.0
+    }
+
+    /// A path probe leaves now.
+    pub fn probed(&self) {
+        let mut probes = self.probes.lock();
+        *probes = (probes.0 + 1, Instant::now());
+        self.mark_sent();
+    }
+
+    /// The path changed: probes sent on the old one say nothing about it.
+    pub fn forget_probes(&self) {
+        self.probes.lock().0 = 0;
     }
 
     pub fn since_sent(&self) -> Duration {

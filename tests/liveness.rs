@@ -180,3 +180,79 @@ async fn secure_sessions_report_connected_and_reset_with_the_key() {
         }
     );
 }
+
+/// A pair with keepalives and a peer timeout far beyond the tests, looking for dead paths.
+async fn watched_pair() -> (
+    zudp::ZudpSocket<Vec<u8>>,
+    zudp::ZudpSocket<Vec<u8>>,
+    std::net::SocketAddr,
+) {
+    let slow = || {
+        lo().keepalive_interval(Duration::from_secs(60))
+            .dead_path_after(Duration::from_millis(300))
+            .port(0)
+    };
+    let server: zudp::ZudpSocket<Vec<u8>> = slow().listen().await.unwrap();
+    let client: zudp::ZudpSocket<Vec<u8>> = slow().listen().await.unwrap();
+    let addr = server.local_addr().unwrap();
+    client.connect(addr).await.unwrap();
+    (server, client, addr)
+}
+
+#[tokio::test]
+async fn a_dead_path_with_traffic_is_noticed_long_before_the_timeout() {
+    let (_server, client, addr) = watched_pair().await;
+    let mut events = client.events();
+    client.debug_block_addr(addr, true);
+    client
+        .send_unreliable(b"lost".to_vec(), addr)
+        .await
+        .unwrap();
+    let event = next_event(&mut events, Duration::from_secs(2)).await;
+    assert_eq!(
+        event,
+        PeerEvent::Disconnected {
+            addr: addr.into(),
+            reason: DisconnectReason::TimedOut
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_peer_that_only_listens_is_not_taken_for_dead() {
+    let (_server, client, addr) = watched_pair().await;
+    let mut events = client.events();
+    for _ in 0..100 {
+        client
+            .send_unreliable(b"one way".to_vec(), addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    while let Some(event) = events.try_recv() {
+        assert!(
+            !matches!(event, PeerEvent::Disconnected { .. }),
+            "{event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_short_outage_is_sat_out() {
+    let (_server, client, addr) = watched_pair().await;
+    let mut events = client.events();
+    client.debug_block_addr(addr, true);
+    client
+        .send_unreliable(b"lost".to_vec(), addr)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client.debug_block_addr(addr, false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    while let Some(event) = events.try_recv() {
+        assert!(
+            !matches!(event, PeerEvent::Disconnected { .. }),
+            "{event:?}"
+        );
+    }
+}

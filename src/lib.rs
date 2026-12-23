@@ -629,6 +629,8 @@ pub struct Config {
     pub(crate) handshake_load_limit: f64,
     /// Silence after which a peer is dropped; `None` = 3 × keepalive interval.
     pub(crate) peer_timeout: Option<Duration>,
+    /// Silence after which a path that is sent to counts as dead; `None` = only the timeouts.
+    pub(crate) dead_path_after: Option<Duration>,
 }
 
 impl Config {
@@ -689,6 +691,7 @@ impl Default for Config {
             #[cfg(feature = "security")]
             handshake_load_limit: 1_000.0,
             peer_timeout: None,
+            dead_path_after: None,
         }
     }
 }
@@ -1128,6 +1131,21 @@ impl Zudp {
         self
     }
 
+    /// Notice a dead path while there is traffic instead of waiting for the peer timeout:
+    /// when something was sent and nothing came back, ask with a Ping six times over
+    /// `after`, and give the path up when none is answered.  A relayed session on a direct
+    /// path falls back to the relay; any other session ends as
+    /// [`DisconnectReason::TimedOut`], so the application can dial again, by another way.
+    ///
+    /// An idle session costs nothing more than its keepalives.  A path that loses many
+    /// packets in a row counts as dead too, so keep `after` well above the longest round
+    /// trip and the outages worth sitting out.  Default: off.
+    #[must_use]
+    pub fn dead_path_after(mut self, after: Duration) -> Self {
+        self.config.dead_path_after = Some(after);
+        self
+    }
+
     /// How long [`connect`](Self::connect) (and a re-handshake after the remote lost our
     /// session) keeps retransmitting before giving up with `Error::HandshakeTimeout`.
     /// Default: 5 s.  Half-open responder states are dropped after the same time.
@@ -1290,6 +1308,8 @@ impl Inner {
                 engine::MTU_ACKS_PER_SEC,
             )),
             delivery_stalled: std::sync::atomic::AtomicBool::new(false),
+            unanswered: std::sync::atomic::AtomicBool::new(false),
+            sent_unanswered: tokio::sync::Notify::new(),
             #[cfg(feature = "security")]
             pending: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "security")]
@@ -1649,7 +1669,7 @@ impl Inner {
             .and_then(|wire| self.engine.outbound(peer, wire))
             .ok_or(Error::NoSession { peer: peer.addr() })?;
         self.engine.get_socket().send_to(&wire, dest).await?;
-        peer.mark_sent();
+        self.engine.sent_to(peer);
         Ok(())
     }
 
@@ -1681,7 +1701,7 @@ impl Inner {
             peer.cc.lock().consume(wire.len());
             self.engine.get_socket().send_to(&wire, dest).await?;
         }
-        peer.mark_sent();
+        self.engine.sent_to(peer);
         Ok(())
     }
 
@@ -1786,7 +1806,7 @@ impl Inner {
         // Track tokens; new sends are never delayed (latency budget).
         peer.cc.lock().consume(batch.buf.len());
         batch.flush(&self.engine, to).await?;
-        peer.mark_sent();
+        self.engine.sent_to(peer);
         Ok(())
     }
 
@@ -1851,7 +1871,7 @@ impl Inner {
             batch.lens.push(batch.buf.len() - start);
         }
         batch.flush(&self.engine, to).await?;
-        peer.mark_sent();
+        self.engine.sent_to(&peer);
         Ok(())
     }
 
@@ -1905,7 +1925,7 @@ impl Inner {
                     self.engine.get_socket().send_to(&wire, dest).await?;
                 }
             }
-            peer.mark_sent();
+            self.engine.sent_to(&peer);
             return Ok(());
         };
         let sealer = engine::Sealer::for_peer(&self.engine, &peer)

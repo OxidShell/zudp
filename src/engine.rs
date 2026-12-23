@@ -39,6 +39,9 @@ const CLOSE_COPIES: usize = 3;
 const MAX_RETRANSMIT_TASKS: usize = 32;
 
 /// Probe timeout bounds: `2 × srtt`, clamped; [`TAIL_PROBE_DEFAULT`] before the first RTT sample.
+/// Pings in a row a peer may leave unanswered before its path counts as dead; see
+/// [`crate::Zudp::dead_path_after`].
+const DEAD_PATH_PROBES: u32 = 6;
 const TAIL_PROBE_MIN: Duration = Duration::from_millis(10);
 const TAIL_PROBE_MAX: Duration = Duration::from_secs(1);
 const TAIL_PROBE_DEFAULT: Duration = Duration::from_millis(100);
@@ -285,6 +288,10 @@ pub(crate) struct EngineInner {
     /// Set when a reliable stream could not deliver because the inbound channel was full;
     /// the engine then waits for capacity and drains every stream.
     pub delivery_stalled: AtomicBool,
+    /// Set while some peer may owe an answer; the engine then looks for dead paths.
+    pub unanswered: AtomicBool,
+    /// Wakes the engine when `unanswered` gets set.
+    pub sent_unanswered: tokio::sync::Notify,
     /// Handshakes in progress, keyed by remote address.
     #[cfg(feature = "security")]
     pub pending: Mutex<crate::handshake::PendingMap>,
@@ -354,6 +361,17 @@ pub(crate) struct EngineInner {
 }
 
 impl EngineInner {
+    /// Something was just sent to `peer`.
+    pub fn sent_to(&self, peer: &PeerState) {
+        peer.mark_sent();
+        if self.config.dead_path_after.is_some()
+            && !self.unanswered.load(Ordering::Relaxed)
+            && !self.unanswered.swap(true, Ordering::AcqRel)
+        {
+            self.sent_unanswered.notify_one();
+        }
+    }
+
     /// Cheap handle to the current socket (clones the inner `Arc<UdpSocket>`).
     pub fn get_socket(&self) -> RawSocket {
         self.socket.read().clone()
@@ -891,6 +909,14 @@ async fn run(
     let tick = keepalive_interval / 4;
     let mut ticker = time::interval(tick.max(Duration::from_millis(10)));
 
+    let probe_every = inner
+        .config
+        .dead_path_after
+        .map(|after| (after / DEAD_PATH_PROBES).max(Duration::from_millis(10)));
+    let probe_sleep = time::sleep(Duration::ZERO);
+    tokio::pin!(probe_sleep);
+    let mut probing = false;
+
     // When the inbound queue ran low on room; reading pauses until it drains back above
     // `INBOUND_LOW_WATER` or `MAX_READ_PAUSE` passes, once per time it runs low.
     let mut queue_low_since: Option<time::Instant> = None;
@@ -1017,6 +1043,26 @@ async fn run(
                 drop(permit);
                 inner.delivery_stalled.store(false, Ordering::Relaxed);
                 drain_all_streams(&inner, &mut recv_states, &inbound_tx);
+            }
+
+            () = inner.sent_unanswered.notified(), if !probing => {
+                if let Some(every) = probe_every {
+                    probing = true;
+                    probe_sleep.as_mut().reset(time::Instant::now() + every);
+                }
+            }
+
+            () = &mut probe_sleep, if probing => {
+                // Cleared before looking: what is sent meanwhile asks again.
+                inner.unanswered.store(false, Ordering::Release);
+                probing = false;
+                if let Some(every) = probe_every
+                    && probe_silent(&inner, every)
+                {
+                    inner.unanswered.store(true, Ordering::Release);
+                    probing = true;
+                    probe_sleep.as_mut().reset(time::Instant::now() + every);
+                }
             }
 
             _ = ticker.tick() => {
@@ -1443,7 +1489,7 @@ async fn dispatch_frame(
             ) else {
                 return;
             };
-            peer.mark_sent();
+            inner.sent_to(&peer);
             inner.send_to_peer(&peer, pong, "pong").await;
         }
 
@@ -1902,17 +1948,7 @@ fn run_background(
 
     for peer in peers {
         if peer.since_seen() >= peer_timeout {
-            let addr = peer.addr();
-            if inner
-                .peers
-                .remove_if(&addr, |_, p| Arc::ptr_eq(p, &peer))
-                .is_some()
-            {
-                inner.unindex(&peer);
-                tracing::info!(target: "zudp::engine", "peer timed out");
-                tracing::debug!(target: "zudp::engine", peer = %addr, "timed out");
-                inner.disconnected(&peer, addr, DisconnectReason::TimedOut);
-            }
+            time_out(inner, &peer);
             continue;
         }
         #[cfg(feature = "security")]
@@ -1926,22 +1962,11 @@ fn run_background(
         if (peer.since_sent() >= keepalive_interval || peer.since_seen() >= keepalive_interval)
             && let Some(keepalive) = ping_for(inner, &peer).and_then(|p| inner.outbound(&peer, p))
         {
-            peer.mark_sent();
+            inner.sent_to(&peer);
             keepalives.push(keepalive);
         }
     }
-    if !keepalives.is_empty() {
-        // One task sends the tick's keepalives in turn, so a socket that is slow to take
-        // them never stalls the receive loop.
-        let sock = inner.get_socket();
-        tokio::spawn(async move {
-            for (ping, dest) in keepalives {
-                if let Err(e) = sock.send_to(&ping, dest).await {
-                    tracing::warn!(target: "zudp::engine", "keepalive failed: {e}");
-                }
-            }
-        });
-    }
+    send_pings(inner, keepalives);
 
     recv_states.retain(|(addr, _), rx| {
         inner
@@ -1991,6 +2016,72 @@ fn run_background(
         inner.relayed_hs_limiter.lock().tick_prune();
         inner.relayed_hs_per_peer.lock().tick_prune();
     }
+}
+
+/// Drops `peer`, which has been silent for too long.
+fn time_out(inner: &EngineInner, peer: &Arc<PeerState>) {
+    let addr = peer.addr();
+    if inner
+        .peers
+        .remove_if(&addr, |_, p| Arc::ptr_eq(p, peer))
+        .is_some()
+    {
+        inner.unindex(peer);
+        tracing::info!(target: "zudp::engine", "peer timed out");
+        tracing::debug!(target: "zudp::engine", peer = %addr, "timed out");
+        inner.disconnected(peer, addr, DisconnectReason::TimedOut);
+    }
+}
+
+/// Sends `pings` in turn from one task, so a socket that is slow to take them never stalls
+/// the receive loop.
+fn send_pings(inner: &EngineInner, pings: Vec<(Bytes, SocketAddr)>) {
+    if pings.is_empty() {
+        return;
+    }
+    let sock = inner.get_socket();
+    tokio::spawn(async move {
+        for (ping, dest) in pings {
+            if let Err(e) = sock.send_to(&ping, dest).await {
+                tracing::warn!(target: "zudp::engine", "ping failed: {e}");
+            }
+        }
+    });
+}
+
+/// Pings the peers that were sent something and have not answered for `every`, and gives
+/// up the path of those that left [`DEAD_PATH_PROBES`] Pings in a row unanswered.  Returns
+/// whether any peer still owes an answer.
+fn probe_silent(inner: &Arc<EngineInner>, every: Duration) -> bool {
+    let peers: Vec<Arc<PeerState>> = inner
+        .peers
+        .iter()
+        .filter(|entry| entry.value().owes_answer())
+        .map(|entry| entry.value().clone())
+        .collect();
+    let waiting = !peers.is_empty();
+    let mut pings = Vec::new();
+    for peer in peers {
+        // A Ping of ours counts as sent, so a peer stays here until it is heard from.
+        if peer.since_seen() < every {
+            continue;
+        }
+        if peer.unanswered_probes() >= DEAD_PATH_PROBES {
+            peer.forget_probes();
+            #[cfg(feature = "security")]
+            if crate::relay::leave_direct(inner, &peer, Duration::ZERO) {
+                continue;
+            }
+            time_out(inner, &peer);
+            continue;
+        }
+        if let Some(ping) = ping_for(inner, &peer).and_then(|ping| inner.outbound(&peer, ping)) {
+            peer.probed();
+            pings.push(ping);
+        }
+    }
+    send_pings(inner, pings);
+    waiting
 }
 
 fn now_micros() -> u64 {
