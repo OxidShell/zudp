@@ -89,7 +89,9 @@ pub use handshake::{HandshakeMode, KeyPolicy};
 #[doc(hidden)]
 pub use relay::node::RelayTap;
 #[cfg(feature = "relay")]
-pub use relay::node::{RELAY_KEY_TRAFFIC_MAX, RelayKeyTraffic, RelayLimits, RelayPolicy};
+pub use relay::node::{
+    RELAY_KEY_TRAFFIC_MAX, RelayDelivery, RelayKeyTraffic, RelayLimits, RelayPolicy, RelayUplink,
+};
 #[cfg(feature = "security")]
 pub use security::{Cipher, Keypair, ReplayWindow};
 pub use socket::{Fragmentation, RecvBufferSizes, SocketHandle};
@@ -206,7 +208,68 @@ impl ZudpSender {
         msgs: impl IntoIterator<Item = M>,
         peer: impl Into<PeerAddr>,
     ) -> Result<(), Error> {
-        self.inner.send_datagrams(msgs, peer.into()).await
+        self.inner.send_datagrams(msgs, peer.into(), false).await
+    }
+
+    /// Send `msgs` to `peer` as unreliable datagrams in one batch, each in one datagram
+    /// whatever its size.
+    ///
+    /// Unlike [`send_unreliable_many`](Self::send_unreliable_many), a message above the MTU
+    /// is not split into fragments, which are tracked and retransmitted: it leaves whole
+    /// and IP fragments it, or it is lost where IP may not
+    /// ([`Fragmentation::DontFragment`]).  For traffic that must never be retransmitted,
+    /// such as what a tunnel or a relay carries.
+    ///
+    /// # Errors
+    /// As [`ZudpSocket::send_unreliable`]; datagrams before a failure may have been sent.
+    pub async fn send_unreliable_whole<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+        peer: impl Into<PeerAddr>,
+    ) -> Result<(), Error> {
+        self.inner.send_datagrams(msgs, peer.into(), true).await
+    }
+
+    /// Relay node: deliver `inner`, a frame another relay took from its client with key
+    /// `from` and handed over (see [`RelayUplink`]), to the client here with key `to`.
+    ///
+    /// The policy is **not** asked: the caller answers for the relay the frame came from
+    /// and for `from` being allowed to reach `to`.  The frame is charged to a budget of
+    /// `from` at the per-key rate and to the node's budget, and it only ever goes to a
+    /// session of this node, never to the uplink.
+    #[cfg(feature = "relay")]
+    pub async fn relay_deliver(&self, from: [u8; 32], to: [u8; 32], inner: Bytes) -> RelayDelivery {
+        let engine = &self.inner.engine;
+        match &engine.relay {
+            Some(node) => node.deliver(engine, from, to, inner).await,
+            None => RelayDelivery::Dropped,
+        }
+    }
+
+    /// Relay node: the client with key `from` of another relay, which sees it at
+    /// `observed`, asks to be introduced to the client here with key `to` (see
+    /// [`RelayUplink::introduce`]).
+    ///
+    /// The client here learns the address only if it asked for `from` too, within 10 s
+    /// of this request.  The policy is not asked, as in
+    /// [`relay_deliver`](Self::relay_deliver).
+    #[cfg(feature = "relay")]
+    pub async fn relay_introduce(&self, from: [u8; 32], to: [u8; 32], observed: SocketAddr) {
+        let engine = &self.inner.engine;
+        if let Some(node) = &engine.relay {
+            node.introduce_elsewhere(engine, from, to, observed).await;
+        }
+    }
+
+    /// Relay node: another relay could not deliver what the client here with key `client`
+    /// sent to `to` ([`RelayDelivery::Unreachable`]); the client is told, as when `to` is
+    /// not connected here.
+    #[cfg(feature = "relay")]
+    pub async fn relay_unreachable(&self, client: [u8; 32], to: [u8; 32]) {
+        let engine = &self.inner.engine;
+        if let Some(node) = &engine.relay {
+            node.unreachable_elsewhere(engine, client, to).await;
+        }
     }
 
     /// Send `msgs` to `peer` as reliable, ordered messages on stream 0 in one batch; see
@@ -412,6 +475,15 @@ pub struct EngineStats {
     /// Relay node: frame ends (a sender or a receiver) not counted per key because the
     /// per-key table already held `RELAY_KEY_TRAFFIC_MAX` keys.
     pub relay_key_traffic_untracked: u64,
+    /// Relay node: frames of clients handed to another relay (`RelayUplink`); not counted
+    /// as forwarded here.
+    pub relay_handed_over_packets: u64,
+    /// Relay node: inner bytes of those frames.
+    pub relay_handed_over_bytes: u64,
+    /// Relay node: of the forwarded frames, the ones another relay handed over.
+    pub relay_taken_over_packets: u64,
+    /// Relay node: inner bytes of those frames.
+    pub relay_taken_over_bytes: u64,
 }
 
 /// A message received from a ZUDP socket, together with its origin and stream.
@@ -1646,7 +1718,7 @@ impl Inner {
         stream_id: u16,
     ) -> Result<(), Error> {
         if !self.config.reliable {
-            return self.send_datagrams(msgs, dest).await;
+            return self.send_datagrams(msgs, dest, false).await;
         }
         let peer = self.send_peer(dest)?;
         let Some(to) = self.engine.direct_destination(&peer) else {
@@ -1720,17 +1792,26 @@ impl Inner {
 
     /// Send `msgs` to `dest` as unreliable datagrams, sealed back to back into one buffer
     /// and handed to the kernel in runs of equal-sized datagrams, one system call per run
-    /// where UDP GSO is available.
+    /// where UDP GSO is available.  A message above the MTU is fragmented, or sent as it is
+    /// when `whole`.
     async fn send_datagrams<M: Encode>(
         &self,
         msgs: impl IntoIterator<Item = M>,
         dest: PeerAddr,
+        whole: bool,
     ) -> Result<(), Error> {
         let peer = self.send_peer(dest)?;
         let Some(to) = self.engine.direct_destination(&peer) else {
             // Through a relay every datagram is wrapped again: no batching.
             for msg in msgs {
-                self.send_msg(&msg, dest, false, DEFAULT_STREAM).await?;
+                if whole {
+                    let mut payload =
+                        BytesMut::with_capacity(msg.encoded_len_hint() + frame::DATAGRAM_OVERHEAD);
+                    msg.encode_into(&mut payload)?;
+                    self.send_datagram(payload, &peer).await?;
+                } else {
+                    self.send_msg(&msg, dest, false, DEFAULT_STREAM).await?;
+                }
             }
             return Ok(());
         };
@@ -1752,11 +1833,15 @@ impl Inner {
                 .reserve(msg.encoded_len_hint() + frame::DATAGRAM_OVERHEAD);
             msg.encode_into(&mut batch.buf)?;
             if batch.buf.len() - start > mtu {
-                // Fragmented on its own, after what is already queued, in order.
-                let payload = batch.buf.split_off(start).freeze();
+                // Sent on its own, after what is already queued, in order.
+                let payload = batch.buf.split_off(start);
                 batch.flush(&self.engine, to).await?;
-                self.send_fragmented(payload, peer.clone(), DEFAULT_STREAM, mtu)
-                    .await?;
+                if whole {
+                    self.send_datagram(payload, &peer).await?;
+                } else {
+                    self.send_fragmented(payload.freeze(), peer.clone(), DEFAULT_STREAM, mtu)
+                        .await?;
+                }
                 continue;
             }
             batch.buf.put_u8(frame::TYPE_DATAGRAM);
@@ -1946,6 +2031,10 @@ fn relay_stats(engine: &EngineInner) -> EngineStats {
             relay_sessions_evicted: c.sessions_evicted.load(Ordering::Relaxed),
             relay_introductions: c.introductions.load(Ordering::Relaxed),
             relay_key_traffic_untracked: c.key_traffic_untracked.load(Ordering::Relaxed),
+            relay_handed_over_packets: c.handed_over_packets.load(Ordering::Relaxed),
+            relay_handed_over_bytes: c.handed_over_bytes.load(Ordering::Relaxed),
+            relay_taken_over_packets: c.taken_over_packets.load(Ordering::Relaxed),
+            relay_taken_over_bytes: c.taken_over_bytes.load(Ordering::Relaxed),
             ..EngineStats::default()
         };
     }
@@ -2325,6 +2414,16 @@ impl<M> ZudpSocket<M> {
         }
     }
 
+    /// Hand frames for clients of other relay nodes to `uplink`; `None` (the default)
+    /// answers them `Unreachable`.  Does nothing on a socket that is not a relay node.
+    /// What other relays hand over in turn comes in through [`ZudpSender::relay_deliver`].
+    #[cfg(feature = "relay")]
+    pub fn set_relay_uplink(&self, uplink: Option<Arc<dyn RelayUplink>>) {
+        if let Some(node) = &self.inner.engine.relay {
+            node.set_uplink(uplink);
+        }
+    }
+
     /// Test hook: intercept what this relay node forwards; see [`RelayTap`].
     #[cfg(feature = "relay")]
     #[doc(hidden)]
@@ -2457,7 +2556,7 @@ impl<M> ZudpSocket<M> {
     where
         M: Encode,
     {
-        self.inner.send_datagrams(msgs, peer.into()).await
+        self.inner.send_datagrams(msgs, peer.into(), false).await
     }
 
     /// Send `msgs` to `peer` as reliable, ordered messages on stream 0 in one batch.

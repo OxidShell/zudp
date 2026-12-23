@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     hash::Hash,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -82,6 +82,47 @@ where
     fn allow(&self, from: &[u8; 32], to: &[u8; 32]) -> bool {
         self(from, to)
     }
+}
+
+/// The way from this relay node to others that serve the rest of its clients.
+///
+/// A socket keeps one session per remote key, so a client is connected to one relay node.
+/// Relay nodes that share their clients (the same policy, clients spread over them) carry
+/// frames between each other over a link the application owns: this trait is what leaves
+/// the node, and [`ZudpSender::relay_deliver`](crate::ZudpSender::relay_deliver),
+/// [`relay_introduce`](crate::ZudpSender::relay_introduce) and
+/// [`relay_unreachable`](crate::ZudpSender::relay_unreachable) are what comes back in.
+/// Set it with [`ZudpSocket::set_relay_uplink`](crate::ZudpSocket::set_relay_uplink).
+///
+/// Both methods are called from the socket's engine and must return at once: queue what
+/// they are given, and drop it when the queue is full, as any datagram may be.
+///
+/// Only what a client of this node sent reaches the uplink; what came from another relay
+/// never does, so frames cannot loop between relays.
+pub trait RelayUplink: Send + Sync {
+    /// The client with key `from` sent `inner` to `to`, which the policy allows and which
+    /// has no session here.  The frame is within the sender's and the node's budgets.
+    /// `true` when it was taken (or dropped for lack of room); `false` when no other relay
+    /// is known to serve `to`, and the client is told it is unreachable.
+    fn forward(&self, from: &[u8; 32], to: &[u8; 32], inner: Bytes) -> bool;
+
+    /// The client with key `from`, seen at `observed`, asks to be introduced to `to`, which
+    /// the policy allows and which has no session here.
+    fn introduce(&self, from: &[u8; 32], to: &[u8; 32], observed: SocketAddr);
+}
+
+/// What became of a frame another relay handed over; see
+/// [`ZudpSender::relay_deliver`](crate::ZudpSender::relay_deliver).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayDelivery {
+    /// Sent to the client.
+    Delivered,
+    /// The target has no session with this relay node: the relay the frame came from
+    /// should tell its client (`relay_unreachable`).
+    Unreachable,
+    /// Over a budget or above the largest inner frame, or this socket is no relay node.
+    Dropped,
 }
 
 /// Built-in abuse limits of a relay node; see [`Zudp::relay_node`](crate::Zudp::relay_node).
@@ -305,6 +346,10 @@ pub(crate) struct RelayCounters {
     pub sessions_evicted: AtomicU64,
     pub introductions: AtomicU64,
     pub key_traffic_untracked: AtomicU64,
+    pub handed_over_packets: AtomicU64,
+    pub handed_over_bytes: AtomicU64,
+    pub taken_over_packets: AtomicU64,
+    pub taken_over_bytes: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +364,12 @@ impl Bucket {
             tokens: burst,
             last: now,
         }
+    }
+
+    /// Tokens there are at `now`.
+    fn level(mut self, rate: f64, burst: f64, now: Instant) -> f64 {
+        let _ = self.take(0.0, rate, burst, now);
+        self.tokens
     }
 
     fn take(&mut self, amount: f64, rate: f64, burst: f64, now: Instant) -> bool {
@@ -358,6 +409,11 @@ impl Budget {
         (self.packets.take(1.0, pps, packet_burst, now)
             && self.bytes.take(bytes, bps, byte_burst, now))
         .then_some(self)
+    }
+
+    /// More than half of the packet burst is spent.
+    fn heavy(&self, (pps, packet_burst, _, _): Rates, now: Instant) -> bool {
+        self.packets.level(pps, packet_burst, now) < packet_burst / 2.0
     }
 }
 
@@ -536,12 +592,31 @@ struct IntroRequest {
     network: IpAddr,
     /// IPv6 /48 (or IPv4 address) of the asking client.
     prefix: IpAddr,
+    /// Where the asking client was seen.
+    addr: SocketAddr,
+    /// The asking client is connected to another relay, which observed `addr`.
+    elsewhere: bool,
+}
+
+impl IntroRequest {
+    /// A request made now by a client seen at `addr`.
+    fn new(addr: SocketAddr, elsewhere: bool) -> Self {
+        let network = network_of(addr.ip());
+        Self {
+            asked: Instant::now(),
+            network,
+            prefix: crate::rate::prefix_of(network),
+            addr,
+            elsewhere,
+        }
+    }
 }
 
 /// State of a socket built with [`Zudp::relay_node`](crate::Zudp::relay_node).
 pub(crate) struct RelayNode {
     limits: RelayLimits,
     policy: RwLock<Option<Arc<dyn RelayPolicy>>>,
+    uplink: RwLock<Option<Arc<dyn RelayUplink>>>,
     tap: RwLock<Option<RelayTap>>,
     budgets: Mutex<Budgets>,
     /// Introduction requests `(from, to)` waiting for the matching `(to, from)`.
@@ -583,6 +658,7 @@ impl RelayNode {
         Self {
             limits,
             policy: RwLock::new(policy),
+            uplink: RwLock::new(None),
             tap: RwLock::new(None),
             budgets: Mutex::new(Budgets::default()),
             intros: Mutex::new(IntroTable::default()),
@@ -594,6 +670,14 @@ impl RelayNode {
 
     pub fn set_policy(&self, policy: Option<Arc<dyn RelayPolicy>>) {
         *self.policy.write() = policy;
+    }
+
+    pub fn set_uplink(&self, uplink: Option<Arc<dyn RelayUplink>>) {
+        *self.uplink.write() = uplink;
+    }
+
+    fn uplink(&self) -> Option<Arc<dyn RelayUplink>> {
+        self.uplink.read().clone()
     }
 
     pub fn set_tap(&self, tap: Option<RelayTap>) {
@@ -688,33 +772,50 @@ impl RelayNode {
     /// heavy users of the node are the ones slowed down.
     fn charge_node(&self, network: IpAddr, bytes: usize) -> bool {
         let now = Instant::now();
-        let [_, _, per_prefix, total] = self.rates();
-        #[allow(clippy::cast_precision_loss)]
-        let bytes = bytes as f64;
+        let [_, _, per_prefix, _] = self.rates();
         let prefix = crate::rate::prefix_of(network);
         let mut b = self.budgets.lock();
-        let mut total_budget = *b.total.get_or_insert_with(|| Budget::full(total, now));
-        let (_, total_burst, _, _) = total;
-        let low = {
-            let mut probe = total_budget.packets;
-            let _ = probe.take(0.0, total.0, total_burst, now);
-            probe.tokens < total_burst * CONGESTED
-        };
-        if low {
-            let heavy = b.prefixes.get(&prefix).is_some_and(|p| {
-                let mut probe = p.packets;
-                let _ = probe.take(0.0, per_prefix.0, per_prefix.1, now);
-                probe.tokens < per_prefix.1 / 2.0
-            });
-            if heavy {
-                return false;
-            }
-        }
-        let Some(t) = total_budget.spend(bytes, total, now) else {
+        let heavy = b
+            .prefixes
+            .get(&prefix)
+            .is_some_and(|spent| spent.heavy(per_prefix, now));
+        self.spend_total(&mut b, heavy, bytes, now)
+    }
+
+    /// Charge one frame another relay handed over: to its sender's key and to the node.
+    /// That relay charged the sender's network already, which is not known here, so while
+    /// the node's budget runs low it is the heavy keys that are turned away first.
+    fn charge_handed_over(&self, from: [u8; 32], bytes: usize) -> bool {
+        let now = Instant::now();
+        let [per_key, ..] = self.rates();
+        #[allow(clippy::cast_precision_loss)]
+        let size = bytes as f64;
+        let mut b = self.budgets.lock();
+        let budget = *b
+            .clients
+            .entry(from)
+            .or_insert_with(|| Budget::full(per_key, now));
+        let Some(spent) = budget.spend(size, per_key, now) else {
             return false;
         };
-        total_budget = t;
-        b.total = Some(total_budget);
+        b.clients.insert(from, spent);
+        self.spend_total(&mut b, spent.heavy(per_key, now), bytes, now)
+    }
+
+    /// Spend one frame of `bytes` of the node's budget; `false` when it does not fit, or
+    /// when the budget runs low and the frame's source is a `heavy` one.
+    fn spend_total(&self, b: &mut Budgets, heavy: bool, bytes: usize, now: Instant) -> bool {
+        let [_, _, _, total] = self.rates();
+        #[allow(clippy::cast_precision_loss)]
+        let bytes = bytes as f64;
+        let budget = *b.total.get_or_insert_with(|| Budget::full(total, now));
+        if heavy && budget.packets.level(total.0, total.1, now) < total.1 * CONGESTED {
+            return false;
+        }
+        let Some(spent) = budget.spend(bytes, total, now) else {
+            return false;
+        };
+        b.total = Some(spent);
         true
     }
 
@@ -777,19 +878,15 @@ impl RelayNode {
             return;
         }
         // Policy and target first: a frame that is not relayed costs the node nothing.
-        let allowed = self.allowed(&from, &to);
-        let Some(target) = Self::session(engine, &to).filter(|_| allowed) else {
-            // Offline and denied look the same to the client.
-            if !allowed {
-                c.denied.fetch_add(1, Ordering::Relaxed);
-            }
-            c.unreachable.fetch_add(1, Ordering::Relaxed);
-            if self.may_answer_unreachable(from)
-                && let Some(wire) =
-                    crate::engine::seal(engine, client, &Frame::Unreachable { to }.encode())
-            {
-                engine.send_to_peer(client, wire, "unreachable").await;
-            }
+        // Offline and denied look the same to the client.
+        if !self.allowed(&from, &to) {
+            c.denied.fetch_add(1, Ordering::Relaxed);
+            self.answer_unreachable(engine, client, from, to).await;
+            return;
+        }
+        let Some(target) = Self::session(engine, &to) else {
+            self.hand_over(engine, client, (from, to), network, inner)
+                .await;
             return;
         };
         if !self.charge_node(network, inner.len()) {
@@ -804,25 +901,128 @@ impl RelayNode {
         };
         for (claimed, inner) in deliveries {
             let len = inner.len() as u64;
-            let frame = Frame::ViaFrom {
-                from: claimed,
-                inner,
-            };
-            let Some(wire) = crate::engine::seal(engine, &target, &frame.encode()) else {
+            if !self.send_via_from(engine, &target, claimed, inner).await {
                 return;
-            };
-            target.mark_sent();
-            engine.send_to_peer(&target, wire, "relay forward").await;
-            c.forwarded_packets.fetch_add(1, Ordering::Relaxed);
-            c.forwarded_bytes.fetch_add(len, Ordering::Relaxed);
-            self.count_traffic(from, to, len);
+            }
+            self.count_traffic([(from, true), (to, false)], len);
         }
     }
 
-    /// Counts one forwarded frame of `bytes` inner bytes from `from` to `to`.
-    fn count_traffic(&self, from: [u8; 32], to: [u8; 32], bytes: u64) {
+    /// Send `inner` to the client `target` as coming from `from`; `false` when its session
+    /// is gone.
+    async fn send_via_from(
+        &self,
+        engine: &Arc<EngineInner>,
+        target: &Arc<PeerState>,
+        from: [u8; 32],
+        inner: Bytes,
+    ) -> bool {
+        let len = inner.len() as u64;
+        let frame = Frame::ViaFrom { from, inner };
+        let Some(wire) = crate::engine::seal(engine, target, &frame.encode()) else {
+            return false;
+        };
+        target.mark_sent();
+        engine.send_to_peer(target, wire, "relay forward").await;
+        let c = &self.counters;
+        c.forwarded_packets.fetch_add(1, Ordering::Relaxed);
+        c.forwarded_bytes.fetch_add(len, Ordering::Relaxed);
+        true
+    }
+
+    /// Hand a frame the policy allows for a target without a session here to the uplink;
+    /// without one, or when it knows no relay serving the target, the client is told.
+    async fn hand_over(
+        &self,
+        engine: &Arc<EngineInner>,
+        client: &Arc<PeerState>,
+        (from, to): KeyPair,
+        network: IpAddr,
+        inner: Bytes,
+    ) {
+        let c = &self.counters;
+        if let Some(uplink) = self.uplink() {
+            if !self.charge_node(network, inner.len()) {
+                c.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let len = inner.len() as u64;
+            if uplink.forward(&from, &to, inner) {
+                c.handed_over_packets.fetch_add(1, Ordering::Relaxed);
+                c.handed_over_bytes.fetch_add(len, Ordering::Relaxed);
+                self.count_traffic([(from, true)], len);
+                return;
+            }
+        }
+        self.answer_unreachable(engine, client, from, to).await;
+    }
+
+    /// Tell `client`, whose key is `from`, that `to` cannot be reached, within its budget
+    /// of such answers.
+    async fn answer_unreachable(
+        &self,
+        engine: &Arc<EngineInner>,
+        client: &Arc<PeerState>,
+        from: [u8; 32],
+        to: [u8; 32],
+    ) {
+        self.counters.unreachable.fetch_add(1, Ordering::Relaxed);
+        if self.may_answer_unreachable(from)
+            && let Some(wire) =
+                crate::engine::seal(engine, client, &Frame::Unreachable { to }.encode())
+        {
+            engine.send_to_peer(client, wire, "unreachable").await;
+        }
+    }
+
+    /// Another relay could not reach `to` for the client with key `from`.
+    pub async fn unreachable_elsewhere(
+        &self,
+        engine: &Arc<EngineInner>,
+        from: [u8; 32],
+        to: [u8; 32],
+    ) {
+        if let Some(client) = Self::session(engine, &from) {
+            self.answer_unreachable(engine, &client, from, to).await;
+        }
+    }
+
+    /// Deliver a frame another relay took from its client `from`.  Only a session here gets
+    /// it: it is never handed over again.
+    pub async fn deliver(
+        &self,
+        engine: &Arc<EngineInner>,
+        from: [u8; 32],
+        to: [u8; 32],
+        inner: Bytes,
+    ) -> RelayDelivery {
+        let c = &self.counters;
+        if inner.len() > self.limits.max_inner {
+            c.dropped_oversize.fetch_add(1, Ordering::Relaxed);
+            return RelayDelivery::Dropped;
+        }
+        let Some(target) = Self::session(engine, &to).filter(|_| from != to) else {
+            return RelayDelivery::Unreachable;
+        };
+        if !self.charge_handed_over(from, inner.len()) {
+            c.dropped_rate_limited.fetch_add(1, Ordering::Relaxed);
+            return RelayDelivery::Dropped;
+        }
+        let len = inner.len() as u64;
+        if !self.send_via_from(engine, &target, from, inner).await {
+            return RelayDelivery::Unreachable;
+        }
+        c.taken_over_packets.fetch_add(1, Ordering::Relaxed);
+        c.taken_over_bytes.fetch_add(len, Ordering::Relaxed);
+        self.count_traffic([(to, false)], len);
+        RelayDelivery::Delivered
+    }
+
+    /// Counts one frame of `bytes` inner bytes for each of `ends`: a client key, and
+    /// whether it sent the frame or received it.
+    fn count_traffic(&self, ends: impl IntoIterator<Item = ([u8; 32], bool)>, bytes: u64) {
         let mut traffic = self.traffic.lock();
-        for (key, sent) in [(from, true), (to, false)] {
+        for (key, sent) in ends {
             let full = traffic.len() >= RELAY_KEY_TRAFFIC_MAX;
             let entry = match traffic.get_mut(&key) {
                 Some(entry) => entry,
@@ -876,13 +1076,23 @@ impl RelayNode {
         {
             return;
         }
+        let request = IntroRequest::new(client_addr, false);
         let Some(target) = Self::session(engine, &to) else {
+            let Some(uplink) = self.uplink() else {
+                return;
+            };
+            let asked = self.match_intro(from, to, request);
+            uplink.introduce(&from, &to, client_addr);
+            // The target asked through its own relay before.
+            if let Some(asked) = asked.filter(|asked| asked.elsewhere) {
+                self.introduce_to(engine, client, to, asked.addr).await;
+            }
             return;
         };
         let PeerAddr::Direct(target_addr) = target.addr() else {
             return;
         };
-        if !self.match_intro(from, to, network) {
+        if self.match_intro(from, to, request).is_none() {
             return;
         }
         self.counters.introductions.fetch_add(1, Ordering::Relaxed);
@@ -896,25 +1106,73 @@ impl RelayNode {
         }
     }
 
-    /// Record that `from` asked to be introduced to `to`; `true` when `to` already asked for
-    /// `from` (both requests are consumed).  Unmatched requests are bounded per client, per
-    /// network and per prefix, each overflow evicting that scope's own oldest request, and
-    /// in total, where a new request makes room in the heaviest prefix (its own when it is
-    /// at least as heavy as any other).  Each step looks at one scope's requests only.
-    fn match_intro(&self, from: [u8; 32], to: [u8; 32], network: IpAddr) -> bool {
-        let mut intros = self.intros.lock();
-        if intros
-            .remove(&(to, from))
-            .is_some_and(|i| i.asked.elapsed() < INTRO_WINDOW)
+    /// The client `from` of another relay, seen there at `observed`, asks to be introduced
+    /// to the client with key `to`.  Its address reaches `to` only if that one asked too,
+    /// before or within the window from now.
+    pub async fn introduce_elsewhere(
+        &self,
+        engine: &Arc<EngineInner>,
+        from: [u8; 32],
+        to: [u8; 32],
+        observed: SocketAddr,
+    ) {
+        if from == to || !self.may_ask_intro(from) {
+            return;
+        }
+        let Some(target) = Self::session(engine, &to) else {
+            return;
+        };
+        let asked = self.match_intro(from, to, IntroRequest::new(observed, true));
+        if asked.is_some_and(|asked| !asked.elsewhere) {
+            self.introduce_to(engine, &target, from, observed).await;
+        }
+    }
+
+    /// Tell `client` where the client `peer` of another relay is; that relay tells `peer`.
+    async fn introduce_to(
+        &self,
+        engine: &Arc<EngineInner>,
+        client: &Arc<PeerState>,
+        peer: [u8; 32],
+        addr: SocketAddr,
+    ) {
+        self.counters.introductions.fetch_add(1, Ordering::Relaxed);
+        if let Some(wire) =
+            crate::engine::seal(engine, client, &Frame::Intro { peer, addr }.encode())
         {
-            return true;
+            engine.send_to_peer(client, wire, "intro").await;
+        }
+    }
+
+    /// Record that `from` asked to be introduced to `to`; the request of `to` for `from`
+    /// when there was one (both are consumed).  Unmatched requests are bounded per client,
+    /// per network and per prefix, each overflow evicting that scope's own oldest request,
+    /// and in total, where a new request makes room in the heaviest prefix (its own when it
+    /// is at least as heavy as any other).  Each step looks at one scope's requests only.
+    fn match_intro(
+        &self,
+        from: [u8; 32],
+        to: [u8; 32],
+        request: IntroRequest,
+    ) -> Option<IntroRequest> {
+        let mut intros = self.intros.lock();
+        if let Some(asked) = intros
+            .remove(&(to, from))
+            .filter(|i| i.asked.elapsed() < INTRO_WINDOW)
+        {
+            return Some(asked);
         }
         if let Some(pending) = intros.requests.get_mut(&(from, to)) {
-            // Asking again only refreshes the request; it never needs a new slot.
-            pending.asked = Instant::now();
-            return false;
+            // Asking again only refreshes the request; it never needs a new slot, and stays
+            // indexed under the network it was first asked from.
+            pending.asked = request.asked;
+            pending.addr = request.addr;
+            pending.elsewhere = request.elsewhere;
+            return None;
         }
-        let prefix = crate::rate::prefix_of(network);
+        let IntroRequest {
+            network, prefix, ..
+        } = request;
         let t = &mut *intros;
         if t.clients.count(&from) >= MAX_INTROS_PER_CLIENT {
             let members: Vec<KeyPair> = t.clients.members(&from).copied().collect();
@@ -934,15 +1192,8 @@ impl RelayNode {
             let members: Vec<KeyPair> = t.prefixes.members(&heaviest).copied().collect();
             t.evict_oldest(members.iter());
         }
-        t.insert(
-            (from, to),
-            IntroRequest {
-                asked: Instant::now(),
-                network,
-                prefix,
-            },
-        );
-        false
+        t.insert((from, to), request);
+        None
     }
 
     /// The session of the client with `key` ended: release its introduction requests.
@@ -1052,11 +1303,38 @@ impl RelayNode {
 mod tests {
     use super::*;
 
+    /// `from`, in `network`, asks for `to`; whether `to` had asked for it.
+    fn ask(node: &RelayNode, from: [u8; 32], to: [u8; 32], network: IpAddr) -> bool {
+        let request = IntroRequest::new(SocketAddr::new(network, 4000), false);
+        node.match_intro(from, to, request).is_some()
+    }
+
+    /// Frames other relays hand over spend the node's budget, and while it runs low the
+    /// keys that spent most of their own are turned away before light ones.
+    #[test]
+    fn handed_over_frames_spend_the_node_budget() {
+        let limits = RelayLimits::default()
+            .packet_rate(0.0, 60.0)
+            .total_packet_rate(0.0, 100.0);
+        let node = RelayNode::new(limits, None);
+        let ok = |key: u8, n: usize| {
+            (0..n)
+                .filter(|_| node.charge_handed_over([key; 32], 10))
+                .count()
+        };
+        assert_eq!(ok(1, 200), 60, "its key's budget");
+        assert_eq!(ok(2, 200), 30, "heavy once the node runs low");
+        assert_eq!(ok(3, 5), 5, "a light key still fits");
+        let net: IpAddr = "198.51.100.1".parse().unwrap();
+        let local = (0..20).filter(|_| node.charge([4; 32], net, 10)).count();
+        assert_eq!(local, 5, "one budget for local and handed over frames");
+    }
+
     #[test]
     fn key_traffic_is_bounded_and_taken_whole() {
         let node = RelayNode::new(RelayLimits::default(), None);
-        node.count_traffic([1; 32], [2; 32], 100);
-        node.count_traffic([2; 32], [1; 32], 40);
+        node.count_traffic([([1; 32], true), ([2; 32], false)], 100);
+        node.count_traffic([([2; 32], true), ([1; 32], false)], 40);
         {
             let mut traffic = node.traffic.lock();
             for i in 0..RELAY_KEY_TRAFFIC_MAX - 2 {
@@ -1066,7 +1344,7 @@ mod tests {
             }
         }
         // Known keys still count; new ones do not fit.
-        node.count_traffic([1; 32], [3; 32], 10);
+        node.count_traffic([([1; 32], true), ([3; 32], false)], 10);
         assert_eq!(
             node.counters.key_traffic_untracked.load(Ordering::Relaxed),
             1
@@ -1084,7 +1362,7 @@ mod tests {
             (2, 110, 1, 40)
         );
         assert!(node.take_traffic().is_empty());
-        node.count_traffic([3; 32], [4; 32], 1);
+        node.count_traffic([([3; 32], true), ([4; 32], false)], 1);
         assert_eq!(node.take_traffic().len(), 2);
     }
 
@@ -1093,12 +1371,9 @@ mod tests {
         let node = RelayNode::new(RelayLimits::default(), None);
         let net: IpAddr = "198.51.100.1".parse().unwrap();
         let other: IpAddr = "203.0.113.1".parse().unwrap();
-        assert!(
-            !node.match_intro([9; 32], [1; 32], other),
-            "legit request waits"
-        );
+        assert!(!ask(&node, [9; 32], [1; 32], other), "legit request waits");
         for i in 0..200u8 {
-            assert!(!node.match_intro([7; 32], [i; 32], net));
+            assert!(!ask(&node, [7; 32], [i; 32], net));
         }
         let intros = node.intros.lock();
         assert_eq!(
@@ -1107,7 +1382,7 @@ mod tests {
         );
         drop(intros);
         assert!(
-            node.match_intro([1; 32], [9; 32], other),
+            ask(&node, [1; 32], [9; 32], other),
             "a flood by one client displaced another client's request"
         );
     }
@@ -1116,11 +1391,11 @@ mod tests {
     fn pending_introductions_never_push_out_other_networks() {
         let node = RelayNode::new(RelayLimits::default(), None);
         let legit: IpAddr = "198.51.100.1".parse().unwrap();
-        assert!(!node.match_intro([9; 32], [1; 32], legit));
+        assert!(!ask(&node, [9; 32], [1; 32], legit));
         // Many clients in one network only displace each other.
         let attacker: IpAddr = "203.0.113.1".parse().unwrap();
         for i in 0..=255u8 {
-            node.match_intro([i; 32], [200; 32], attacker);
+            ask(&node, [i; 32], [200; 32], attacker);
         }
         assert_eq!(
             node.intros
@@ -1137,7 +1412,7 @@ mod tests {
             let mut key = [0u8; 32];
             key[..2].copy_from_slice(&i.to_be_bytes());
             key[2] = 0xee;
-            node.match_intro(key, [201; 32], net);
+            ask(&node, key, [201; 32], net);
         }
         let in_prefix = node
             .intros
@@ -1148,11 +1423,11 @@ mod tests {
             .count();
         assert!(in_prefix <= MAX_INTROS_PER_PREFIX, "{in_prefix}");
         // ...so other requests survive, and new ones and repeats still get in.
-        assert!(!node.match_intro([2; 32], [3; 32], "192.0.2.2".parse().unwrap()));
-        assert!(!node.match_intro([2; 32], [3; 32], "192.0.2.2".parse().unwrap()));
-        assert!(node.match_intro([3; 32], [2; 32], "192.0.2.3".parse().unwrap()));
+        assert!(!ask(&node, [2; 32], [3; 32], "192.0.2.2".parse().unwrap()));
+        assert!(!ask(&node, [2; 32], [3; 32], "192.0.2.2".parse().unwrap()));
+        assert!(ask(&node, [3; 32], [2; 32], "192.0.2.3".parse().unwrap()));
         assert!(
-            node.match_intro([1; 32], [9; 32], "192.0.2.1".parse().unwrap()),
+            ask(&node, [1; 32], [9; 32], "192.0.2.1".parse().unwrap()),
             "another prefix's request was pushed out"
         );
     }
@@ -1161,7 +1436,7 @@ mod tests {
     fn a_full_intro_table_makes_room_in_the_heaviest_prefix() {
         let node = RelayNode::new(RelayLimits::default(), None);
         let legit: IpAddr = "198.51.100.1".parse().unwrap();
-        assert!(!node.match_intro([9; 32], [1; 32], legit));
+        assert!(!ask(&node, [9; 32], [1; 32], legit));
         // Fill the table from 16 /48s at their per-prefix cap.
         for p in 0..16u16 {
             for i in 0..MAX_INTROS_PER_PREFIX {
@@ -1170,11 +1445,11 @@ mod tests {
                 let mut key = [0u8; 32];
                 key[..2].copy_from_slice(&p.to_be_bytes());
                 key[2..4].copy_from_slice(&i.to_be_bytes());
-                node.match_intro(key, [201; 32], net);
+                ask(&node, key, [201; 32], net);
             }
         }
         assert!(node.intros.lock().len() <= MAX_PENDING_INTROS);
-        assert!(!node.match_intro([4; 32], [5; 32], "192.0.2.4".parse().unwrap()));
+        assert!(!ask(&node, [4; 32], [5; 32], "192.0.2.4".parse().unwrap()));
         assert!(
             node.intros
                 .lock()
@@ -1183,7 +1458,7 @@ mod tests {
             "a newcomer was refused by a full table"
         );
         assert!(
-            node.match_intro([1; 32], [9; 32], "192.0.2.1".parse().unwrap()),
+            ask(&node, [1; 32], [9; 32], "192.0.2.1".parse().unwrap()),
             "a light prefix paid for the heavy ones"
         );
     }
@@ -1271,7 +1546,7 @@ mod tests {
                 key[..4].copy_from_slice(&(base + i).to_be_bytes());
                 let net =
                     IpAddr::from([0x2a00, 1, 0, u16::try_from(i % 4_096).unwrap(), 0, 0, 0, 1]);
-                node.match_intro(key, [7; 32], net);
+                ask(node, key, [7; 32], net);
             }
             start.elapsed()
         };
@@ -1283,7 +1558,7 @@ mod tests {
                 let mut key = [0u8; 32];
                 key[..2].copy_from_slice(&p.to_be_bytes());
                 key[2..4].copy_from_slice(&i.to_be_bytes());
-                node.match_intro(key, [201; 32], net);
+                ask(&node, key, [201; 32], net);
             }
         }
         assert_eq!(node.intros.lock().len(), MAX_PENDING_INTROS);

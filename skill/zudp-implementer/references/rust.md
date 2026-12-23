@@ -249,6 +249,7 @@ socket.send(msg, peer).await?;
 - The receiving side must accept the relay: `.accept_relayed_from(relay_addr)`.
 - Hole punching starts for pinned keys, or after `socket.punch(peer)` on both ends (`.punching(false)` disables it); direct paths are validated with an encrypted challenge; `PeerEvent::PathChanged` reports moves between the relay and a direct path.  The handle never changes.
 - `Error::Unreachable { key }` when the target is offline or not allowed (indistinguishable on purpose).
+- Several relay nodes sharing their clients: `relay.set_relay_uplink(Some(Arc::new(uplink)))` (`RelayUplink::{forward, introduce}`, must not block) takes what is for a client of another relay; what other relays hand over goes in with `ZudpSender::{relay_deliver, relay_introduce, relay_unreachable}`, which do not ask the policy.  The link between relays is the application's; send frames over it with `send_unreliable_whole`.
 
 ## Network migration
 

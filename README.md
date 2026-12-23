@@ -221,7 +221,7 @@ println!("rate-limited {} / peer-cap {} / forged {}",
 `dropped_forged` counts relayed frames whose relay-claimed sender did not match the session they authenticate into.
 `dropped_xx_initiations` counts XX first messages an IK-only socket ignored.
 `dropped_relay_unaccepted` counts relayed frames from a relay that was not accepted (see below).
-A relay node also reports `relay_forwarded_packets` / `relay_forwarded_bytes`, `relay_dropped_rate_limited`, `relay_dropped_oversize`, `relay_unreachable` (of which `relay_denied`), `relay_sessions_evicted` and `relay_introductions`.
+A relay node also reports `relay_forwarded_packets` / `relay_forwarded_bytes`, `relay_dropped_rate_limited`, `relay_dropped_oversize`, `relay_unreachable` (of which `relay_denied`), `relay_sessions_evicted` and `relay_introductions`; one with an uplink to other relays also `relay_handed_over_packets` / `_bytes` and `relay_taken_over_packets` / `_bytes`.
 
 ## Hardening
 
@@ -419,6 +419,36 @@ A relay node is a secure socket with `.relay_node(limits, policy)`. It only ever
 | handshakes per source network (socket-wide, under load) | 20/s | dropped, `dropped_rate_limited` |
 
 The policy (`RelayPolicy`, or any `Fn(&[u8; 32], &[u8; 32]) -> bool`) is consulted for every relayed frame and introduction and can be replaced at runtime with `socket.set_relay_policy(Some(Arc::new(policy)))`; `None` relays nothing.
+
+### Several relay nodes
+
+A socket keeps one session per remote key, so a client is connected to one relay node. Relay nodes that share their clients reach each other's over a link the application owns:
+
+```rust
+struct Uplink { /* a bounded queue per other relay */ }
+
+impl zudp::RelayUplink for Uplink {
+    // Allowed by the policy, within the budgets, and `to` has no session here.
+    fn forward(&self, from: &[u8; 32], to: &[u8; 32], inner: Bytes) -> bool {
+        self.queue_for_the_relay_serving(to, from, inner) // false: `Unreachable`
+    }
+    fn introduce(&self, from: &[u8; 32], to: &[u8; 32], observed: SocketAddr) { /* same */ }
+}
+relay.set_relay_uplink(Some(Arc::new(uplink)));
+
+// What another relay handed over, once the application checked who sent it and the pair:
+let sender = relay.sender();
+if sender.relay_deliver(from, to, inner).await == RelayDelivery::Unreachable {
+    // tell that relay, which calls `relay_unreachable(from, to)`
+}
+sender.relay_introduce(from, to, observed).await;
+```
+
+- The uplink is asked from the engine: queue and return, dropping when the queue is full. Carry frames unreliably: they are datagrams of a session with its own loss recovery. `ZudpSender::send_unreliable_whole` sends a message above the MTU in one datagram instead of retransmitted fragments.
+- `relay_deliver` and `relay_introduce` do **not** ask the policy: the application answers for the relay they came from and for the pair. A delivered frame only goes to a session of this node and never to its uplink, so frames cannot loop.
+- The relay a frame enters charges the client, its network, its prefix and its own node budget; the one that delivers it charges a budget of the sender's key at the per-key rate and its own node budget.
+- Introductions work as within one relay: a client learns the other's address only when both asked, each through its own relay.
+- Clients notice nothing: the wire is the same, and each end addresses the other through its own relay.
 
 ### Threat model
 
