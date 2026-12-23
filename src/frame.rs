@@ -61,6 +61,8 @@ pub const MAX_NACK_SEQS: usize = 128;
 /// LaneDatagram  : [payload][0x17]
 /// LaneOpen      : [token: u64 BE][lane: u8][0x18]                                 (10 bytes)
 /// LaneAck       : [token: u64 BE][lane: u8][0x19]                                 (10 bytes)
+/// QueueProbe    : [sent: u64 BE][0x1A]                                            (9 bytes)
+/// QueueReply    : [sent: u64 BE][arrived: u64 BE][received: u64 BE][0x1B]        (25 bytes)
 /// PathChallenge : [token: u64 BE][0x12]                                           (9 bytes)
 /// PathResponse  : [token: u64 BE][0x13]                                           (9 bytes)
 /// ```
@@ -119,6 +121,10 @@ pub(crate) const TYPE_LANE_DATAGRAM: u8 = 0x17;
 const TYPE_LANE_OPEN: u8 = 0x18;
 #[cfg(feature = "security")]
 const TYPE_LANE_ACK: u8 = 0x19;
+#[cfg(feature = "security")]
+const TYPE_QUEUE_PROBE: u8 = 0x1A;
+#[cfg(feature = "security")]
+const TYPE_QUEUE_REPLY: u8 = 0x1B;
 
 /// Set on a Handshake frame's step byte when a cookie MAC precedes it.
 #[cfg(feature = "security")]
@@ -341,6 +347,17 @@ pub enum Frame {
     /// Echo of a `LaneOpen`, sent over the session's own path.
     #[cfg(feature = "security")]
     LaneAck { token: u64, lane: u8 },
+    /// How long do datagrams take, and how many arrive?  `sent` by the sender's clock.
+    #[cfg(feature = "security")]
+    QueueProbe { sent: u64 },
+    /// `sent` echoed, the arrival by the receiver's clock and the payload bytes it has
+    /// received in this session.
+    #[cfg(feature = "security")]
+    QueueReply {
+        sent: u64,
+        arrived: u64,
+        received: u64,
+    },
     /// Echo of a `PathChallenge`, sent back to the address the challenge came from.
     #[cfg(feature = "security")]
     PathResponse { token: u64 },
@@ -542,6 +559,21 @@ impl Frame {
             Frame::LaneOpen { token, lane } => lane_frame(token, lane, TYPE_LANE_OPEN),
             #[cfg(feature = "security")]
             Frame::LaneAck { token, lane } => lane_frame(token, lane, TYPE_LANE_ACK),
+            #[cfg(feature = "security")]
+            Frame::QueueProbe { sent } => token_frame(sent, TYPE_QUEUE_PROBE),
+            #[cfg(feature = "security")]
+            Frame::QueueReply {
+                sent,
+                arrived,
+                received,
+            } => {
+                let mut buf = BytesMut::with_capacity(25);
+                buf.put_u64(sent);
+                buf.put_u64(arrived);
+                buf.put_u64(received);
+                buf.put_u8(TYPE_QUEUE_REPLY);
+                buf.freeze()
+            }
             #[cfg(feature = "security")]
             Frame::Close { reason } => Bytes::copy_from_slice(&[reason, TYPE_CLOSE]),
             Frame::MtuProbe { probe_id, padding } => {
@@ -852,6 +884,25 @@ impl Frame {
 
             #[cfg(feature = "security")]
             TYPE_LANE_DATAGRAM => Ok(Frame::LaneDatagram(data.freeze())),
+
+            #[cfg(feature = "security")]
+            tag @ (TYPE_QUEUE_PROBE | TYPE_QUEUE_REPLY) => {
+                let mut pop = |field| {
+                    pop_u64(&mut data).ok_or(Error::FrameTruncated {
+                        frame: "queue",
+                        field,
+                    })
+                };
+                if tag == TYPE_QUEUE_PROBE {
+                    return Ok(Frame::QueueProbe { sent: pop("sent")? });
+                }
+                let (received, arrived) = (pop("received")?, pop("arrived")?);
+                Ok(Frame::QueueReply {
+                    sent: pop("sent")?,
+                    arrived,
+                    received,
+                })
+            }
 
             #[cfg(feature = "security")]
             tag @ (TYPE_LANE_OPEN | TYPE_LANE_ACK) => {
@@ -1178,6 +1229,16 @@ mod tests {
                         .prop_map(|token| Frame::PathChallenge { token })
                         .boxed(),
                     bytes(64).prop_map(Frame::LaneDatagram).boxed(),
+                    num::u64::ANY
+                        .prop_map(|sent| Frame::QueueProbe { sent })
+                        .boxed(),
+                    (num::u64::ANY, num::u64::ANY, num::u64::ANY)
+                        .prop_map(|(sent, arrived, received)| Frame::QueueReply {
+                            sent,
+                            arrived,
+                            received,
+                        })
+                        .boxed(),
                     (num::u64::ANY, num::u8::ANY)
                         .prop_map(|(token, lane)| Frame::LaneOpen { token, lane })
                         .boxed(),

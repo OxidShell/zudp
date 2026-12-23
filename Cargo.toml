@@ -147,3 +147,8 @@ path = "examples/observability.rs"
 name = "key_pinning"
 path = "examples/key_pinning.rs"
 required-features = ["security"]
+
+[[example]]
+name = "lanes"
+path = "examples/lanes.rs"
+required-features = ["security"]

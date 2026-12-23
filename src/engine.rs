@@ -1406,6 +1406,31 @@ async fn dispatch_frame(
         }
 
         #[cfg(feature = "security")]
+        Frame::QueueProbe { sent } => {
+            if let Some(peer) = known {
+                let reply = Frame::QueueReply {
+                    sent,
+                    arrived: crate::peer::micros_now(),
+                    received: peer.rx_bytes.load(Ordering::Relaxed),
+                };
+                if let Some(wire) = secure_frame(inner, peer, reply) {
+                    inner.send_to_peer(peer, wire, "queue reply").await;
+                }
+            }
+        }
+
+        #[cfg(feature = "security")]
+        Frame::QueueReply {
+            sent,
+            arrived,
+            received,
+        } => {
+            if let Some(peer) = known {
+                peer.queue.replied(sent, arrived, received);
+            }
+        }
+
+        #[cfg(feature = "security")]
         Frame::LaneOpen { token, lane } => {
             // Answered over the session's path, one frame for one frame: nothing ever goes
             // to an address only a lane showed.
@@ -1530,6 +1555,8 @@ async fn dispatch_frame(
                 let now_us = now_micros();
                 if echo <= now_us {
                     let rtt_us = now_us - echo;
+                    #[cfg(feature = "security")]
+                    peer.queue.on_rtt(rtt_us);
                     let pacing_rate = {
                         let mut cc = peer.cc.lock();
                         cc.on_rtt_sample(rtt_us);

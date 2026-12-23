@@ -60,6 +60,8 @@ mod mtu;
 #[cfg(feature = "security")]
 mod opener;
 mod peer;
+#[cfg(feature = "security")]
+mod queue;
 mod rate;
 #[cfg(feature = "security")]
 mod relay;
@@ -636,6 +638,8 @@ pub struct Config {
     /// Extra flows for busy sessions; see [`Zudp::lanes`].
     #[cfg(feature = "security")]
     pub(crate) lanes: Option<lanes::LaneConfig>,
+    #[cfg(feature = "security")]
+    pub(crate) fair_queue: Option<lanes::FlowOf>,
 }
 
 impl Config {
@@ -699,6 +703,8 @@ impl Default for Config {
             dead_path_after: None,
             #[cfg(feature = "security")]
             lanes: None,
+            #[cfg(feature = "security")]
+            fair_queue: None,
         }
     }
 }
@@ -1150,6 +1156,27 @@ impl Zudp {
     #[must_use]
     pub fn dead_path_after(mut self, after: Duration) -> Self {
         self.config.dead_path_after = Some(after);
+        self
+    }
+
+    /// Keep the queue of a full link on this side of it, one per flow, so that what a busy
+    /// session sends beside a large transfer does not wait behind it.
+    ///
+    /// `flow_of` names the flow a payload belongs to, as in [`lanes`](Self::lanes).  Flows
+    /// take turns: one below its share of the link never waits, and one that keeps more
+    /// waiting than the link takes loses datagrams, as in a router with a short queue.
+    /// Payloads of one flow stay in order.
+    ///
+    /// A session is measured once it sends more than 1 Mbit/s, ten times a second, and is
+    /// slowed down, by a few percent, only while the link has a queue.  Traffic from
+    /// elsewhere that fills the same link cannot be helped from here: the session then
+    /// sends as it would without this.  Only [`ZudpSocket::send_unreliable_many`] and its
+    /// [`ZudpSender`] twin queue, and a remote that predates this changes nothing.
+    /// Default: off.
+    #[cfg(feature = "security")]
+    #[must_use]
+    pub fn fair_queue(mut self, flow_of: impl Fn(&[u8]) -> u64 + Send + Sync + 'static) -> Self {
+        self.config.fair_queue = Some(Arc::new(flow_of));
         self
     }
 
@@ -1876,11 +1903,19 @@ impl Inner {
         let sealer =
             engine::Sealer::for_peer(&self.engine, &peer).ok_or(Error::NoSession { peer: dest })?;
         #[cfg(feature = "security")]
+        let queue = self
+            .config
+            .fair_queue
+            .as_ref()
+            .filter(|_| peer.queue.holds());
+        #[cfg(feature = "security")]
         let spread = self
             .config
             .lanes
             .as_ref()
-            .and_then(|config| Some((config, peer.lanes.live(to)?)));
+            .and_then(|config| Some((config, peer.lanes.live(to)?)))
+            // Queued datagrams leave by the session's own flow; nothing may overtake them.
+            .filter(|_| queue.is_none());
         #[cfg(feature = "security")]
         let mut lanes: Vec<DatagramBatch> = Vec::new();
         let mut bytes = 0;
@@ -1911,6 +1946,14 @@ impl Inner {
                 continue;
             }
             bytes += batch.buf.len() - start;
+            #[cfg(feature = "security")]
+            if let Some(flow_of) = queue {
+                let flow = flow_of(&batch.buf[start..]);
+                match peer.queue.offer(flow, batch.buf.split_off(start)) {
+                    Some(payload) => batch.buf.unsplit(payload),
+                    None => continue,
+                }
+            }
             #[cfg(feature = "security")]
             if let Some((config, live)) = &spread
                 && let lane = live.lane_of((config.flow_of)(&batch.buf[start..]))
@@ -1952,6 +1995,8 @@ impl Inner {
         self.engine.sent_to(&peer);
         #[cfg(feature = "security")]
         lanes::sent(&self.engine, &peer, bytes);
+        #[cfg(feature = "security")]
+        queue::sent(&self.engine, &peer, bytes);
         #[cfg(not(feature = "security"))]
         let _ = bytes;
         Ok(())
@@ -2089,6 +2134,38 @@ impl DatagramBatch {
         self.buf.clear();
         self.lens.clear();
         Ok(())
+    }
+}
+
+/// Seals and sends `payloads`, which waited in `peer`'s queue, along its current path.
+#[cfg(feature = "security")]
+async fn send_queued(engine: &Arc<EngineInner>, peer: &Arc<PeerState>, payloads: Vec<BytesMut>) {
+    let sent = async {
+        let Some(to) = engine.direct_destination(peer) else {
+            for mut payload in payloads {
+                payload.put_u8(frame::TYPE_DATAGRAM);
+                let (wire, to) = routed(engine, peer, payload)?;
+                engine.get_socket().send_to(&wire, to).await?;
+            }
+            return Ok(());
+        };
+        let sealer =
+            engine::Sealer::for_peer(engine, peer).ok_or(Error::NoSession { peer: peer.addr() })?;
+        let mut batch = DatagramBatch::default();
+        for payload in payloads {
+            let start = batch.buf.len();
+            batch.buf.extend_from_slice(&payload);
+            batch.buf.put_u8(frame::TYPE_DATAGRAM);
+            if !sealer.seal_tail(&mut batch.buf, start) {
+                return Err(Error::NoSession { peer: peer.addr() });
+            }
+            batch.lens.push(batch.buf.len() - start);
+        }
+        batch.flush(engine, to).await
+    };
+    match sent.await {
+        Ok(()) => engine.sent_to(peer),
+        Err(error) => tracing::debug!(target: "zudp::queue", "queued datagrams lost: {error}"),
     }
 }
 

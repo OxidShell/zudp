@@ -54,6 +54,8 @@ All multi-byte integers are **big-endian**.
 | `0x17` | LaneDatagram *(inside Secure only)* | 1 B |
 | `0x18` | LaneOpen *(inside Secure only)* | 10 B |
 | `0x19` | LaneAck *(inside Secure only)* | 10 B |
+| `0x1A` | QueueProbe *(inside Secure only)* | 9 B |
+| `0x1B` | QueueReply *(inside Secure only)* | 25 B |
 
 ### Wire version
 
@@ -204,6 +206,21 @@ A sender built with `lanes(count, flow_of)` spreads the unreliable datagrams of 
 - **Order.** `flow_of(payload)` picks the lane, so one flow stays on one lane and in order, except once when its lane opens or closes. Different flows may overtake each other; the replay window (8 192 nonces) covers them all.
 - **Paths.** The source address of a `LaneDatagram` or `LaneOpen` never starts a path validation or migration, and nothing is ever sent to it. Lanes therefore need a remote whose NAT or firewall admits other ports of the sender's address; otherwise they are never confirmed.
 - **Compatibility.** The wire version does not change. A remote that predates lanes drops the unknown frame, never confirms, and gets everything on one flow.
+
+### Queue measurement — `0x1A`–`0x1B` *(feature: `security`)*
+
+```
+QueueProbe : [sent: u64]                                    [0x1A]
+QueueReply : [sent: u64] [arrived: u64] [received: u64]     [0x1B]
+```
+
+A sender built with `fair_queue(flow_of)` measures its busy sessions to keep the queue of a full link on its own side. `sent` is its clock in microseconds, echoed; `arrived` is the receiver's clock and `received` the payload bytes it has received in the session. The clocks are not related: only changes of `arrived - sent` mean something. The receiver needs no setting.
+
+- **When.** Above 1 Mbit/s a session sends a probe every 100 ms, and every 20 ms while it is slowed down; none after 2 s below that rate.
+- **Slowing down.** A one-way delay 5 ms above the shortest of the last 30 s is a queue. The session then sends at 80–92 % of what arrives until the queue is empty, and close to what the link takes from there on. A link that was full before the first probe is recognised by a round trip above the shortest one of the path.
+- **Giving way.** When slowing down does not empty the queue, costs more than 40 % of what the session had, or loses datagrams all the same, someone else fills the link: the session sends as it comes for 2 s, doubling up to 30 s.
+- **Waiting datagrams.** One queue per flow, served in turns; a flow below its share does not wait. A flow that waits more than 10 ms for 100 ms loses datagrams at growing frequency (CoDel), and none waits more than 100 ms.
+- **Compatibility.** The wire version does not change. A remote that predates this drops the probe; after 2 s without an answer the session is left alone for 60 s.
 
 ### Relayed sessions *(feature: `security`)*
 

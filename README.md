@@ -178,6 +178,28 @@ let socket = Zudp::default()
     .await?;
 ```
 
+### Fair queue: low latency on a full link
+
+A download that fills a link makes everything else in the session wait in some router's queue. `fair_queue` keeps that queue on the sender, one per flow, so calls, games and shells do not wait behind transfers:
+
+```rust
+let zudp = Zudp::default()
+    .security(keypair)
+    .fair_queue(|packet| hash_of_addresses_and_ports(packet));
+```
+
+Only the sender sets it, and only `send_unreliable_many` queues. Between two network namespaces, a packet of 1 000 bytes every 10 ms beside bulk datagrams that exceed the link (queue of 100 ms), median wait and bulk throughput:
+
+| Link | Without | With |
+|---|---|---|
+| 200 Mbit/s | 99 ms, 193 Mbit/s | 0.02 ms, 183 Mbit/s |
+| 20 Mbit/s | 104 ms, 19 Mbit/s | 0.02 ms, 19 Mbit/s |
+| 200 Mbit/s, 120 of them taken by others | 99 ms, 114 Mbit/s | 1 to 9 ms, 67 Mbit/s |
+| 200 Mbit/s, others send 180 | 100 ms, 92 Mbit/s | 100 ms, 86 to 91 Mbit/s |
+| no limit | 0.02 ms, 501 Mbit/s | 0.02 ms, 501 Mbit/s |
+
+The 99th percentile on a full link (first two rows) is 5 to 8 ms, because the link is tried again and again for more. Traffic from outside the session that fills the link by itself cannot be helped from here (fourth row). Sending 200 Mbit/s took 3 to 4 % of a core instead of 1.3 %; without a full link the cost was the same.
+
 ### Lanes: several UDP flows for one session
 
 Some networks cap each UDP flow, or send all of it down one of several links. `lanes` spreads the unreliable datagrams of a busy session over extra local ports:
