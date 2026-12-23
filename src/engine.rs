@@ -41,7 +41,7 @@ const MAX_RETRANSMIT_TASKS: usize = 32;
 /// Probe timeout bounds: `2 × srtt`, clamped; [`TAIL_PROBE_DEFAULT`] before the first RTT sample.
 /// Pings in a row a peer may leave unanswered before its path counts as dead; see
 /// [`crate::Zudp::dead_path_after`].
-const DEAD_PATH_PROBES: u32 = 6;
+pub(crate) const DEAD_PATH_PROBES: u32 = 6;
 const TAIL_PROBE_MIN: Duration = Duration::from_millis(10);
 const TAIL_PROBE_MAX: Duration = Duration::from_secs(1);
 const TAIL_PROBE_DEFAULT: Duration = Duration::from_millis(100);

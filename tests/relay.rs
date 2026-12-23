@@ -1277,13 +1277,22 @@ async fn a_dead_direct_path_with_traffic_falls_back_long_before_the_timeout() {
     let (a, a_key) = client(watched(), relay_addr).await;
     let (b, b_key) = client(watched(), relay_addr).await;
     let mut events = a.events();
+    let mut b_events = b.events();
+    let to_a = relayed(relay_addr, a_key);
     let to_b = a.connect_via(relay_addr, b_key).await.unwrap();
     a.punch(to_b).unwrap();
-    b.punch(relayed(relay_addr, a_key)).unwrap();
+    b.punch(to_a).unwrap();
     wait_for(
         &mut events,
         Duration::from_secs(2),
         |e| matches!(e, PeerEvent::PathChanged { addr, path: Path::Direct(_) } if *addr == to_b),
+    )
+    .await;
+
+    wait_for(
+        &mut b_events,
+        Duration::from_secs(2),
+        |e| matches!(e, PeerEvent::PathChanged { addr, path: Path::Direct(_) } if *addr == to_a),
     )
     .await;
 
@@ -1293,6 +1302,14 @@ async fn a_dead_direct_path_with_traffic_falls_back_long_before_the_timeout() {
         assert!(!matches!(e, PeerEvent::Disconnected { .. }), "{e:?}");
         *e == PeerEvent::PathChanged {
             addr: to_b,
+            path: Path::Relayed(relay_addr),
+        }
+    })
+    .await;
+    // The other end hears it through the relay and follows at once.
+    wait_for(&mut b_events, Duration::from_secs(1), |e| {
+        *e == PeerEvent::PathChanged {
+            addr: to_a,
             path: Path::Relayed(relay_addr),
         }
     })

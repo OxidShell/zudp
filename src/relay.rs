@@ -264,9 +264,15 @@ async fn open_relayed_secure(
         ciphertext,
     )?;
     engine::on_authenticated(engine, &peer, &channel);
-    channel.advance(nonce);
+    let newest = channel.advance(nonce);
     peer.mark_seen();
     peer.mark_confirmed();
+    // The remote sends through the relay again and nothing of it arrives directly: it gave
+    // the direct path up, and answers sent there are lost.  Only its newest frame says so,
+    // not one the relay held back.
+    if newest && let Some(after) = engine.config.dead_path_after {
+        leave_direct(engine, &peer, after / engine::DEAD_PATH_PROBES);
+    }
     engine::inner_frame(peer, plain)
 }
 
