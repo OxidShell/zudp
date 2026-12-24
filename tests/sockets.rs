@@ -2,7 +2,10 @@
 
 mod common;
 
-use std::{net::UdpSocket as StdUdp, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdp},
+    time::Duration,
+};
 
 use common::{LO, drain, free_port, lo};
 
@@ -41,4 +44,37 @@ async fn port_is_released_promptly_after_drop() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// A socket on `::` holds sessions over IPv4 and over IPv6, and names each remote by its
+/// plain address, however it was written.
+#[tokio::test]
+async fn one_socket_serves_ipv4_and_ipv6() {
+    let mut server: zudp::ZudpSocket<Vec<u8>> = zudp::Zudp::default()
+        .bind_ip(Ipv6Addr::UNSPECIFIED.into())
+        .port(0)
+        .listen()
+        .await
+        .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let v6 = IpAddr::from(Ipv6Addr::LOCALHOST);
+    for ip in [LO, v6] {
+        let mut client: zudp::ZudpSocket<Vec<u8>> = zudp::Zudp::default()
+            .bind_ip(ip)
+            .port(0)
+            .listen()
+            .await
+            .unwrap();
+        let to = client.connect(SocketAddr::new(ip, port)).await.unwrap();
+        client.send(vec![1], to).await.unwrap();
+        let packet = server.recv().await.unwrap();
+        assert_eq!(packet.from, client.local_addr().unwrap());
+        server.send(vec![2], packet.from).await.unwrap();
+        assert_eq!(client.recv().await.unwrap().msg, vec![2]);
+    }
+
+    let plain: zudp::ZudpSocket<Vec<u8>> = lo().port(0).listen().await.unwrap();
+    let at = plain.local_addr().unwrap();
+    let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), at.port());
+    assert_eq!(server.connect(mapped).await.unwrap(), at);
 }

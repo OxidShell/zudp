@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -235,6 +235,18 @@ pub struct RawSocket {
     /// platform equivalents elsewhere, one datagram per call where there are none.
     state: Arc<UdpSocketState>,
     blocked: Arc<Blocklist>,
+    /// Bound to every address of both families: IPv4 remotes are v4-mapped on the wire of
+    /// the system call and plain IPv4 everywhere else, so a remote has one address.
+    dual_stack: bool,
+}
+
+/// `addr`, as IPv4 when it is an IPv4 address in IPv6 clothes.
+pub fn plain(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => SocketAddr::new(ip, addr.port()),
+        // Whole, with its scope.
+        IpAddr::V6(_) => addr,
+    }
 }
 
 /// Reusable receive buffers for [`RawSocket::recv_batch`], owned by the receive loop.
@@ -326,6 +338,9 @@ impl RawSocket {
     /// `fragmentation` decides whether IP may fragment datagrams larger than the path.
     /// `hook` runs last, once the socket is bound and zudp's own options are set, so the
     /// options it sets win.
+    ///
+    /// The unspecified IPv6 address takes both families, whatever the system's default:
+    /// IPv4 remotes are sent to and seen as plain IPv4 addresses.
     pub async fn bind(
         addr: SocketAddr,
         fragmentation: Fragmentation,
@@ -342,6 +357,10 @@ impl RawSocket {
         sock.set_send_buffer_size(SOCK_BUF_SIZE)?;
         sock.set_recv_buffer_size(SOCK_BUF_SIZE)?;
         sock.set_nonblocking(true)?;
+        let dual_stack = addr.is_ipv6() && addr.ip().is_unspecified();
+        if dual_stack {
+            sock.set_only_v6(false)?;
+        }
         sock.bind(&socket2::SockAddr::from(addr))?;
         #[cfg(windows)]
         win::disable_udp_connreset(&sock)?;
@@ -367,7 +386,25 @@ impl RawSocket {
             inner: Arc::new(UdpSocket::from_std(std_sock)?),
             state: Arc::new(state),
             blocked: Arc::default(),
+            dual_stack,
         })
+    }
+
+    /// `addr` as this socket's system calls take it.
+    #[inline]
+    fn on_the_wire(&self, addr: SocketAddr) -> SocketAddr {
+        match addr {
+            SocketAddr::V4(v4) if self.dual_stack => {
+                SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
+            }
+            SocketAddr::V4(_) | SocketAddr::V6(_) => addr,
+        }
+    }
+
+    /// The remote a system call names `addr`.
+    #[inline]
+    fn remote(&self, addr: SocketAddr) -> SocketAddr {
+        if self.dual_stack { plain(addr) } else { addr }
     }
 
     /// Share `other`'s blocklist, so a rebound socket keeps the injected faults.
@@ -404,7 +441,7 @@ impl RawSocket {
             return true;
         }
         let transmit = Transmit {
-            destination: addr,
+            destination: self.on_the_wire(addr),
             ecn: None,
             contents: data,
             segment_size: None,
@@ -472,7 +509,7 @@ impl RawSocket {
         destination: SocketAddr,
     ) -> Result<bool, crate::Error> {
         let transmit = Transmit {
-            destination,
+            destination: self.on_the_wire(destination),
             ecn: None,
             contents,
             segment_size,
@@ -526,12 +563,13 @@ impl RawSocket {
             let received = received.await?;
             let before = out.len();
             for (slot, info) in slots.chunks(slot_len).zip(meta.iter()).take(received) {
-                if self.blocked.drops(info.addr, false) {
+                let from = self.remote(info.addr);
+                if self.blocked.drops(from, false) {
                     continue;
                 }
                 let filled = slot.get(..info.len).unwrap_or(slot);
                 for datagram in filled.chunks(info.stride.max(1)) {
-                    out.push((arena.copy_of(datagram), info.addr));
+                    out.push((arena.copy_of(datagram), from));
                 }
             }
             if out.len() > before {
@@ -805,6 +843,28 @@ mod tests {
         )
         .await
         .is_ok_and(|received| received.is_ok() && out.first().is_some_and(|(d, _)| d.len() == len))
+    }
+
+    /// One socket reaches remotes of both families and names each by its plain address.
+    #[tokio::test]
+    async fn the_unspecified_ipv6_address_takes_both_families() {
+        let both = bound("[::]", Fragmentation::default()).await;
+        let port = both.local_addr().unwrap().port();
+        let mut bufs = RecvBuffers::new(RecvBufferSizes::default());
+        for ip in ["127.0.0.1", "[::1]"] {
+            let one = bound(ip, Fragmentation::default()).await;
+            let at = one.local_addr().unwrap();
+            one.send_to(b"in", SocketAddr::new(at.ip(), port))
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            both.recv_batch(&mut bufs, &mut out).await.unwrap();
+            let (_, from) = out.pop().unwrap();
+            assert_eq!(from, at);
+            both.send_to(b"out", from).await.unwrap();
+            one.recv_batch(&mut bufs, &mut out).await.unwrap();
+            assert_eq!(&out[0].0[..], b"out");
+        }
     }
 
     /// Compact buffers turn UDP GRO off and still take several datagrams per call, each

@@ -752,6 +752,9 @@ impl Zudp {
     }
 
     /// Bind on this specific IP (default: `0.0.0.0`).
+    ///
+    /// `::` serves IPv4 and IPv6 from one socket; IPv4 remotes are still named by their
+    /// IPv4 address, never as `::ffff:a.b.c.d`.
     #[must_use]
     pub fn bind_ip(mut self, ip: IpAddr) -> Self {
         self.config.bind_ip = ip;
@@ -1295,8 +1298,10 @@ impl Zudp {
 }
 
 /// Replies to 0.0.0.0 / :: come back from a concrete loopback address, which would never
-/// match the peer entry; talk to loopback explicitly instead.
+/// match the peer entry; talk to loopback explicitly instead.  So do replies to a v4-mapped
+/// address: from the IPv4 one.
 fn reachable(peer: SocketAddr) -> SocketAddr {
+    let peer = socket::plain(peer);
     match peer.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => {
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), peer.port())
